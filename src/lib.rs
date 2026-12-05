@@ -1,0 +1,55 @@
+//! All media parsing, decoding, encoding, quality checks and muxing run here.
+use serde::{Deserialize, Serialize};
+use wasm_bindgen::prelude::*;
+mod photo;
+mod video;
+
+pub type Result<T> = std::result::Result<T, String>;
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub photo_format: String, pub jpeg_quality: u8, pub photo_max_edge: u32,
+    pub min_psnr: f64, pub preserve_metadata: bool, pub skip_larger: bool,
+    pub allow_color_loss: bool, pub video_qp: u8, pub video_max_edge: u32,
+    pub video_preset: String, pub video_bitrate: u32,
+}
+impl Default for Settings {
+    fn default() -> Self { Self { photo_format:"auto".into(), jpeg_quality:94,
+        photo_max_edge:0, min_psnr:38.0, preserve_metadata:true, skip_larger:true,
+        allow_color_loss:false, video_qp:20, video_max_edge:0,
+        video_preset:"balanced".into(), video_bitrate:0 } }
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Info {
+    pub extension: String, pub width: u32, pub height:u32, pub notes:Vec<String>,
+    pub psnr: Option<f64>, pub skipped: bool,
+}
+pub struct Output { pub bytes:Vec<u8>, pub info:Info }
+#[wasm_bindgen]
+pub struct Conversion { output: Output }
+#[wasm_bindgen]
+impl Conversion {
+    pub fn info(&self) -> std::result::Result<JsValue, JsValue> {
+        serde_wasm_bindgen::to_value(&self.output.info).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+    pub fn take_bytes(&mut self) -> Vec<u8> { std::mem::take(&mut self.output.bytes) }
+}
+#[wasm_bindgen]
+pub fn convert(bytes:&[u8], name:&str, config: JsValue) -> std::result::Result<Conversion,JsValue> {
+    let s:Settings=serde_wasm_bindgen::from_value(config).map_err(|e|JsValue::from_str(&e.to_string()))?;
+    convert_native(bytes,name,&s).map(|output| Conversion{output}).map_err(|e|JsValue::from_str(&e))
+}
+pub fn convert_native(bytes:&[u8],name:&str,s:&Settings) -> Result<Output> {
+    if bytes.is_empty() || bytes.len()>350*1024*1024 { return Err("Empty file or above the 350 MiB safety limit.".into()); }
+    if !(1..=100).contains(&s.jpeg_quality) || !s.min_psnr.is_finite() || !(0.0..=60.0).contains(&s.min_psnr) || s.video_qp>51 || s.photo_max_edge>12000 || s.video_max_edge>4096 || s.video_bitrate>100_000_000 {return Err("Invalid processing settings.".into());}
+    let ext=name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(),"mp4"|"mov"|"m4v") { video::convert(bytes,&ext,s) }
+    else { photo::convert(bytes,&ext,s) }
+}
+pub(crate) fn dimensions(w:u32,h:u32,edge:u32)->(u32,u32) {
+    if edge==0 || w.max(h)<=edge { (w,h) } else {
+        let f=edge as f64/w.max(h) as f64;
+        (((w as f64*f).round() as u32).max(1),((h as f64*f).round() as u32).max(1))
+    }
+}

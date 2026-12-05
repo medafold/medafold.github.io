@@ -1,0 +1,16 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import init,{convert} from '../dist/pkg/mediafold.js';
+await init({module_or_path:fs.readFileSync(new URL('../dist/pkg/mediafold_bg.wasm',import.meta.url))});
+// 4x4 RGB PPM isn't supported. Generate uncompressed PNG from standard bytes.
+import zlib from 'node:zlib';
+const crc32=b=>{let c=0xffffffff;for(const x of b){c^=x;for(let i=0;i<8;i++)c=(c>>>1)^((c&1)?0xedb88320:0);}return(c^0xffffffff)>>>0;};
+function chunk(tag,data){const type=Buffer.from(tag);const len=Buffer.alloc(4),crc=Buffer.alloc(4);len.writeUInt32BE(data.length);crc.writeUInt32BE(crc32(Buffer.concat([type,data])));return Buffer.concat([len,type,data,crc]);}
+const ihdr=Buffer.alloc(13);ihdr.writeUInt32BE(32,0);ihdr.writeUInt32BE(32,4);ihdr[8]=8;ihdr[9]=2;
+const pixels=Buffer.alloc(32*(32*3+1));for(let y=0;y<32;y++)for(let x=0;x<32;x++){const k=y*97+1+x*3;pixels[k]=x*7;pixels[k+1]=y*7;pixels[k+2]=80;}
+const png=Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',ihdr),chunk('IDAT',zlib.deflateSync(pixels)),chunk('IEND',Buffer.alloc(0))]);
+const result=convert(png,'test.png',{photoFormat:'jpg',skipLarger:false,minPsnr:0});
+const info=result.info(),bytes=result.take_bytes();result.free();
+assert.equal(info.width,32);assert.equal(info.height,32);assert.equal(info.extension,'jpg');assert.equal(bytes[0],255);assert.equal(bytes[1],216);
+assert.throws(()=>convert(new Uint8Array([1,2,3]),'bad.jpg',{}));
+console.log('WASM smoke: PNG-to-JPEG and corrupt-input rejection passed');
