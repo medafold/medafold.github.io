@@ -54,6 +54,28 @@ pub fn convert(bytes:&[u8], name:&str, config: JsValue) -> std::result::Result<C
     let s:Settings=serde_wasm_bindgen::from_value(config).map_err(|e|JsValue::from_str(&e.to_string()))?;
     convert_native(bytes,name,&s).map(|output| Conversion{output}).map_err(|e|JsValue::from_str(&e))
 }
+// Optional browser progress bridge. A failed observer never changes encoding.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = globalThis, js_name = medafoldReportProgress, catch)]
+    fn report_worker_progress(stage: &str) -> std::result::Result<(), JsValue>;
+}
+
+#[wasm_bindgen]
+pub fn convert_with_progress(bytes: &[u8], name: &str, config: JsValue) -> std::result::Result<Conversion, JsValue> {
+    let settings: Settings = serde_wasm_bindgen::from_value(config)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let mut progress = |stage: &str| {
+        #[cfg(target_arch = "wasm32")]
+        { let _ = report_worker_progress(stage); }
+        #[cfg(not(target_arch = "wasm32"))]
+        { let _ = stage; }
+    };
+    convert_native_with_progress(bytes, name, &settings, &mut progress)
+        .map(|output| Conversion { output })
+        .map_err(|e| JsValue::from_str(&e))
+}
 /// Render a bounded reference image for formats the browser cannot decode.
 #[wasm_bindgen]
 pub fn preview_photo(bytes: &[u8], name: &str, config: JsValue) -> std::result::Result<Vec<u8>, JsValue> {
@@ -69,11 +91,14 @@ pub fn preview_photo_native(bytes: &[u8], name: &str, settings: &Settings) -> Re
     photo::reference_preview(bytes, &ext, settings)
 }
 pub fn convert_native(bytes:&[u8],name:&str,s:&Settings) -> Result<Output> {
+    convert_native_with_progress(bytes, name, s, &mut |_| {})
+}
+fn convert_native_with_progress(bytes: &[u8], name: &str, s: &Settings, progress: &mut dyn FnMut(&str)) -> Result<Output> {
     if bytes.is_empty() || bytes.len()>350*1024*1024 { return Err("Empty file or above the 350 MiB safety limit.".into()); }
     if !(1..=100).contains(&s.jpeg_quality) || !s.min_psnr.is_finite() || !(0.0..=60.0).contains(&s.min_psnr) || s.video_qp>51 || s.photo_max_edge>12000 || s.video_max_edge>4096 || s.video_bitrate>100_000_000 {return Err("Invalid processing settings.".into());}
     let ext=name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    if matches!(ext.as_str(),"mp4"|"mov"|"m4v") { video::convert(bytes,&ext,s) }
-    else { photo::convert(bytes,&ext,s) }
+    if matches!(ext.as_str(),"mp4"|"mov"|"m4v") { progress("Encoding video"); video::convert(bytes,&ext,s) }
+    else { photo::convert_with_progress(bytes,&ext,s,progress) }
 }
 pub(crate) fn dimensions(w:u32,h:u32,edge:u32)->(u32,u32) {
     if edge==0 || w.max(h)<=edge { (w,h) } else {

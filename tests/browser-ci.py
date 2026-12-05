@@ -66,6 +66,28 @@ with sync_playwright() as p:
     page.locator('#close-settings').click()
     assert not page.locator('#inspector').is_visible()
     assert not errors, errors
+    # A deliberately stalled worker must time out without relaxing CSP or
+    # blocking the UI. Virtual clock keeps this test fast.
+    stalled = browser.new_context(service_workers='block')
+    stalled_page = stalled.new_page()
+    stalled_page.clock.install()
+    stalled_page.add_init_script("""
+      window.Worker = class {
+        constructor() { queueMicrotask(() => this.onmessage?.({data:{type:'ready'}})); }
+        postMessage(m) { queueMicrotask(() => this.onmessage?.({data:{type:'progress',id:m.id,stage:'Decoding source image'}})); }
+        terminate() {}
+      };
+    """)
+    stalled_page.goto(url)
+    expect(stalled_page.locator('#engine')).to_have_class('status ready')
+    stalled_page.locator('#files').set_input_files({'name':'stalled.png','mimeType':'image/png','buffer':png})
+    stalled_page.clock.run_for(1000)
+    expect(stalled_page.locator('#preview-note')).to_contain_text('Decoding source image')
+    stalled_page.clock.fast_forward(61_000)
+    expect(stalled_page.locator('#preview-note')).to_contain_text('Timed out')
+    expect(stalled_page.locator('#preview')).to_have_text('Refresh preview')
+    expect(stalled_page.locator('#preview-elapsed')).to_be_hidden()
+    stalled.close()
     browser.close()
 server.shutdown()
 print('Actual WASM preview, matching download, metadata inspector, offline reload and mobile controls passed')

@@ -75,14 +75,14 @@ fn normalize_exif(e:&mut [u8],orient:bool){
     for i in 0..n{let a=p+2+12*i;if orient&&read16(&e[a..a+2])==0x112&&read16(&e[a+2..a+4])==3{e[a+8..a+10].copy_from_slice(if le{&[1,0]}else{&[0,1]});}}
     e[end..end+4].fill(0);
 }
-fn encode(im:&DynamicImage,fmt:&str,q:u8,src:&Source,s:&Settings)->Result<Vec<u8>>{
+fn encode(im:&DynamicImage,fmt:&str,q:u8,src:&Source,s:&Settings,png_compression:CompressionType)->Result<Vec<u8>>{
     let (w,h)=im.dimensions();let mut out=Vec::new();
     macro_rules! metadata {($enc:expr)=>{{ if s.preserve_metadata {if let Some(e)=&src.exif{$enc.set_exif_metadata(e.clone()).map_err(err)?;}} if let Some(c)=&src.icc{$enc.set_icc_profile(c.clone()).map_err(err)?;} }};}
     match fmt {
         "jpg"=>{let mut enc=JpegEncoder::new_with_quality(&mut out,q);metadata!(enc);
-            if !im.color().has_color(){let gray=im.to_luma8();enc.encode(gray.as_raw(),w,h,ExtendedColorType::L8).map_err(err)?;}else{let rgb=im.to_rgb8();enc.encode(rgb.as_raw(),w,h,ExtendedColorType::Rgb8).map_err(err)?;}
+            if !im.color().has_color(){let gray=match im.as_luma8(){Some(p)=>std::borrow::Cow::Borrowed(p),None=>std::borrow::Cow::Owned(im.to_luma8())};enc.encode(gray.as_raw(),w,h,ExtendedColorType::L8).map_err(err)?;}else{let rgb=match im.as_rgb8(){Some(p)=>std::borrow::Cow::Borrowed(p),None=>std::borrow::Cow::Owned(im.to_rgb8())};enc.encode(rgb.as_raw(),w,h,ExtendedColorType::Rgb8).map_err(err)?;}
             if s.preserve_metadata {if let Some(x)=&src.xmp {let hdr=b"http://ns.adobe.com/xap/1.0/\0";let n=hdr.len()+x.len()+2;if n>65535{return Err("XMP exceeds JPEG segment limit; refusing metadata loss.".into());}let mut marker=vec![255,225];marker.extend_from_slice(&(n as u16).to_be_bytes());marker.extend_from_slice(hdr);marker.extend_from_slice(x);out.splice(2..2,marker);}}}
-        "png"=>{let mut enc=PngEncoder::new_with_quality(&mut out,CompressionType::Best,FilterType::Adaptive);metadata!(enc);enc.write_image(im.as_bytes(),w,h,im.color().into()).map_err(err)?;}
+        "png"=>{let mut enc=PngEncoder::new_with_quality(&mut out,png_compression,FilterType::Adaptive);metadata!(enc);enc.write_image(im.as_bytes(),w,h,im.color().into()).map_err(err)?;}
         "webp"=>{let rgba=im.to_rgba8();let mut enc=WebPEncoder::new_lossless(&mut out);metadata!(enc);enc.write_image(rgba.as_raw(),w,h,ExtendedColorType::Rgba8).map_err(err)?;}
         _=>return Err("Invalid photo format.".into())
     } Ok(out)
@@ -100,7 +100,7 @@ pub(crate) fn reference_preview(bytes: &[u8], ext: &str, settings: &Settings) ->
         src.image = src.image.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3);
         if let Some(e) = &mut src.exif { normalize_exif(e, false); }
     }
-    encode(&src.image, "png", 100, &src, &cfg)
+    encode(&src.image, "png", 100, &src, &cfg, CompressionType::Fast)
 }
 
 /// Bounded TIFF/EXIF IFD reader for common provenance attributes.
@@ -190,29 +190,49 @@ fn photo_metadata(src: &Source, encoded: &[u8], fmt: &str, preserve: bool) -> Me
     meta
 }
 fn psnr(a:&DynamicImage,b:&DynamicImage)->f64{
-    let a=a.to_rgb8();let b=b.to_rgb8();if a.dimensions()!=b.dimensions(){return 0.0;}
-    let mse=a.as_raw().iter().zip(b.as_raw()).map(|(&x,&y)|{let d=f64::from(x)-f64::from(y);d*d}).sum::<f64>()/a.as_raw().len() as f64;
+    let a=match a.as_rgb8(){Some(p)=>std::borrow::Cow::Borrowed(p),None=>std::borrow::Cow::Owned(a.to_rgb8())};
+    let b=match b.as_rgb8(){Some(p)=>std::borrow::Cow::Borrowed(p),None=>std::borrow::Cow::Owned(b.to_rgb8())};
+    if a.dimensions()!=b.dimensions(){return 0.0;}
+    let squared_error=a.as_raw().iter().zip(b.as_raw()).map(|(&x,&y)|{let d=i32::from(x)-i32::from(y);(d*d) as u64}).sum::<u64>();
+    let mse=squared_error as f64/a.as_raw().len() as f64;
     if mse==0.0 {99.0}else{10.0*(65025.0/mse).log10()}
 }
+#[cfg(test)]
 pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
+    convert_with_progress(bytes, ext, s, &mut |_| {})
+}
+pub(crate) fn convert_with_progress(bytes:&[u8],ext:&str,s:&Settings,progress:&mut dyn FnMut(&str))->Result<Output>{
+    progress("Decoding source image");
     let mut src=decode(bytes,ext,s)?;
+    progress("Checking source dimensions and color profile");
     if let Some(profile)=&src.icc{
         let expected=if src.image.color().has_color(){&b"RGB "[..]}else{&b"GRAY"[..]};
         if profile.get(16..20)!=Some(expected){return Err("ICC profile does not match the decoded pixel layout; original retained.".into());}
         if s.photo_format=="webp"&&!src.image.color().has_color(){return Err("Grayscale ICC cannot be attached to RGB WebP safely.".into());}
     }
     let (w,h)=src.image.dimensions();let (nw,nh)=dimensions(w,h,s.photo_max_edge);
-    let alpha=src.image.color().has_alpha() && src.image.to_rgba8().pixels().any(|p|p[3]!=255);
+    let alpha=src.image.color().has_alpha() && match src.image.as_rgba8(){
+        Some(rgba)=>rgba.pixels().any(|p|p[3]!=255),
+        None=>src.image.to_rgba8().pixels().any(|p|p[3]!=255),
+    };
     let fmt=match s.photo_format.as_str(){"auto"=>if alpha||matches!(ext,"png"|"tif"|"tiff"){"png"}else{"jpg"},x=>x};
     if alpha&&fmt=="jpg"{return Err("JPEG has no transparency. Choose PNG or WebP.".into());}
-    if (nw,nh)!=(w,h){src.image=src.image.resize_exact(nw,nh,image::imageops::FilterType::Lanczos3);
+    if (nw,nh)!=(w,h){progress("Resizing image");src.image=src.image.resize_exact(nw,nh,image::imageops::FilterType::Lanczos3);
         if let Some(e)=&mut src.exif{normalize_exif(e,false);}src.notes.push("Resized; some embedded EXIF dimensions may describe original.".into());}
     if src.heic && src.icc.is_none(){src.notes.push("No embedded ICC profile; compatible SDR color is assumed.".into());}
     if s.preserve_metadata && src.xmp.is_some() && fmt!="jpg"{src.notes.push("XMP not transferred to this output format.".into());}
+    if fmt=="jpg" && src.image.color().has_color() && src.image.as_rgb8().is_none(){
+        progress("Preparing RGB pixels");
+        src.image=DynamicImage::ImageRgb8(src.image.into_rgb8());
+    }
     let mut q=s.jpeg_quality;let (out,score)=loop{
-        let out=encode(&src.image,fmt,q,&src,s)?;
+        progress(&format!("Encoding {}{}", fmt.to_uppercase(), if fmt=="jpg" { format!(" · quality {q}") } else { String::new() }));
+        // Balanced PNG compression is still lossless and avoids expensive best-level searches.
+        let out=encode(&src.image,fmt,q,&src,s,CompressionType::Default)?;
         if fmt!="jpg"{break(out,None);}
+        progress(&format!("Decoding JPEG candidate · quality {q}"));
         let decoded=image::load_from_memory(&out).map_err(err)?;
+        progress(&format!("Comparing pixels · quality {q}"));
         let score=psnr(&src.image,&decoded);
         if score>=s.min_psnr || s.min_psnr==0.0{break(out,Some(score));}
         if q>=100{return Err(format!("Quality guard: {:.1} dB below {:.1} dB target even at maximum quality. Original retained.",score,s.min_psnr));}
@@ -222,6 +242,7 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     let skipped=s.skip_larger&&same&&out.len()>=bytes.len();
     if skipped{src.notes.push("No size benefit; original retained.".into());}
     if !same&&out.len()>=bytes.len(){src.notes.push("Compatibility conversion is larger than source.".into());}
+    progress("Verifying embedded metadata");
     let metadata = if skipped {
         let (capture_time, camera, gps) = src.exif.as_deref().map(exif_facts).unwrap_or((None, None, false));
         Some(MetadataSummary {

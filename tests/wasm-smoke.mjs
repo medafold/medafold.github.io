@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import init,{convert,preview_photo} from '../dist/pkg/medafold.js';
+import init,{convert,convert_with_progress,preview_photo} from '../dist/pkg/medafold.js';
 await init({module_or_path:fs.readFileSync(new URL('../dist/pkg/medafold_bg.wasm',import.meta.url))});
 // 4x4 RGB PPM isn't supported. Generate uncompressed PNG from standard bytes.
 import zlib from 'node:zlib';
@@ -15,5 +15,14 @@ const result=convert(png,'test.png',{photoFormat:'jpg',skipLarger:false,minPsnr:
 const info=result.info(),bytes=result.take_bytes();result.free();
 assert.ok(info.metadata);assert.equal(typeof info.metadata.exif,'string');
 assert.equal(info.width,32);assert.equal(info.height,32);assert.equal(info.extension,'jpg');assert.equal(bytes[0],255);assert.equal(bytes[1],216);
+const stages=[];
+globalThis.medafoldReportProgress=stage=>stages.push(stage);
+const progressed=convert_with_progress(png,'test.png',{photoFormat:'jpg',skipLarger:false,minPsnr:0});
+assert.deepEqual(progressed.take_bytes(),bytes,'Progress bridge must not change encoded bytes');progressed.free();
+delete globalThis.medafoldReportProgress;
+assert.ok(stages.includes('Decoding source image'));
+assert.ok(stages.some(x=>x.startsWith('Encoding JPG')));
+assert.ok(stages.some(x=>x.startsWith('Comparing pixels')));
+assert.ok(stages.includes('Verifying embedded metadata'));
 assert.throws(()=>convert(new Uint8Array([1,2,3]),'bad.jpg',{}));
 console.log('WASM smoke: PNG-to-JPEG and corrupt-input rejection passed');
