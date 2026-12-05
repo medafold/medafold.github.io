@@ -1,6 +1,6 @@
 """Browser integration test against the actually compiled Rust/WASM distribution."""
 import functools, hashlib, http.server, pathlib, threading, struct, zlib
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 root = pathlib.Path(__file__).resolve().parents[1] / 'dist'
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args): pass
@@ -21,7 +21,7 @@ with sync_playwright() as p:
     page.get_by_text('Offline assets installed', exact=True).wait_for(timeout=60000)
     def ensure_preview():
         page.locator('#result-media img').wait_for(timeout=60000)
-        page.wait_for_function("document.querySelector('#result-media img')?.naturalWidth === 48")
+        expect(page.locator('#result-media img')).to_have_js_property('naturalWidth', 48, timeout=60000)
     def compress():
         page.locator('#photoFormat').select_option('jpg')
         page.locator('#quality-tab details').nth(0).locator('summary').click()
@@ -31,7 +31,7 @@ with sync_playwright() as p:
         page.locator('#files').set_input_files({'name':'fixture.png','mimeType':'image/png','buffer':png})
         ensure_preview()
         page.locator('#jpegQuality').fill('82')
-        page.wait_for_function("document.querySelector('#preview-note').textContent.includes('Actual encoded output')")
+        expect(page.locator('#preview-note')).to_contain_text('Actual encoded output', timeout=60000)
         ensure_preview()
         before = page.locator('#result-media img').evaluate("""async image => {
             const bytes = await (await fetch(image.src)).arrayBuffer();
@@ -51,14 +51,14 @@ with sync_playwright() as p:
         assert data[:2] == b'\xff\xd8'
         assert hashlib.sha256(data).hexdigest() == before, 'Preview and saved output must be bit-identical'
         assert download.value.suggested_filename.startswith('fixture_fold_')
-        page.wait_for_function("document.querySelector('#start').disabled")
+        expect(page.locator('#start')).to_be_disabled(timeout=60000)
     compress()
     context.set_offline(True)
     page.reload()
     page.locator('#engine.ready').wait_for(timeout=60000)
     compress()
     page.set_viewport_size({'width':390,'height':844})
-    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert page.evaluate('() => document.documentElement.scrollWidth <= innerWidth')
     page.locator('#settings-toggle').click()
     assert page.locator('#inspector').is_visible()
     page.locator('button[data-tab=file]').click()
