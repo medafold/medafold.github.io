@@ -184,7 +184,7 @@ function showMedia(id,blob,video,label){
  if(slots[id]?.key===blob)return;
  clearMedia(id);const url=URL.createObjectURL(blob);const node=make(video?'video':'img');node.title=label;if(video){node.controls=true;node.preload='metadata';node.playsInline=true;node.muted=id==='result-media';}else node.alt=label;
  slots[id]={key:blob,url,node};node.onerror=()=>{if(slots[id]?.node!==node)return;clearMedia(id);placeholder(id,blob,'Preview unavailable','This browser cannot display this media. HEVC playback depends on platform codecs; originals remain untouched.');};node.src=url;$(id).append(node);
- if(video)wireVideo(node,id);else node.onload=()=>{if(id==='source-media'&&slots[id]?.node===node&&selected){$('source-caption').textContent=node.naturalWidth+' × '+node.naturalHeight+(selected.sourcePreview?' · SDR reference':'');}};
+ if(video)wireVideo(node,id);else node.onload=()=>{if(id==='source-media'&&slots[id]?.node===node&&selected){$('source-caption').textContent=node.naturalWidth+' × '+node.naturalHeight+(selected.sourcePreview?' · SDR reference':selected.sourceError?' · browser display, not a comparison reference':'');}};
 }
 function wireVideo(node,id){const other=()=>slots[id==='source-media'?'result-media':'source-media']?.node;for(const kind of ['play','pause','seeked'])node.addEventListener(kind,()=>{const o=other();if(!sync||o?.tagName!=='VIDEO'||!Number.isFinite(o.duration))return;if(kind==='play'){if(Math.abs(o.currentTime-node.currentTime)>.25)o.currentTime=Math.min(node.currentTime,o.duration);if(o.paused)o.play().catch(()=>{});}if(kind==='pause'&&!o.paused)o.pause();if(kind==='seeked'&&Math.abs(o.currentTime-node.currentTime)>.25)o.currentTime=Math.min(node.currentTime,o.duration);});node.addEventListener('loadedmetadata',()=>{if(slots[id]?.node===node&&id==='source-media')$('source-caption').textContent=node.videoWidth+' × '+node.videoHeight+' · '+node.duration.toFixed(1)+' s';});}
 function renderComparison(){
@@ -193,12 +193,20 @@ function renderComparison(){
  const r=currentResult(e),video=isVideo(e);
  $('selected-name').textContent=e.file.name;$('selected-subtitle').textContent=formatBytes(e.file.size)+' · '+(video?'Video':'Photograph')+' · '+e.state;$('source-size').textContent=formatBytes(e.file.size);$('source-label').textContent=video?'ORIGINAL':'SOURCE · SDR';
  if(e.sourcePreview){showMedia('source-media',e.sourcePreview,false,'Source reference decoded by WASM (1800 px maximum)');if(slots['source-media']?.node?.naturalWidth)$('source-caption').textContent=slots['source-media'].node.naturalWidth+' × '+slots['source-media'].node.naturalHeight+' · SDR reference';}
- else if(needsRustPreview(e)){placeholder('source-media','rust-'+e.id+'-'+(e.sourceError||''),e.sourceError?'Source reference unavailable':'Color-managed source',e.sourceError||'Decoding the same source pixels used by the encoder.');$('source-caption').textContent='SDR comparison reference';}
+ else if(needsRustPreview(e)&&e.sourceError){
+  $('source-label').textContent='ORIGINAL · NATIVE';
+  showMedia('source-media',e.file,false,'Original browser rendering; not a verified SDR comparison');
+  const n=slots['source-media']?.node;
+  $('source-caption').textContent=(n?.naturalWidth?n.naturalWidth+' × '+n.naturalHeight+' · ':'')+'Browser display only · not a comparison reference';
+ }
+ else if(needsRustPreview(e)){placeholder('source-media','rust-'+e.id,'Color-managed source','Decoding the same source pixels used by the encoder.');$('source-caption').textContent='SDR comparison reference';}
  else{showMedia('source-media',e.file,video,'Original '+e.file.name);const n=slots['source-media']?.node;if(n?.naturalWidth)$('source-caption').textContent=n.naturalWidth+' × '+n.naturalHeight;else if(n?.videoWidth)$('source-caption').textContent=n.videoWidth+' × '+n.videoHeight+' · '+n.duration.toFixed(1)+' s';else $('source-caption').textContent='Original file';}
  if(r?.output){showMedia('result-media',r.output,video,'Actual encoded result');$('result-size').textContent=formatBytes(r.output.size);$('result-caption').textContent=r.info.extension.toUpperCase()+' · '+r.info.width+' × '+r.info.height;const saving=100*(1-r.output.size/e.file.size);$('file-savings').textContent=(saving>=0?'−':'+')+Math.abs(saving).toFixed(1)+'%';}
  else{placeholder('result-media','output-'+e.id+'-'+previewMessage+(r?.info?.skipped?'skip':''),r?.info?.skipped?'Original retained':active?'Working…':'No encoded preview',r?.info?.skipped?'No size benefit.':previewMessage||(video?'Press Preview to encode this clip.':'Adjust settings or wait for the preview.'));$('result-size').textContent='—';$('result-caption').textContent=r?.info?.skipped?'Skipped':'Actual output will appear here';$('file-savings').textContent='—';}
  $('file-quality').textContent=r?.info?.psnr!=null?r.info.psnr.toFixed(1)+' dB':r?.output&&video?'QP '+(r===e?e.config.videoQp:settings().videoQp):'—';
- $('preview-note').textContent=r===e?(e.saveError||e.error||e.state):previewMessage||'Preview reflects current settings.';
+ const baseNote=r===e?(e.saveError||e.error||e.state):previewMessage||'Preview reflects current settings.';
+ const gainNote=r?.info?.notes?.find(n=>n.startsWith('HDR gain map detected')||n.startsWith('HDR gain-map signaling')||n.startsWith('HDR-base JPEG'));
+ $('preview-note').textContent=baseNote+(gainNote?' · '+(gainNote.startsWith('HDR-base JPEG')?'Approximate base-only rendering.':gainNote.startsWith('HDR gain-map signaling')?'Primary JPEG used; gain-map direction unavailable.':'SDR rendition; HDR enhancement omitted.'):'');
  $('download-selected').disabled=!e.output||r!==e||e.saving;
  $('preview').textContent=previewBusy?'Cancel preview':video?'Preview video':'Refresh preview';
 }
