@@ -13,7 +13,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           ref: deployment
       - uses: dtolnay/rust-toolchain@stable
@@ -43,6 +45,8 @@ jobs:
           include-hidden-files: true
       - name: Publish generated files to web branch
         uses: peaceiris/actions-gh-pages@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_branch: web
