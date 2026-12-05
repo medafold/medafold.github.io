@@ -9,13 +9,15 @@ pub type Result<T> = std::result::Result<T, String>;
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub photo_format: String, pub jpeg_quality: u8, pub photo_max_edge: u32,
-    pub min_psnr: f64, pub preserve_metadata: bool, pub skip_larger: bool,
+    pub min_psnr: f64, pub preserve_metadata: bool,
+    /// Legacy option retained for API compatibility; size no longer controls skipping.
+    pub skip_larger: bool,
     pub allow_color_loss: bool, pub video_qp: u8, pub video_max_edge: u32,
     pub video_preset: String, pub video_bitrate: u32,
 }
 impl Default for Settings {
     fn default() -> Self { Self { photo_format:"auto".into(), jpeg_quality:94,
-        photo_max_edge:0, min_psnr:38.0, preserve_metadata:true, skip_larger:true,
+        photo_max_edge:0, min_psnr:38.0, preserve_metadata:true, skip_larger:false,
         allow_color_loss:false, video_qp:20, video_max_edge:0,
         video_preset:"balanced".into(), video_bitrate:0 } }
 }
@@ -60,10 +62,20 @@ pub fn convert(bytes:&[u8], name:&str, config: JsValue) -> std::result::Result<C
 extern "C" {
     #[wasm_bindgen(js_namespace = globalThis, js_name = medafoldReportProgress, catch)]
     fn report_worker_progress(stage: &str) -> std::result::Result<(), JsValue>;
+    #[wasm_bindgen(js_namespace = globalThis, js_name = medafoldReportReference, catch)]
+    fn report_worker_reference(bytes: &[u8]) -> std::result::Result<(), JsValue>;
 }
 
 #[wasm_bindgen]
 pub fn convert_with_progress(bytes: &[u8], name: &str, config: JsValue) -> std::result::Result<Conversion, JsValue> {
+    convert_wasm_observed(bytes, name, config, false)
+}
+/// Emits the source reference from the SAME decode as the encoded result.
+#[wasm_bindgen]
+pub fn convert_with_reference(bytes: &[u8], name: &str, config: JsValue) -> std::result::Result<Conversion, JsValue> {
+    convert_wasm_observed(bytes, name, config, true)
+}
+fn convert_wasm_observed(bytes: &[u8], name: &str, config: JsValue, include_reference: bool) -> std::result::Result<Conversion, JsValue> {
     let settings: Settings = serde_wasm_bindgen::from_value(config)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
     let mut progress = |stage: &str| {
@@ -72,11 +84,18 @@ pub fn convert_with_progress(bytes: &[u8], name: &str, config: JsValue) -> std::
         #[cfg(not(target_arch = "wasm32"))]
         { let _ = stage; }
     };
-    convert_native_with_progress(bytes, name, &settings, &mut progress)
+    let mut reference = |data: &[u8]| {
+        #[cfg(target_arch = "wasm32")]
+        { let _ = report_worker_reference(data); }
+        #[cfg(not(target_arch = "wasm32"))]
+        { let _ = data; }
+    };
+    let observer: Option<&mut dyn FnMut(&[u8])> = if include_reference { Some(&mut reference) } else { None };
+    convert_native_with_progress(bytes, name, &settings, &mut progress, observer)
         .map(|output| Conversion { output })
         .map_err(|e| JsValue::from_str(&e))
 }
-/// Render a bounded reference image for formats the browser cannot decode.
+/// Render a bounded, color-profiled reference image for comparison.
 #[wasm_bindgen]
 pub fn preview_photo(bytes: &[u8], name: &str, config: JsValue) -> std::result::Result<Vec<u8>, JsValue> {
     let settings: Settings = serde_wasm_bindgen::from_value(config)
@@ -91,14 +110,14 @@ pub fn preview_photo_native(bytes: &[u8], name: &str, settings: &Settings) -> Re
     photo::reference_preview(bytes, &ext, settings)
 }
 pub fn convert_native(bytes:&[u8],name:&str,s:&Settings) -> Result<Output> {
-    convert_native_with_progress(bytes, name, s, &mut |_| {})
+    convert_native_with_progress(bytes, name, s, &mut |_| {}, None)
 }
-fn convert_native_with_progress(bytes: &[u8], name: &str, s: &Settings, progress: &mut dyn FnMut(&str)) -> Result<Output> {
+fn convert_native_with_progress(bytes: &[u8], name: &str, s: &Settings, progress: &mut dyn FnMut(&str), reference: Option<&mut dyn FnMut(&[u8])>) -> Result<Output> {
     if bytes.is_empty() || bytes.len()>350*1024*1024 { return Err("Empty file or above the 350 MiB safety limit.".into()); }
     if !(1..=100).contains(&s.jpeg_quality) || !s.min_psnr.is_finite() || !(0.0..=60.0).contains(&s.min_psnr) || s.video_qp>51 || s.photo_max_edge>12000 || s.video_max_edge>4096 || s.video_bitrate>100_000_000 {return Err("Invalid processing settings.".into());}
     let ext=name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     if matches!(ext.as_str(),"mp4"|"mov"|"m4v") { progress("Encoding video"); video::convert(bytes,&ext,s) }
-    else { photo::convert_with_progress(bytes,&ext,s,progress) }
+    else { photo::convert_with_progress(bytes,&ext,s,progress,reference) }
 }
 pub(crate) fn dimensions(w:u32,h:u32,edge:u32)->(u32,u32) {
     if edge==0 || w.max(h)<=edge { (w,h) } else {

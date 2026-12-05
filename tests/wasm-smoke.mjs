@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import init,{convert,convert_with_progress,preview_photo} from '../dist/pkg/medafold.js';
+import init,{convert,convert_with_progress,convert_with_reference,preview_photo} from '../dist/pkg/medafold.js';
 await init({module_or_path:fs.readFileSync(new URL('../dist/pkg/medafold_bg.wasm',import.meta.url))});
 // 4x4 RGB PPM isn't supported. Generate uncompressed PNG from standard bytes.
 import zlib from 'node:zlib';
@@ -19,6 +19,14 @@ const stages=[];
 globalThis.medafoldReportProgress=stage=>stages.push(stage);
 const progressed=convert_with_progress(png,'test.png',{photoFormat:'jpg',skipLarger:false,minPsnr:0});
 assert.deepEqual(progressed.take_bytes(),bytes,'Progress bridge must not change encoded bytes');progressed.free();
+let observedReference;
+globalThis.medafoldReportReference=data=>{observedReference=Uint8Array.from(data);};
+const observed=convert_with_reference(png,'test.png',{photoFormat:'jpg',skipLarger:true,minPsnr:0});
+assert.equal(observed.info().skipped,false,'Legacy skip-larger must not prevent output');
+assert.deepEqual(observed.take_bytes(),bytes,'Source reference must not change output');
+observed.free();
+assert.deepEqual(observedReference,reference,'Reference must use identical decoded pixels and metadata');
+delete globalThis.medafoldReportReference;
 delete globalThis.medafoldReportProgress;
 assert.ok(stages.includes('Decoding source image'));
 assert.ok(stages.some(x=>x.startsWith('Encoding JPG')));
@@ -26,3 +34,5 @@ assert.ok(stages.some(x=>x.startsWith('Comparing pixels')));
 assert.ok(stages.includes('Verifying embedded metadata'));
 assert.throws(()=>convert(new Uint8Array([1,2,3]),'bad.jpg',{}));
 console.log('WASM smoke: PNG-to-JPEG and corrupt-input rejection passed');
+
+await import("./timeout-unit.mjs");

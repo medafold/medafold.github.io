@@ -27,3 +27,6 @@
 
 .work-progress{display:block;width:100%;height:7px;margin-top:15px;accent-color:var(--accent)}
 .elapsed{display:block;margin-top:4px;font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted)}
+
+/* SDR comparison; the photo reference itself contains no HDR gain map. */
+.media img { dynamic-range-limit: standard; }

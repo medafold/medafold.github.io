@@ -45,7 +45,7 @@ Open http://localhost:8080. Do not open index.html with file://; WASM modules, w
 
 - Add or drop one or more files. The desktop workspace contains a file queue, a comparison area and an always-accessible inspector. On phones, use the Settings button to open the inspector.
 - Pick Detail, Balanced or Small using the icon-led profiles; adjust format/quality directly or expand Advanced and Metadata & saving for deeper options.
-- Photos automatically produce a real encoded preview when you select a file or adjust compression settings. The left pane shows the source; the right pane shows the actual encoded candidate. Encoder quality guard and skip-larger settings apply. No files are written during preview.
+- Photos automatically produce a real encoded preview when you select a file or adjust compression settings. The left pane shows a bounded, color-profiled SDR reference from the same Rust decode; the right pane shows the actual encoded candidate. The encoder quality guard and configurable elapsed-time limit apply. No files are written during preview.
 - HEIF/TIFF source references are rendered in Rust/WASM as color-profiled PNG thumbnails (maximum longest edge 1800 pixels). Other source images use native browser rendering. Fit / 100% inspects the displayed pixels, not necessarily full-resolution HEIF/TIFF source pixels.
 - For video, Preview video explicitly encodes the full clip and can take minutes. Native playback support varies by platform and input codec; if both videos are playable, Sync links play/pause and seeking. This is not guaranteed real-time video transcoding.
 - Info shows browser-exposed file attributes, capture time and camera when found in basic EXIF, GPS IFD presence, output EXIF/ICC/XMP payload checks for photos, MP4 creation time when present, output dimensions, and warnings. This is a bounded audit, not exhaustive vendor-specific metadata verification.
@@ -70,11 +70,12 @@ Open http://localhost:8080. Do not open index.html with file://; WASM modules, w
 | Audio | Copy compatible AAC samples without recompression |
 | Embedded metadata | Preserve where supported |
 | Color-loss permission | Off |
-| Larger output in same compatible format | Skip |
+| Processing time limit | Automatic: photo preview 3 min, photo encoding 10 min, video 30 min; adjustable 1–60 min |
+| Larger output in any format | Keep candidate for review, with a size warning |
 | Provenance sidecar | On |
 | Automatic save | On for writable directories; single-file download otherwise |
 
-Balanced and Compact profiles trade fidelity/resolution for output size and speed. JPEG PSNR is not subjective fidelity, nor a guarantee that small text or measurements stay intact. Video quantizer is a quality-control parameter, not an objective validation; video frame quality is not independently assessed by the application. No guaranteed compression ratio: modern HEIC/HEVC originals are often already efficient. Compatibility re-encoding to JPEG/H.264 may increase size. Choose lossless photo output for measurements, diagrams, overlays and artifacts that must remain pixel-exact; lossless applies to the supported decoded pixel data, not the entire original file.
+Balanced and Compact profiles trade fidelity/resolution for output size and speed. JPEG PSNR is not subjective fidelity, nor a guarantee that small text or measurements stay intact. Video quantizer is a quality-control parameter, not an objective validation; video frame quality is not independently assessed by the application. The per-file deadline includes reading, decode, reference generation, encoding and hashing. It terminates the worker, rejects late results and does not automatically retry the timed-out file. Browser background suspension can delay actual termination; keep the tab foregrounded. No guaranteed compression ratio: modern HEIC/HEVC originals are often already efficient. Compatibility re-encoding to JPEG/H.264 may increase size. Choose lossless photo output for measurements, diagrams, overlays and artifacts that must remain pixel-exact; lossless applies to the supported decoded pixel data, not the entire original file.
 
 ## Browser and hardware targets
 
@@ -86,7 +87,7 @@ No media upload or API calls. Application files are cached by a service worker f
 
 ## Safety, color, metadata and formats
 
-Detailed format restrictions, refusal policy, and verification steps are in [docs/engineering.md](docs/engineering.md). Read before deploying. Originals should always remain authoritative engineering evidence. The sidecar is provenance, not a substitute for embedded metadata or original metadata; hashes are not digital signatures. Some color cases and formats intentionally fail rather than generate a suspicious result.
+Detailed format restrictions, refusal policy, and verification steps are in [docs/engineering.md](docs/engineering.md). Read before deploying. Originals should always remain authoritative engineering evidence. The sidecar is provenance, not a substitute for embedded metadata or original metadata; hashes are not digital signatures. Both photo panes share the same decoded SDR interpretation and embedded ICC; color profiles remain even if optional metadata is disabled. Recognized SDR-base gain-map JPEGs are converted without the auxiliary HDR enhancement; unsupported or uncertain HDR-base sources fail closed. Nonstandard unprofiled PNG color is refused unless approximation is explicitly enabled. Some color cases and formats intentionally fail rather than generate a suspicious result. The reference is bounded to 1800 px, not a full-resolution proof or a complete HDR color-management system.
 
 ## Layout
 

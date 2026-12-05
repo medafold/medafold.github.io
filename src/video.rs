@@ -208,10 +208,9 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     if s.allow_color_loss{notes.push("Color approximation permitted; full-range/HDR inputs may look different.".into());}
     if cols.is_empty(){notes.push("No supported explicit video color tag; player defaults apply.".into());}
     if e.ow!=e.w||e.oh!=e.h{notes.push("Resized video; original track display geometry retained.".into());}
-    let compatible=v.entry.0==b"avc1" && ext=="mp4";
-    let skipped=s.skip_larger&&compatible&&result.len()>=bytes.len();
-    if skipped{notes.push("No size benefit; original retained.".into());}
-    if !compatible&&result.len()>=bytes.len(){notes.push("Compatibility output is larger than the input.".into());}
+    let _ = ext;
+    let skipped=false;
+    if result.len()>=bytes.len(){notes.push("Encoded output is not smaller than source; retained for review. File size does not cancel processing.".into());}
     Ok(Output{bytes:if skipped{vec![]}else{result},info:Info{extension:"mp4".into(),width:e.ow,height:e.oh,notes,psnr:None,skipped,metadata: Some(MetadataSummary { movie_created_unix, ..Default::default() })}})
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn invalid_boxes(){assert!(boxes(b"\0\0\0\x40abcd").is_err());}#[test]fn roundtrip_box(){let b=boxout(b"test",b"abc");assert_eq!(boxes(&b).unwrap()[0],(&b"test"[..],&b"abc"[..]));}#[test]fn annex_split(){assert_eq!(nal_units(b"\0\0\x01\x67\x22\0\0\0\x01\x68"),vec![&b"\x67\x22"[..],&b"\x68"[..]]);}}

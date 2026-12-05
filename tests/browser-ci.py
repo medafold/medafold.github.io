@@ -22,6 +22,9 @@ with sync_playwright() as p:
     def ensure_preview():
         page.locator('#result-media img').wait_for(timeout=60000)
         expect(page.locator('#result-media img')).to_have_js_property('naturalWidth', 48, timeout=60000)
+        expect(page.locator('#source-media img')).to_have_js_property('naturalWidth', 48, timeout=60000)
+        assert page.locator('#source-media img').evaluate('async img => (await fetch(img.src)).headers.get("Content-Type")') == 'image/png'
+        expect(page.locator('#source-label')).to_have_text('SOURCE · SDR')
     def compress():
         page.locator('#photoFormat').select_option('jpg')
         page.locator('#quality-tab details').nth(0).locator('summary').click()
@@ -75,7 +78,7 @@ with sync_playwright() as p:
       window.Worker = class {
         constructor() { queueMicrotask(() => this.onmessage?.({data:{type:'ready'}})); }
         postMessage(m) { queueMicrotask(() => this.onmessage?.({data:{type:'progress',id:m.id,stage:'Decoding source image'}})); }
-        terminate() {}
+        terminate() { window.terminatedWorkers = (window.terminatedWorkers || 0) + 1; }
       };
     """)
     stalled_page.goto(url)
@@ -84,7 +87,19 @@ with sync_playwright() as p:
     stalled_page.clock.run_for(1000)
     expect(stalled_page.locator('#preview-note')).to_contain_text('Decoding source image')
     stalled_page.clock.fast_forward(61_000)
+    expect(stalled_page.locator('#preview-note')).to_contain_text('Decoding source image')
+    assert stalled_page.evaluate('window.terminatedWorkers || 0') == 0, 'No idle cutoff'
+    stalled_page.clock.fast_forward(120_000)
     expect(stalled_page.locator('#preview-note')).to_contain_text('Timed out')
+    assert stalled_page.evaluate('window.terminatedWorkers || 0') == 1
+    stalled_page.clock.fast_forward(20_000)
+    assert stalled_page.evaluate('window.terminatedWorkers || 0') == 1, 'No automatic retry'
+    stalled_page.locator('#quality-tab details').nth(0).locator('summary').click()
+    stalled_page.locator('#timeBudget').select_option('1')
+    stalled_page.clock.run_for(1000)
+    stalled_page.clock.fast_forward(61_000)
+    expect(stalled_page.locator('#preview-note')).to_contain_text('Timed out after 60 s')
+    assert stalled_page.evaluate('window.terminatedWorkers || 0') == 2
     expect(stalled_page.locator('#preview')).to_have_text('Refresh preview')
     expect(stalled_page.locator('#preview-elapsed')).to_be_hidden()
     stalled.close()
