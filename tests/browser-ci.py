@@ -1,5 +1,5 @@
 """Browser integration test against the actually compiled Rust/WASM distribution."""
-import functools, hashlib, http.server, pathlib, threading, struct, zlib
+import functools, json, hashlib, http.server, pathlib, threading, struct, zlib
 from playwright.sync_api import expect, sync_playwright
 root = pathlib.Path(__file__).resolve().parents[1] / 'dist'
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -55,7 +55,15 @@ with sync_playwright() as p:
         assert hashlib.sha256(data).hexdigest() == before, 'Preview and saved output must be bit-identical'
         assert download.value.suggested_filename.startswith('fixture_fold_')
         expect(page.locator('#start')).to_be_disabled(timeout=60000)
-    compress()
+        return data
+    jpeg = compress()
+    # A version-only ISO marker must not be mistaken for an HDR-base declaration.
+    payload = b'urn:iso:std:iso:ts:21496:-1\0' + bytes(4)
+    jpeg_with_marker = jpeg[:2] + b'\xff\xe2' + struct.pack('>H', len(payload)+2) + payload + jpeg[2:]
+    page.locator('#clear').click()
+    page.locator('#files').set_input_files({'name':'gainmap-primary.jpg','mimeType':'image/jpeg','buffer':jpeg_with_marker})
+    ensure_preview()
+    expect(page.locator('#preview-note')).to_contain_text('Actual encoded output', timeout=60000)
     context.set_offline(True)
     page.reload()
     page.locator('#engine.ready').wait_for(timeout=60000)
@@ -74,9 +82,10 @@ with sync_playwright() as p:
     stalled = browser.new_context(service_workers='block')
     stalled_page = stalled.new_page()
     stalled_page.clock.install()
-    stalled_page.add_init_script("""
+    release_id = json.loads((root/'release.json').read_text())['id']
+    stalled_page.add_init_script('window.testRevision = '+json.dumps(release_id)+';'+"""
       window.Worker = class {
-        constructor() { queueMicrotask(() => this.onmessage?.({data:{type:'ready'}})); }
+        constructor() { queueMicrotask(() => this.onmessage?.({data:{type:'ready',revision:window.testRevision}})); }
         postMessage(m) { queueMicrotask(() => this.onmessage?.({data:{type:'progress',id:m.id,stage:'Decoding source image'}})); }
         terminate() { window.terminatedWorkers = (window.terminatedWorkers || 0) + 1; }
       };

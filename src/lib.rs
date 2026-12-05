@@ -5,6 +5,12 @@ mod photo;
 mod gainmap;
 mod video;
 
+/// Release handshake: the UI and worker must match this compiled engine.
+#[wasm_bindgen]
+pub fn engine_revision() -> String {
+    option_env!("MEDAFOLD_BUILD_ID").unwrap_or("development").to_owned()
+}
+
 pub type Result<T> = std::result::Result<T, String>;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]

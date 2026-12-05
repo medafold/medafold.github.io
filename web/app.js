@@ -1,6 +1,8 @@
 // Browser boundary: workspace state, file permissions and presentation only.
 // All decoding, encoding, pixel comparison and embedded metadata inspection are Rust/WASM.
 const $=id=>document.getElementById(id);
+const ENGINE_BUILD='__MEDAFOLD_ENGINE_BUILD__';
+const WORKER_URL=new URL('./worker.js',import.meta.url);
 const controls=['photoFormat','jpegQuality','photoMaxEdge','minPsnr','preserveMetadata','timeBudget','allowColorLoss','videoQp','videoMaxEdge','videoPreset','videoBitrate','sidecar','autoSave','suffix'];
 const profiles={quality:[94,0,38,20,0,'balanced'],balanced:[90,2560,35,24,1920,'balanced'],compact:[84,1920,30,29,1280,'fast']};
 let entries=[],dest=null,selected=null,channel=null,ready=false,running=false,cancelling=false,sequence=0,requestId=0,previewEpoch=0,previewTimer=null,previewBusy=false,previewMessage='',sync=true,nativeZoom=false;
@@ -36,7 +38,7 @@ function closeChannel(reason='Cancelled'){
 }
 function openChannel(){
  if(channel)return channel;
- const w=new Worker('./worker.js',{type:'module'});let resolveReady,rejectReady;
+ const w=new Worker(WORKER_URL,{type:'module'});let resolveReady,rejectReady;
  const c={worker:w,task:null,startTimer:null,
   ready:new Promise((res,rej)=>{resolveReady=res;rejectReady=rej;}),
   fail(err){clearTimeout(c.startTimer);rejectReady(err);if(c.task){const t=c.task;c.task=null;clearInterval(t.timer);t.reject(err);}}
@@ -47,8 +49,9 @@ function openChannel(){
  },STARTUP_TIMEOUT_MS);
  w.onmessage=({data:m})=>{
   if(channel!==c)return;
-  if(m.type==='ready'){clearTimeout(c.startTimer);ready=true;engineStatus('ready','Engine ready');resolveReady();render();return;}
-  if(m.type==='fatal'){engineStatus('failed','Engine unavailable');closeChannel(String(m.error));return;}
+  if(m.type==='ready'&&m.revision!==ENGINE_BUILD){closeChannel('Engine release mismatch. Open Medafold online and reload to install the current release.');engineStatus('failed','Update required');return;}
+  if(m.type==='ready'){clearTimeout(c.startTimer);ready=true;engineStatus('ready','Engine ready');$('engine').title='Rust/WASM release '+ENGINE_BUILD;resolveReady();render();return;}
+  if(m.type==='fatal'){closeChannel(String(m.error));engineStatus('failed','Engine unavailable');return;}
   if(!c.task||m.id!==c.task.id)return;
   const t=c.task;
   if(t.expired()){t.abortTimeout();return;}
@@ -268,4 +271,38 @@ $('cancel').onclick=()=>{cancelling=true;closeChannel('Cancelled by user');msg('
 $('clear').onclick=()=>{if(!running&&!entries.some(e=>e.saving)){clearPreviewJob();entries=[];select(null);render();msg('Workspace cleared. Saved files are unaffected.');restartIdle();}};
 $('report').onclick=()=>download(jsonBlob(entries.filter(e=>e.config).map(provenance)),'medafold_report_'+new Date().toISOString().slice(0,10)+'.json');
 restartIdle();render();
-if('serviceWorker'in navigator){navigator.serviceWorker.register('./sw.js').then(async()=>{await navigator.serviceWorker.ready;$('offline').textContent='Offline assets installed';}).catch(()=>{$('offline').textContent='Offline install unavailable';});}else $('offline').textContent='Offline install unsupported';
+// The service worker is rooted at the site, not the immutable release folder.
+if('serviceWorker'in navigator){
+ const sw=navigator.serviceWorker;
+ const offline=$('offline');
+ let probeEpoch=0;
+ async function checkOffline(worker){
+  const epoch=++probeEpoch;
+  if(!worker){offline.textContent='Offline assets installing';return;}
+  const revision=await new Promise(resolve=>{
+   const port=new MessageChannel();
+   const finish=value=>{clearTimeout(timer);port.port1.close();resolve(value);};
+   const timer=setTimeout(()=>finish(null),1800);
+   port.port1.onmessage=e=>finish(e.data?.revision||null);
+   try{worker.postMessage({type:'medafold-release'},[port.port2]);}
+   catch{finish(null);}
+  });
+  if(epoch!==probeEpoch)return;
+  if(revision===ENGINE_BUILD){
+   offline.textContent='Offline assets installed';
+   offline.title='Verified release '+revision;
+  }else if(revision){
+   offline.textContent='New release installed · reload when finished';
+   offline.title='Finish or save current work before refreshing. Your files are not stored by Medafold.';
+  }else{
+   offline.textContent='Offline update pending · keep online';
+   offline.title='Waiting for the verified release to install.';
+  }
+ }
+ sw.addEventListener('controllerchange',()=>checkOffline(sw.controller));
+ sw.register('./sw.js',{updateViaCache:'none'}).then(async registration=>{
+  if(navigator.onLine)registration.update().catch(()=>{});
+  await sw.ready;
+  checkOffline(sw.controller||registration.active);
+ }).catch(()=>{offline.textContent='Offline install unavailable';});
+}else $('offline').textContent='Offline install unsupported';

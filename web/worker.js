@@ -1,7 +1,14 @@
 // Rust/WASM performs media algorithms; this worker transports bytes and real progress stages.
-import init,{convert_with_progress,convert_with_reference,preview_photo} from './pkg/medafold.js';
-const ready=init();
-ready.then(()=>postMessage({type:'ready'})).catch(e=>postMessage({type:'fatal',error:String(e)}));
+import * as engine from './pkg/medafold.js';
+const ENGINE_BUILD='__MEDAFOLD_ENGINE_BUILD__';
+const {convert_with_progress,convert_with_reference,preview_photo}=engine;
+const ready=(async()=>{
+ await engine.default();
+ if(typeof engine.engine_revision!=='function'||engine.engine_revision()!==ENGINE_BUILD)
+  throw Error('WASM engine release mismatch. Open Medafold online and reload.');
+ return ENGINE_BUILD;
+})();
+ready.then(revision=>postMessage({type:'ready',revision})).catch(e=>postMessage({type:'fatal',error:String(e)}));
 const sha256=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('');
 self.onmessage=async ({data:m})=>{
  if(!['preview','convert','source'].includes(m.type))return;

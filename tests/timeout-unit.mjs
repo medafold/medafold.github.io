@@ -4,17 +4,17 @@ import vm from 'node:vm';
 import assert from 'node:assert/strict';
 const app=fs.readFileSync(new URL('../web/app.js',import.meta.url),'utf8');
 const code=app.slice(app.indexOf('const STARTUP_TIMEOUT_MS'),app.indexOf('function restartIdle'));
-let now=0,workers=[],intervals=new Map(),timers=new Map(),serial=0;
+let now=0,workers=[],intervals=new Map(),timers=new Map(),serial=0,nextRevision='test-release';
 const ctx=vm.createContext({
  performance:{now:()=>now}, setInterval:f=>{intervals.set(++serial,f);return serial;},clearInterval:i=>intervals.delete(i),
  setTimeout:f=>{timers.set(++serial,f);return serial;},clearTimeout:i=>timers.delete(i),
  Worker:class{
-  constructor(){workers.push(this);queueMicrotask(()=>this.onmessage({data:{type:'ready'}}));}
+  constructor(){workers.push(this);queueMicrotask(()=>this.onmessage({data:{type:'ready',revision:nextRevision}}));}
   terminate(){this.terminated=true;}
   postMessage(m){this.job=m;this.emit('progress',{stage:'Encoding JPG'});}
   emit(type,extra={}){this.onmessage({data:{type,id:this.job.id,...extra}});}
  },
- channel:null,ready:false,requestId:0,running:false,selected:null,
+ ENGINE_BUILD:'test-release',WORKER_URL:'./worker.js',channel:null,ready:false,requestId:0,running:false,selected:null,
  isVideo:e=>e.video===true,needsRustPreview:()=>true,engineStatus(){},render(){},renderComparison(){},msg(){},$:()=>({hidden:false})
 });
 vm.runInContext(code,ctx);
@@ -43,4 +43,10 @@ let d=await start(3);ctx.closeChannel('Cancelled by user');
 await assert.rejects(d.promise,/Cancelled by user/);assert.equal(d.worker.terminated,true);
 assert.equal(ctx.jobLimits({video:false},'convert',{timeBudget:0}),600_000);
 assert.equal(ctx.jobLimits({video:true},'preview',{timeBudget:0}),1_800_000);
-console.log('Deadline, no idle cutoff, late result rejection, cancellation, and worker cleanup passed.');
+ctx.closeChannel();
+nextRevision='obsolete-release';
+let mismatch=await start();
+await assert.rejects(mismatch.promise,/Engine release mismatch/);
+assert.equal(mismatch.worker.terminated,true);
+assert.equal(mismatch.worker.job,undefined,'Wrong release must never receive media bytes');
+console.log('Release handshake, deadline, no idle cutoff, late result rejection, cancellation, and worker cleanup passed.');
