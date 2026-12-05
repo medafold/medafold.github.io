@@ -5,6 +5,7 @@ export const __wbg_conversion_free: (a: number, b: number) => void;
 export const conversion_info: (a: number) => [number, number, number];
 export const conversion_take_bytes: (a: number) => [number, number];
 export const convert: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
+export const preview_photo: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
 export const __wbindgen_free: (a: number, b: number, c: number) => void;
