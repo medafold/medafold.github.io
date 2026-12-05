@@ -1,1 +1,1 @@
-self.BUILD_ID="28c851a622d9f2fc";self.ASSETS=["./app.js", "./guide.html", "./icon.svg", "./index.html", "./manifest.webmanifest", "./pkg/medafold.d.ts", "./pkg/medafold.js", "./pkg/medafold_bg.wasm", "./pkg/medafold_bg.wasm.d.ts", "./style.css", "./worker.js"];
+self.BUILD_ID="189ebcf2cca1d88e";self.ASSETS=["./app.js", "./guide.html", "./icon.svg", "./index.html", "./manifest.webmanifest", "./pkg/medafold.d.ts", "./pkg/medafold.js", "./pkg/medafold_bg.wasm", "./pkg/medafold_bg.wasm.d.ts", "./style.css", "./worker.js"];

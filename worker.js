@@ -1,5 +1,5 @@
 // Rust/WASM performs media algorithms; this worker transports bytes and real progress stages.
-import init,{convert_with_progress,preview_photo} from './pkg/medafold.js';
+import init,{convert_with_progress,convert_with_reference,preview_photo} from './pkg/medafold.js';
 const ready=init();
 ready.then(()=>postMessage({type:'ready'})).catch(e=>postMessage({type:'fatal',error:String(e)}));
 const sha256=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('');
@@ -11,7 +11,7 @@ self.onmessage=async ({data:m})=>{
   await ready;
   progress('Reading source file');
   const bytes=new Uint8Array(await m.file.arrayBuffer());
-  if(m.source||m.type==='source'){
+  if(m.type==='source'){
    progress('Decoding source reference');
    try{const output=preview_photo(bytes,m.file.name,m.settings);postMessage({type:'source',id:m.id,output},[output.buffer]);}
    catch(err){postMessage({type:'source',id:m.id,error:String(err)});}
@@ -20,12 +20,15 @@ self.onmessage=async ({data:m})=>{
   progress('Calculating original SHA-256');
   const originalHash=await sha256(bytes);
   globalThis.medafoldReportProgress=progress;
-  result=convert_with_progress(bytes,m.file.name,m.settings);
+  let referenceSent=false;
+  globalThis.medafoldReportReference=bytes=>{const output=Uint8Array.from(bytes);referenceSent=true;postMessage({type:'source',id:m.id,output},[output.buffer]);};
+  result=(m.source?convert_with_reference:convert_with_progress)(bytes,m.file.name,m.settings);
+  if(m.source&&!referenceSent)postMessage({type:'source',id:m.id,error:'The color-profiled source reference could not be rendered.'});
   progress('Preparing output');
   const info=result.info(),output=result.take_bytes();
   progress('Calculating output SHA-256');
   const hash=output.length?await sha256(output):null;
   postMessage({type:'result',id:m.id,info,originalHash,hash,output},[output.buffer]);
  }catch(e){postMessage({type:'error',id:m.id,error:String(e)});}
- finally{delete globalThis.medafoldReportProgress;result?.free();}
+ finally{delete globalThis.medafoldReportProgress;delete globalThis.medafoldReportReference;result?.free();}
 };

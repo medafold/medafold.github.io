@@ -14,7 +14,12 @@ export function convert(bytes: Uint8Array | number[], name: string, config: any)
 export function convert_with_progress(bytes: Uint8Array | number[], name: string, config: any): Conversion;
 
 /**
- * Render a bounded reference image for formats the browser cannot decode.
+ * Emits the source reference from the SAME decode as the encoded result.
+ */
+export function convert_with_reference(bytes: Uint8Array | number[], name: string, config: any): Conversion;
+
+/**
+ * Render a bounded, color-profiled reference image for comparison.
  */
 export function preview_photo(bytes: Uint8Array | number[], name: string, config: any): Uint8Array;
 
@@ -27,6 +32,7 @@ export interface InitOutput {
     readonly conversion_take_bytes: (a: number) => [number, number];
     readonly convert: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
     readonly convert_with_progress: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
+    readonly convert_with_reference: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
     readonly preview_photo: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

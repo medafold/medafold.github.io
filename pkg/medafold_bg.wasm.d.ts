@@ -6,6 +6,7 @@ export const conversion_info: (a: number) => [number, number, number];
 export const conversion_take_bytes: (a: number) => [number, number];
 export const convert: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
 export const convert_with_progress: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
+export const convert_with_reference: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
 export const preview_photo: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

@@ -90,7 +90,33 @@ export function convert_with_progress(bytes, name, config) {
 }
 
 /**
- * Render a bounded reference image for formats the browser cannot decode.
+ * Emits the source reference from the SAME decode as the encoded result.
+ * @param {Uint8Array | number[]} bytes
+ * @param {string} name
+ * @param {any} config
+ * @returns {Conversion}
+ */
+export function convert_with_reference(bytes, name, config) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.convert_with_reference(ptr0, len0, ptr1, len1, config);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return Conversion.__wrap(ret[0]);
+}
+
+/**
+ * Render a bounded, color-profiled reference image for comparison.
  * @param {Uint8Array | number[]} bytes
  * @param {string} name
  * @param {any} config
@@ -214,6 +240,9 @@ function __wbg_get_imports() {
         },
         __wbg_medafoldReportProgress_e158417af7745718: function() { return handleError(function (arg0, arg1) {
             globalThis.medafoldReportProgress(getStringFromWasm0(arg0, arg1));
+        }, arguments); },
+        __wbg_medafoldReportReference_117b5f5cdcf5edca: function() { return handleError(function (arg0, arg1) {
+            globalThis.medafoldReportReference(getArrayU8FromWasm0(arg0, arg1));
         }, arguments); },
         __wbg_new_13de428334042d26: function(arg0) {
             const ret = new Uint8Array(arg0);

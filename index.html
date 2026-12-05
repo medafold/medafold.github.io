@@ -38,7 +38,7 @@
     <span class="format-list">HEIC · JPEG · PNG · WEBP · TIFF · MOV · MP4</span>
    </div>
    <div id="comparison" class="comparison" hidden>
-    <article class="pane original"><header><span><i></i> ORIGINAL</span><strong id="source-size">—</strong></header><div class="media" id="source-media"></div><footer id="source-caption">Source file</footer></article>
+    <article class="pane original"><header><span><i></i> <span id="source-label">SOURCE · SDR</span></span><strong id="source-size">—</strong></header><div class="media" id="source-media"></div><footer id="source-caption">Source file</footer></article>
     <article class="pane output"><header><span><i></i> ENCODED</span><strong id="result-size">—</strong></header><div class="media" id="result-media"></div><footer id="result-caption">Waiting for preview</footer></article>
    </div>
   </div>
@@ -57,6 +57,7 @@
    <div class="mode-heading"><span class="eyebrow icon-label"><svg class="ico" aria-hidden="true"><use href="#ic-video"/></svg> VIDEO</span><span class="tag">H.264 / MP4</span></div>
    <label for="videoQp">Quality · QP <output id="qpValue">20</output></label><input id="videoQp" type="range" min="0" max="51" value="20"><div class="range-labels"><span>Higher quality</span><span>Smaller size</span></div>
    <details><summary><span><svg class="ico" aria-hidden="true"><use href="#ic-gear"/></svg> Advanced</span></summary>
+    <label for="timeBudget">Processing time limit</label><select id="timeBudget"><option value="0">Automatic</option><option value="1">1 minute</option><option value="3">3 minutes</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="30">30 minutes</option><option value="60">60 minutes</option></select><p class="description">Actual elapsed time per file, not file size. Automatic: 3 min photo preview, 10 min photo export, 30 min video.</p>
     <label for="photoMaxEdge">Photo longest edge</label><select id="photoMaxEdge"><option value="0">Original</option><option value="4096">4096</option><option value="2560">2560</option><option value="1920">1920</option><option value="1280">1280</option></select>
     <label for="minPsnr">Minimum RGB PSNR <output id="psnrValue">38 dB</output></label><input id="minPsnr" type="range" min="0" max="60" value="38"><p class="description">JPEG pixel guard; 0 disables it.</p>
     <label for="videoMaxEdge">Video longest edge</label><select id="videoMaxEdge"><option value="0">Original</option><option value="2160">2160</option><option value="1920">1920</option><option value="1280">1280</option></select>
@@ -65,7 +66,6 @@
    </details>
    <details><summary><span><svg class="ico" aria-hidden="true"><use href="#ic-shield"/></svg> Metadata &amp; saving</span></summary>
     <label class="check"><input type="checkbox" id="preserveMetadata" checked> Preserve embedded metadata</label>
-    <label class="check"><input type="checkbox" id="skipLarger" checked> Skip larger compatible files</label>
     <label class="check"><input type="checkbox" id="allowColorLoss"> Allow color approximation</label>
     <label class="check"><input type="checkbox" id="sidecar" checked> Save provenance JSON</label>
     <label class="check"><input type="checkbox" id="autoSave" checked> Auto-save to granted folder</label>
