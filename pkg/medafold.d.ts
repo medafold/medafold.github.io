@@ -11,6 +11,8 @@ export class Conversion {
 
 export function convert(bytes: Uint8Array | number[], name: string, config: any): Conversion;
 
+export function convert_with_progress(bytes: Uint8Array | number[], name: string, config: any): Conversion;
+
 /**
  * Render a bounded reference image for formats the browser cannot decode.
  */
@@ -24,10 +26,13 @@ export interface InitOutput {
     readonly conversion_info: (a: number) => [number, number, number];
     readonly conversion_take_bytes: (a: number) => [number, number];
     readonly convert: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
+    readonly convert_with_progress: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
     readonly preview_photo: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_exn_store: (a: number) => void;
+    readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_start: () => void;

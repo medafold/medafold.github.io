@@ -65,6 +65,31 @@ export function convert(bytes, name, config) {
 }
 
 /**
+ * @param {Uint8Array | number[]} bytes
+ * @param {string} name
+ * @param {any} config
+ * @returns {Conversion}
+ */
+export function convert_with_progress(bytes, name, config) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.convert_with_progress(ptr0, len0, ptr1, len1, config);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return Conversion.__wrap(ret[0]);
+}
+
+/**
  * Render a bounded reference image for formats the browser cannot decode.
  * @param {Uint8Array | number[]} bytes
  * @param {string} name
@@ -187,6 +212,9 @@ function __wbg_get_imports() {
             const ret = arg0.length;
             return ret;
         },
+        __wbg_medafoldReportProgress_e158417af7745718: function() { return handleError(function (arg0, arg1) {
+            globalThis.medafoldReportProgress(getStringFromWasm0(arg0, arg1));
+        }, arguments); },
         __wbg_new_13de428334042d26: function(arg0) {
             const ret = new Uint8Array(arg0);
             return ret;
@@ -241,6 +269,12 @@ function __wbg_get_imports() {
 const ConversionFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_conversion_free(ptr, 1));
+
+function addToExternrefTable0(obj) {
+    const idx = wasm.__externref_table_alloc();
+    wasm.__wbindgen_externrefs.set(idx, obj);
+    return idx;
+}
 
 function debugString(val) {
     switch (typeof val) {
@@ -324,6 +358,15 @@ function getUint8ArrayMemory0() {
         cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
     }
     return cachedUint8ArrayMemory0;
+}
+
+function handleError(f, args) {
+    try {
+        return f.apply(this, args);
+    } catch (e) {
+        const idx = addToExternrefTable0(e);
+        wasm.__wbindgen_exn_store(idx);
+    }
 }
 
 function isLikeNone(x) {
