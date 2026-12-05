@@ -41,15 +41,19 @@ python3 -m http.server 8080 --directory dist
 
 Open http://localhost:8080. Do not open index.html with file://; WASM modules, workers and service workers need a secure origin (HTTPS or localhost). Hosting is static; a localhost server is only needed for developer testing. End users do not install Rust, Node, Python, FFmpeg or any plugins.
 
-## Usage
+## Usage — preview-first workspace
 
-- Drop one or more media files or use **Choose files**.
-- On supporting desktop browsers, **open a source folder** queues its supported immediate children and grants write access to the same folder. For files selected individually, **Change** lets you choose the original folder explicitly. The browser never exposes the source parent path. No recursive folder scanning.
-- The default profile is Quality first. Set options before selecting Compress files; settings are snapshotted per batch.
-- A separate worker isolates a conversion from the UI and is recreated between files to reclaim WASM memory. Cancel terminates the current computation; an in-progress disk write may complete. Files already saved remain saved.
-- Each output receives a suffix and random identifier, e.g. IMG_1205_fold_43e82ab1-9c.png. The source is never opened for writing. The app checks that a generated output filename does not exist. The browser API lacks atomic exclusive-create; a concurrent external writer racing precisely between the check and create is not preventable. Use a dedicated output folder if this risk matters.
-- Without folder access, each successful result can be downloaded. Browser settings decide the physical download destination. A sidecar may require permission for multiple downloads.
-- Export report gathers the processing results, original and output hashes, metadata warnings, and settings into JSON. Save completed outputs and remove files from the queue to free memory.
+- Add or drop one or more files. The desktop workspace contains a file queue, a comparison area and an always-accessible inspector. On phones, use the Settings button to open the inspector.
+- Pick Detail, Balanced or Small using the icon-led profiles; adjust format/quality directly or expand Advanced and Metadata & saving for deeper options.
+- Photos automatically produce a real encoded preview when you select a file or adjust compression settings. The left pane shows the source; the right pane shows the actual encoded candidate. Encoder quality guard and skip-larger settings apply. No files are written during preview.
+- HEIF/TIFF source references are rendered in Rust/WASM as color-profiled PNG thumbnails (maximum longest edge 1800 pixels). Other source images use native browser rendering. Fit / 100% inspects the displayed pixels, not necessarily full-resolution HEIF/TIFF source pixels.
+- For video, Preview video explicitly encodes the full clip and can take minutes. Native playback support varies by platform and input codec; if both videos are playable, Sync links play/pause and seeking. This is not guaranteed real-time video transcoding.
+- Info shows browser-exposed file attributes, capture time and camera when found in basic EXIF, GPS IFD presence, output EXIF/ICC/XMP payload checks for photos, MP4 creation time when present, output dimensions, and warnings. This is a bounded audit, not exhaustive vendor-specific metadata verification.
+- Use Compress / Save result for one file or Compress all for a batch. An unchanged selected preview is reused bit-for-bit. With the default auto-save, single results download if no folder is granted; a batch can be saved/downloaded after review. A writable source/output folder permits automatic saving.
+- Open folder queues its supported immediate children and grants access to that folder. Individual file selection does not reveal a parent directory; choose the desired folder explicitly. Mobile browsers may offer download-only saving.
+- A worker isolates conversion, and cancellation terminates active computation. An in-progress file write may finish. Completed outputs remain available. Clear/remove files to release references and memory.
+- Every output uses a suffix and random identifier, checks that the target does not exist, and does not intentionally open originals for writing. The browser has no atomic exclusive-create operation; use a dedicated output folder if an independent concurrent writer might race.
+- Export Report for original modification times, SHA-256 hashes, result metadata, warnings, and settings. Embedded timestamps differ from filesystem timestamps; browsers cannot restore creation or modification timestamps. Multiple downloads may require browser permission.
 
 ## Default settings
 
@@ -68,7 +72,7 @@ Open http://localhost:8080. Do not open index.html with file://; WASM modules, w
 | Color-loss permission | Off |
 | Larger output in same compatible format | Skip |
 | Provenance sidecar | On |
-| Automatic save | On if a writable directory is selected |
+| Automatic save | On for writable directories; single-file download otherwise |
 
 Balanced and Compact profiles trade fidelity/resolution for output size and speed. JPEG PSNR is not subjective fidelity, nor a guarantee that small text or measurements stay intact. Video quantizer is a quality-control parameter, not an objective validation; video frame quality is not independently assessed by the application. No guaranteed compression ratio: modern HEIC/HEVC originals are often already efficient. Compatibility re-encoding to JPEG/H.264 may increase size. Choose lossless photo output for measurements, diagrams, overlays and artifacts that must remain pixel-exact; lossless applies to the supported decoded pixel data, not the entire original file.
 

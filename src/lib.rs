@@ -24,6 +24,20 @@ impl Default for Settings {
 pub struct Info {
     pub extension: String, pub width: u32, pub height:u32, pub notes:Vec<String>,
     pub psnr: Option<f64>, pub skipped: bool,
+    pub metadata: Option<MetadataSummary>,
+}
+/// Embedded metadata audit. Values describe the actual output, not a promise
+/// that every vendor-specific tag survived.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetadataSummary {
+    pub capture_time: Option<String>,
+    pub camera: Option<String>,
+    pub exif: Option<String>,
+    pub icc: Option<String>,
+    pub xmp: Option<String>,
+    pub gps: Option<String>,
+    pub movie_created_unix: Option<i64>,
 }
 pub struct Output { pub bytes:Vec<u8>, pub info:Info }
 #[wasm_bindgen]
@@ -39,6 +53,20 @@ impl Conversion {
 pub fn convert(bytes:&[u8], name:&str, config: JsValue) -> std::result::Result<Conversion,JsValue> {
     let s:Settings=serde_wasm_bindgen::from_value(config).map_err(|e|JsValue::from_str(&e.to_string()))?;
     convert_native(bytes,name,&s).map(|output| Conversion{output}).map_err(|e|JsValue::from_str(&e))
+}
+/// Render a bounded reference image for formats the browser cannot decode.
+#[wasm_bindgen]
+pub fn preview_photo(bytes: &[u8], name: &str, config: JsValue) -> std::result::Result<Vec<u8>, JsValue> {
+    let settings: Settings = serde_wasm_bindgen::from_value(config)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    preview_photo_native(bytes, name, &settings).map_err(|e| JsValue::from_str(&e))
+}
+pub fn preview_photo_native(bytes: &[u8], name: &str, settings: &Settings) -> Result<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() > 350 * 1024 * 1024 {
+        return Err("Empty file or above the 350 MiB safety limit.".into());
+    }
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    photo::reference_preview(bytes, &ext, settings)
 }
 pub fn convert_native(bytes:&[u8],name:&str,s:&Settings) -> Result<Output> {
     if bytes.is_empty() || bytes.len()>350*1024*1024 { return Err("Empty file or above the 350 MiB safety limit.".into()); }

@@ -1,4 +1,4 @@
-use crate::{Result,Settings,Info,Output,dimensions};
+use crate::{Result,Settings,Info,Output,MetadataSummary,dimensions};
 use image::{DynamicImage,ImageDecoder,ImageEncoder,ImageReader,ExtendedColorType,GenericImageView};
 use image::codecs::{jpeg::JpegEncoder,png::{PngEncoder,CompressionType,FilterType},webp::WebPEncoder};
 use std::io::Cursor;
@@ -87,6 +87,108 @@ fn encode(im:&DynamicImage,fmt:&str,q:u8,src:&Source,s:&Settings)->Result<Vec<u8
         _=>return Err("Invalid photo format.".into())
     } Ok(out)
 }
+/// Reference thumbnail preserves decoder color profile and orientation tags.
+/// Never used as input to the compression algorithm.
+pub(crate) fn reference_preview(bytes: &[u8], ext: &str, settings: &Settings) -> Result<Vec<u8>> {
+    let mut cfg = settings.clone();
+    cfg.photo_format = "png".into();
+    cfg.preserve_metadata = true;
+    let mut src = decode(bytes, ext, &cfg)?;
+    let (w, h) = src.image.dimensions();
+    let (nw, nh) = dimensions(w, h, 1800);
+    if (w, h) != (nw, nh) {
+        src.image = src.image.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3);
+        if let Some(e) = &mut src.exif { normalize_exif(e, false); }
+    }
+    encode(&src.image, "png", 100, &src, &cfg)
+}
+
+/// Bounded TIFF/EXIF IFD reader for common provenance attributes.
+/// Does not follow maker notes or untrusted recursive links.
+fn exif_facts(bytes: &[u8]) -> (Option<String>, Option<String>, bool) {
+    let b = bytes.strip_prefix(b"Exif\0\0").unwrap_or(bytes);
+    let le = match b.get(..2) {
+        Some(x) if x == b"II" => true,
+        Some(x) if x == b"MM" => false,
+        _ => return (None, None, false),
+    };
+    let read16 = |p: usize| -> Option<u16> {
+        let x: [u8; 2] = b.get(p..p.checked_add(2)?)?.try_into().ok()?;
+        Some(if le { u16::from_le_bytes(x) } else { u16::from_be_bytes(x) })
+    };
+    let read32 = |p: usize| -> Option<u32> {
+        let x: [u8; 4] = b.get(p..p.checked_add(4)?)?.try_into().ok()?;
+        Some(if le { u32::from_le_bytes(x) } else { u32::from_be_bytes(x) })
+    };
+    if read16(2) != Some(42) { return (None, None, false); }
+    let find = |ifd: usize, tag: u16| -> Option<usize> {
+        let n = usize::from(read16(ifd)?).min(4096);
+        let base = ifd.checked_add(2)?;
+        for i in 0..n {
+            let p = base.checked_add(i.checked_mul(12)?)?;
+            b.get(p..p.checked_add(12)?)?;
+            if read16(p)? == tag { return Some(p); }
+        }
+        None
+    };
+    let ascii = |ifd: usize, tag: u16| -> Option<String> {
+        let p = find(ifd, tag)?;
+        if read16(p + 2)? != 2 { return None; }
+        let n = usize::try_from(read32(p + 4)?).ok()?;
+        if n == 0 || n > 512 { return None; }
+        let a = if n <= 4 { p + 8 } else { usize::try_from(read32(p + 8)?).ok()? };
+        let data = b.get(a..a.checked_add(n)?)?;
+        let value = String::from_utf8_lossy(data).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string();
+        if value.is_empty() { None } else { Some(value) }
+    };
+    let Some(root) = read32(4).and_then(|x| usize::try_from(x).ok()) else { return (None, None, false); };
+    let exif = find(root, 0x8769).and_then(|p| read32(p + 8)).and_then(|x| usize::try_from(x).ok());
+    let capture = exif.and_then(|ifd| ascii(ifd, 0x9003)).or_else(|| ascii(root, 0x0132));
+    let camera = match (ascii(root, 0x010f), ascii(root, 0x0110)) {
+        (Some(a), Some(b)) => Some(if b.starts_with(&a) { b } else { format!("{a} {b}") }),
+        (a, b) => a.or(b),
+    };
+    (capture, camera, find(root, 0x8825).is_some())
+}
+
+fn photo_metadata(src: &Source, encoded: &[u8], fmt: &str, preserve: bool) -> MetadataSummary {
+    let (capture_time, camera, gps) = src.exif.as_deref().map(exif_facts).unwrap_or((None, None, false));
+    let verified = |source: &Option<Vec<u8>>, output: Option<Vec<u8>>, enabled: bool| -> String {
+        match (source, output, enabled) {
+            (None, None, _) => "Not present / not exposed".into(),
+            (None, Some(_), _) => "Output contains a block".into(),
+            (Some(_), _, false) => "Omitted by settings".into(),
+            (Some(a), Some(b), true) if a.as_slice() == b.as_slice() => "Verified: prepared block matches output".into(),
+            (Some(_), Some(_), true) => "Present; bytes differ".into(),
+            (Some(_), None, true) => "Not verified in output".into(),
+        }
+    };
+    let mut checked = false;
+    let mut exif = None;
+    let mut icc = None;
+    if let Ok(reader) = ImageReader::new(Cursor::new(encoded)).with_guessed_format() {
+        if let Ok(mut decoder) = reader.into_decoder() {
+            checked = true;
+            exif = decoder.exif_metadata().ok().flatten();
+            icc = decoder.icc_profile().ok().flatten();
+        }
+    }
+    let xmp = if fmt == "jpg" { jpeg_xmp(encoded) } else { None };
+    let mut meta = MetadataSummary {
+        capture_time, camera,
+        gps: Some(if gps { "GPS IFD present in prepared EXIF" } else { "Not detected" }.into()),
+        exif: Some(verified(&src.exif, exif, preserve)),
+        icc: Some(verified(&src.icc, icc, true)),
+        xmp: Some(verified(&src.xmp, xmp, preserve && fmt == "jpg")),
+        ..Default::default()
+    };
+    if !checked {
+        meta.exif = Some("Output metadata could not be checked".into());
+        meta.icc = Some("Output metadata could not be checked".into());
+    }
+    if src.xmp.is_some() && preserve && fmt != "jpg" { meta.xmp = Some("Not transferred to this format".into()); }
+    meta
+}
 fn psnr(a:&DynamicImage,b:&DynamicImage)->f64{
     let a=a.to_rgb8();let b=b.to_rgb8();if a.dimensions()!=b.dimensions(){return 0.0;}
     let mse=a.as_raw().iter().zip(b.as_raw()).map(|(&x,&y)|{let d=f64::from(x)-f64::from(y);d*d}).sum::<f64>()/a.as_raw().len() as f64;
@@ -120,7 +222,18 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     let skipped=s.skip_larger&&same&&out.len()>=bytes.len();
     if skipped{src.notes.push("No size benefit; original retained.".into());}
     if !same&&out.len()>=bytes.len(){src.notes.push("Compatibility conversion is larger than source.".into());}
-    Ok(Output{bytes:if skipped{Vec::new()}else{out},info:Info{extension:fmt.into(),width:nw,height:nh,notes:src.notes,psnr:score,skipped}})
+    let metadata = if skipped {
+        let (capture_time, camera, gps) = src.exif.as_deref().map(exif_facts).unwrap_or((None, None, false));
+        Some(MetadataSummary {
+            capture_time, camera,
+            exif: Some(if src.exif.is_some() { "Original retained" } else { "Not present / not exposed" }.into()),
+            icc: Some(if src.icc.is_some() { "Prepared profile; original retained" } else { "Not present / not exposed" }.into()),
+            xmp: Some(if src.xmp.is_some() { "Original retained" } else { "Not present / not exposed" }.into()),
+            gps: Some(if gps { "GPS IFD present" } else { "Not detected" }.into()),
+            ..Default::default()
+        })
+    } else { Some(photo_metadata(&src, &out, fmt, s.preserve_metadata)) };
+    Ok(Output{bytes:if skipped{Vec::new()}else{out},info:Info{extension:fmt.into(),width:nw,height:nh,notes:src.notes,psnr:score,skipped,metadata}})
 }
 
 // ICC v2 matrix/TRC profile from published D50-adapted RGB primaries. Keeps
@@ -141,4 +254,47 @@ fn sdr_icc(p3:bool, bt709:bool)->Vec<u8>{
 #[cfg(test)]mod tests{use super::*;
  #[test]fn quality_roundtrip(){let im=DynamicImage::ImageRgb8(image::RgbImage::from_pixel(32,32,image::Rgb([90,110,120])));let mut b=vec![];im.write_to(&mut Cursor::new(&mut b),image::ImageFormat::Png).unwrap();let s=Settings{photo_format:"jpg".into(),skip_larger:false,..Default::default()};let r=convert(&b,"png",&s).unwrap();assert_eq!((r.info.width,r.info.height),(32,32));assert!(r.info.psnr.unwrap()>=38.0);}
  #[test]fn icc_header(){let p=sdr_icc(true,false);assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()) as usize,p.len());assert_eq!(&p[36..40],b"acsp");}
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn reference_preview_is_png_and_does_not_resize_small_image() {
+        let im = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            32, 24, image::Rgb([90, 110, 120]),
+        ));
+        let mut bytes = Vec::new();
+        im.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        let out = reference_preview(&bytes, "png", &Settings::default()).unwrap();
+        assert_eq!(&out[..8], b"\x89PNG\r\n\x1a\n");
+        let decoded = image::load_from_memory(&out).unwrap();
+        assert_eq!(decoded.dimensions(), (32, 24));
+    }
+
+    #[test]
+    fn reads_bounded_exif_camera_and_capture_date() {
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        // Root IFD: Make, DateTime and GPS pointer. String offsets 50 and 56.
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        for (tag, ty, count, value) in [(0x010fu16, 2u16, 6u32, 50u32),
+                                         (0x0132, 2, 20, 56),
+                                         (0x8825, 4, 1, 76)] {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ty.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            tiff.extend_from_slice(&value.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), 50);
+        tiff.extend_from_slice(b"Camera");
+        tiff.extend_from_slice(b"2024:02:03 12:34:56\0");
+        tiff.extend_from_slice(&[0, 0]);
+        let (time, camera, gps) = exif_facts(&tiff);
+        assert_eq!(time.as_deref(), Some("2024:02:03 12:34:56"));
+        assert_eq!(camera.as_deref(), Some("Camera"));
+        assert!(gps);
+        assert_eq!(exif_facts(b"II*\0\xff\xff\xff\xff"), (None, None, false));
+    }
 }

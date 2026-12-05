@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import init,{convert} from '../dist/pkg/medafold.js';
+import init,{convert,preview_photo} from '../dist/pkg/medafold.js';
 await init({module_or_path:fs.readFileSync(new URL('../dist/pkg/medafold_bg.wasm',import.meta.url))});
 // 4x4 RGB PPM isn't supported. Generate uncompressed PNG from standard bytes.
 import zlib from 'node:zlib';
@@ -9,8 +9,11 @@ function chunk(tag,data){const type=Buffer.from(tag);const len=Buffer.alloc(4),c
 const ihdr=Buffer.alloc(13);ihdr.writeUInt32BE(32,0);ihdr.writeUInt32BE(32,4);ihdr[8]=8;ihdr[9]=2;
 const pixels=Buffer.alloc(32*(32*3+1));for(let y=0;y<32;y++)for(let x=0;x<32;x++){const k=y*97+1+x*3;pixels[k]=x*7;pixels[k+1]=y*7;pixels[k+2]=80;}
 const png=Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',ihdr),chunk('IDAT',zlib.deflateSync(pixels)),chunk('IEND',Buffer.alloc(0))]);
+const reference=preview_photo(png,'test.png',{});
+assert.deepEqual(Array.from(reference.slice(0,8)),[137,80,78,71,13,10,26,10]);
 const result=convert(png,'test.png',{photoFormat:'jpg',skipLarger:false,minPsnr:0});
 const info=result.info(),bytes=result.take_bytes();result.free();
+assert.ok(info.metadata);assert.equal(typeof info.metadata.exif,'string');
 assert.equal(info.width,32);assert.equal(info.height,32);assert.equal(info.extension,'jpg');assert.equal(bytes[0],255);assert.equal(bytes[1],216);
 assert.throws(()=>convert(new Uint8Array([1,2,3]),'bad.jpg',{}));
 console.log('WASM smoke: PNG-to-JPEG and corrupt-input rejection passed');

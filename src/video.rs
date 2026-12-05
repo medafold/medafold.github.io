@@ -1,7 +1,7 @@
 //! Conservative ISO-BMFF writer: preserves movie/track headers, edit lists,
 //! original non-video AAC samples, and safe container metadata. Rejects files
 //! whose sample layout cannot be rewritten safely.
-use crate::{Result,Settings,Info,Output,dimensions};
+use crate::{Result,Settings,Info,Output,MetadataSummary,dimensions};
 use rusty_h264_encoder::{Encoder,EncoderConfig,Preset};
 use rusty_h264_common::YuvFrame;
 use image::{GrayImage,imageops};
@@ -175,9 +175,22 @@ fn rewrite_track(t:&Track,offsets:&[u32],sizes:&[u32],new:Option<(&Encoded,&[u32
         }tr.extend(boxout(b"mdia",&md));
     }Ok(boxout(b"trak",&tr))
 }
+fn movie_creation_time(mvhd: &[u8]) -> Option<i64> {
+    let seconds = match mvhd.first()? {
+        0 => u64::from(u32at(mvhd, 4).ok()?),
+        1 => u64at(mvhd, 4).ok()?,
+        _ => return None,
+    };
+    if seconds == 0 { return None; }
+    let unix = i64::try_from(seconds).ok()?.checked_sub(2_082_844_800)?;
+    // Limit dates to the representable, practical media provenance range.
+    if (-2_082_844_800..=253_402_300_799).contains(&unix) { Some(unix) } else { None }
+}
 pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     let top=boxes(bytes)?;if opt(&top,b"moof").is_some(){return Err("Fragmented MP4 not supported.".into());}
-    let moov=boxes(get(&top,b"moov")?)?;if opt(&moov,b"mvex").is_some(){return Err("Fragmented movie not supported.".into());}
+    let moov=boxes(get(&top,b"moov")?)?;
+    let movie_created_unix = opt(&moov, b"mvhd").and_then(movie_creation_time);
+    if opt(&moov,b"mvex").is_some(){return Err("Fragmented movie not supported.".into());}
     let mut tracks=vec![];for &(tag,v) in &moov{if tag==b"trak"{tracks.push(track(v,bytes)?);}}
     if tracks.iter().filter(|t|t.video).count()!=1{return Err("Exactly one video track required.".into());}
     let v=tracks.iter().find(|t|t.video).unwrap();let (e,d,first,cols)=encode(v,s)?;
@@ -199,6 +212,6 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     let skipped=s.skip_larger&&compatible&&result.len()>=bytes.len();
     if skipped{notes.push("No size benefit; original retained.".into());}
     if !compatible&&result.len()>=bytes.len(){notes.push("Compatibility output is larger than the input.".into());}
-    Ok(Output{bytes:if skipped{vec![]}else{result},info:Info{extension:"mp4".into(),width:e.ow,height:e.oh,notes,psnr:None,skipped}})
+    Ok(Output{bytes:if skipped{vec![]}else{result},info:Info{extension:"mp4".into(),width:e.ow,height:e.oh,notes,psnr:None,skipped,metadata: Some(MetadataSummary { movie_created_unix, ..Default::default() })}})
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn invalid_boxes(){assert!(boxes(b"\0\0\0\x40abcd").is_err());}#[test]fn roundtrip_box(){let b=boxout(b"test",b"abc");assert_eq!(boxes(&b).unwrap()[0],(&b"test"[..],&b"abc"[..]));}#[test]fn annex_split(){assert_eq!(nal_units(b"\0\0\x01\x67\x22\0\0\0\x01\x68"),vec![&b"\x67\x22"[..],&b"\x68"[..]]);}}
