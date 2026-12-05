@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 mod photo;
+mod gainmap;
 mod video;
 
 pub type Result<T> = std::result::Result<T, String>;

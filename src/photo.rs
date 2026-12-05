@@ -5,59 +5,7 @@ use std::io::Cursor;
 const MAX_PIXELS:u64=48_000_000;
 fn err(e:impl std::fmt::Display)->String{e.to_string()}
 struct Source { image:DynamicImage, exif:Option<Vec<u8>>, icc:Option<Vec<u8>>, xmp:Option<Vec<u8>>, notes:Vec<String>, heic:bool }
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
-}
-#[derive(Default)]
-struct JpegAux { gain_map: bool, multi_picture: bool, hdr_base: bool, iso_gain_map: bool, sdr_base_declared: bool }
-fn jpeg_aux(bytes: &[u8]) -> JpegAux {
-    let mut aux = JpegAux::default();
-    if !bytes.starts_with(&[0xff, 0xd8]) { return aux; }
-    let mut p = 2usize;
-    // Parse only marker payloads, not compressed image data.
-    while p < bytes.len() && bytes[p] == 0xff {
-        while p < bytes.len() && bytes[p] == 0xff { p += 1; }
-        let Some(&marker) = bytes.get(p) else { break; };
-        p += 1;
-        if marker == 0xda || marker == 0xd9 { break; }
-        if marker == 0x01 || (0xd0..=0xd7).contains(&marker) { continue; }
-        let Some(len) = bytes.get(p..p.saturating_add(2)) else { break; };
-        let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
-        let Some(end) = p.checked_add(len) else { break; };
-        if len < 2 || end > bytes.len() { break; }
-        let payload = &bytes[p+2..end];
-        if marker == 0xe2 {
-            aux.multi_picture |= payload.starts_with(b"MPF\0");
-            aux.iso_gain_map |= payload.starts_with(b"urn:iso:std:iso:ts:21496:-1\0");
-            aux.gain_map |= aux.iso_gain_map;
-        }
-        if marker == 0xe1 {
-            aux.gain_map |= gain_map_metadata(payload);
-            aux.sdr_base_declared |= contains_bytes(payload,b"BaseRenditionIsHDR=\"False\"") || contains_bytes(payload,b"BaseRenditionIsHDR=\"false\"") || contains_bytes(payload,b"BaseRenditionIsHDR>False<") || contains_bytes(payload,b"BaseRenditionIsHDR>false<");
-            aux.hdr_base |= contains_bytes(payload, b"BaseRenditionIsHDR=\"True\"")
-                || contains_bytes(payload, b"BaseRenditionIsHDR=\"true\"")
-                || contains_bytes(payload, b"BaseRenditionIsHDR>True<")
-                || contains_bytes(payload, b"BaseRenditionIsHDR>true<");
-        }
-        p = end;
-    }
-    // Apple auxiliary data can declare the gain map in the secondary picture.
-    // Search the known identifier only in detected multi-picture files.
-    if aux.multi_picture && !aux.gain_map {
-        aux.gain_map = contains_bytes(bytes, b"urn:com:apple:photo:2020:aux:hdrgainmap")
-            || contains_bytes(bytes, b"HDRGainMapVersion")
-            || contains_bytes(bytes, b"http://ns.adobe.com/hdr-gain-map/1.0/")
-            || contains_bytes(bytes, b"urn:iso:std:iso:ts:21496:-1\0");
-    }
-    aux
-}
-fn gain_map_metadata(payload: &[u8]) -> bool {
-    contains_bytes(payload,b"http://ns.adobe.com/hdr-gain-map/1.0/")
-        || contains_bytes(payload,b"urn:com:apple:photo:2020:aux:hdrgainmap")
-        || contains_bytes(payload,b"HDRGainMap")
-        || contains_bytes(payload,b"Item:Semantic=\"GainMap\"")
-        || contains_bytes(payload,b"urn:iso:std:iso:ts:21496:-1")
-}
+use crate::gainmap::{jpeg_aux,gain_map_metadata,Direction};
 // ICC v4 cicp tag encodes transfer characteristics; PQ/HLG are not SDR.
 fn icc_hdr(profile: &[u8]) -> bool {
     fn read32(b: &[u8], p: usize) -> Option<usize> {
@@ -170,12 +118,18 @@ fn decode(bytes:&[u8],ext:&str,s:&Settings)->Result<Source>{
     if icc.as_deref().is_some_and(icc_hdr) {return Err("PQ/HLG HDR ICC profile requires a tone mapper. Original retained.".into());}
     if format==image::ImageFormat::Jpeg {
         let aux=jpeg_aux(bytes);
-        if aux.hdr_base || (aux.iso_gain_map && !aux.sdr_base_declared) {return Err("JPEG gain-map base rendition is HDR or not confirmed SDR. Original retained; HDR reconstruction is unsupported.".into());}
+        if aux.direction()==Some(Direction::Hdr) && !s.allow_color_loss {
+            return Err("JPEG explicitly declares an HDR-base gain map. Its SDR reconstruction is not available for this color encoding. Original retained; enable color approximation only if the base rendering is acceptable.".into());
+        }
         if aux.multi_picture && !aux.gain_map && !s.allow_color_loss {
             return Err("Multi-picture JPEG without a recognized gain map. Original retained to protect auxiliary images.".into());
         }
         if aux.gain_map {
-            notes.push("HDR gain map detected. Reference and output show the SDR-compatible base rendition; HDR auxiliary data is not copied. Keep the original for HDR viewing.".into());
+            match aux.direction() {
+                Some(Direction::Sdr)=>notes.push("HDR gain map detected (SDR base confirmed). Reference and output use the original SDR rendition and its ICC profile. HDR auxiliary data is not copied.".into()),
+                Some(Direction::Hdr)=>notes.push("HDR-base JPEG: base-only conversion explicitly permitted. The HDR alternate rendition is not reconstructed; appearance may differ.".into()),
+                None=>notes.push("HDR gain-map signaling detected; no readable direction record. Using the independently decodable primary JPEG and its color profile, without HDR enhancement. Keep the original for HDR viewing.".into()),
+            }
             // Never preserve a dangling gain-map or container directory packet.
             if xmp.is_some() {xmp=None;notes.push("JPEG XMP containing auxiliary-image references was omitted; EXIF and ICC remain eligible for preservation.".into());}
         } else if aux.multi_picture {
@@ -498,11 +452,11 @@ mod color_time_tests {
         b.extend(marker(0xe2,b"MPF\0"));
         b.extend([0xff,0xd9]);
         let a=jpeg_aux(&b);
-        assert!(a.gain_map && a.multi_picture && !a.hdr_base && a.sdr_base_declared);
+        assert!(a.gain_map && a.multi_picture && a.direction()==Some(Direction::Sdr));
         let mut b=vec![0xff,0xd8];
         b.extend(marker(0xe1,b"http://ns.adobe.com/hdr-gain-map/1.0/ BaseRenditionIsHDR=\"True\""));
         b.extend([0xff,0xd9]);
-        assert!(jpeg_aux(&b).hdr_base);
+        assert_eq!(jpeg_aux(&b).direction(),Some(Direction::Hdr));
     }
     #[test]
     fn keeps_exact_icc_in_reference_and_encoded_output_even_if_metadata_is_disabled() {
