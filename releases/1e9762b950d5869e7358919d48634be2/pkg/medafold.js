@@ -116,6 +116,23 @@ export function convert_with_reference(bytes, name, config) {
 }
 
 /**
+ * Release handshake: the UI and worker must match this compiled engine.
+ * @returns {string}
+ */
+export function engine_revision() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.engine_revision();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
  * Render a bounded, color-profiled reference image for comparison.
  * @param {Uint8Array | number[]} bytes
  * @param {string} name

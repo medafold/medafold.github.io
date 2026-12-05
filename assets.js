@@ -1,1 +1,0 @@
-self.BUILD_ID="9dfa9a887d51b70d";self.ASSETS=["./app.js", "./guide.html", "./icon.svg", "./index.html", "./manifest.webmanifest", "./pkg/medafold.d.ts", "./pkg/medafold.js", "./pkg/medafold_bg.wasm", "./pkg/medafold_bg.wasm.d.ts", "./style.css", "./worker.js"];

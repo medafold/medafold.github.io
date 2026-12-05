@@ -19,6 +19,11 @@ export function convert_with_progress(bytes: Uint8Array | number[], name: string
 export function convert_with_reference(bytes: Uint8Array | number[], name: string, config: any): Conversion;
 
 /**
+ * Release handshake: the UI and worker must match this compiled engine.
+ */
+export function engine_revision(): string;
+
+/**
  * Render a bounded, color-profiled reference image for comparison.
  */
 export function preview_photo(bytes: Uint8Array | number[], name: string, config: any): Uint8Array;
@@ -33,6 +38,7 @@ export interface InitOutput {
     readonly convert: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
     readonly convert_with_progress: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
     readonly convert_with_reference: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
+    readonly engine_revision: () => [number, number];
     readonly preview_photo: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
