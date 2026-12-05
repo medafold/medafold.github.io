@@ -12,7 +12,7 @@ fi
 rm -rf dist
 mkdir -p dist/pkg
 cp web/* dist/
-wasm-bindgen target/wasm32-unknown-unknown/release/mediafold.wasm --target web --out-dir dist/pkg --out-name mediafold
+wasm-bindgen target/wasm32-unknown-unknown/release/medafold.wasm --target web --out-dir dist/pkg --out-name medafold
 touch dist/.nojekyll
 python3 - <<'PY'
 import hashlib,json,pathlib

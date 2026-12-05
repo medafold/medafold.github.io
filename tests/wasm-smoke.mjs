@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import init,{convert} from '../dist/pkg/mediafold.js';
-await init({module_or_path:fs.readFileSync(new URL('../dist/pkg/mediafold_bg.wasm',import.meta.url))});
+import init,{convert} from '../dist/pkg/medafold.js';
+await init({module_or_path:fs.readFileSync(new URL('../dist/pkg/medafold_bg.wasm',import.meta.url))});
 // 4x4 RGB PPM isn't supported. Generate uncompressed PNG from standard bytes.
 import zlib from 'node:zlib';
 const crc32=b=>{let c=0xffffffff;for(const x of b){c^=x;for(let i=0;i<8;i++)c=(c>>>1)^((c&1)?0xedb88320:0);}return(c^0xffffffff)>>>0;};

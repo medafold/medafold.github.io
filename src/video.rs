@@ -153,7 +153,7 @@ fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>)>{
 }
 fn sample_entry(t:&Track,e:&Encoded,cols:&[u8])->Result<Vec<u8>>{
     let mut b=t.entry.1[..78].to_vec();b[24..26].copy_from_slice(&(e.ow as u16).to_be_bytes());b[26..28].copy_from_slice(&(e.oh as u16).to_be_bytes());
-    b[42..74].fill(0);let label=b"Mediafold AVC";b[42]=label.len() as u8;b[43..43+label.len()].copy_from_slice(label);
+    b[42..74].fill(0);let label=b"Medafold AVC";b[42]=label.len() as u8;b[43..43+label.len()].copy_from_slice(label);
     let mut avc=vec![1,e.sps[1],e.sps[2],e.sps[3],255,225];avc.extend_from_slice(&(e.sps.len() as u16).to_be_bytes());avc.extend_from_slice(&e.sps);avc.push(1);avc.extend_from_slice(&(e.pps.len() as u16).to_be_bytes());avc.extend_from_slice(&e.pps);
     b.extend(boxout(b"avcC",&avc));b.extend_from_slice(cols);
     let mut sd=vec![0,0,0,0,0,0,0,1];sd.extend(boxout(b"avc1",&b));Ok(boxout(b"stsd",&sd))

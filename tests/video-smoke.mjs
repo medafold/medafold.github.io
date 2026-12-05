@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import init,{convert} from '../dist/pkg/mediafold.js';
-await init({module_or_path:fs.readFileSync(new URL('../dist/pkg/mediafold_bg.wasm',import.meta.url))});
+import init,{convert} from '../dist/pkg/medafold.js';
+await init({module_or_path:fs.readFileSync(new URL('../dist/pkg/medafold_bg.wasm',import.meta.url))});
 const input=fs.readFileSync(process.argv[2]);
 const result=convert(input,'fixture.mp4',{skipLarger:false,videoQp:25,videoPreset:'fast',preserveMetadata:true});
 const info=result.info(),bytes=result.take_bytes();result.free();

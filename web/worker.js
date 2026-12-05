@@ -1,5 +1,5 @@
 // Browser boundary only: media algorithms are entirely in the Rust module.
-import init, {convert} from './pkg/mediafold.js';
+import init, {convert} from './pkg/medafold.js';
 let ready = init();
 ready.then(()=>postMessage({type:'ready'})).catch(e=>postMessage({type:'fatal',error:String(e)}));
 self.onmessage=async ({data:m})=>{

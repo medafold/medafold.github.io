@@ -1,7 +1,7 @@
 // Generated asset manifest is written by scripts/build.sh. Cache contains only
 // application assets, never user media or job data.
 importScripts('./assets.js');
-const CACHE='mediafold-'+self.BUILD_ID;
+const CACHE='medafold-'+self.BUILD_ID;
 const URLS=self.ASSETS.map(p=>new URL(p,self.registration.scope).href);
 self.addEventListener('install',event=>event.waitUntil((async()=>{
  const cache=await caches.open(CACHE);
@@ -9,7 +9,7 @@ self.addEventListener('install',event=>event.waitUntil((async()=>{
  await self.skipWaiting();
 })()));
 self.addEventListener('activate',event=>event.waitUntil((async()=>{
- for(const key of await caches.keys())if(key.startsWith('mediafold-')&&key!==CACHE)await caches.delete(key);
+ for(const key of await caches.keys())if(key.startsWith('medafold-')&&key!==CACHE)await caches.delete(key);
  await self.clients.claim();
 })()));
 self.addEventListener('fetch',event=>{

@@ -1,7 +1,7 @@
-# Mediafold
+# Medafold
 **Local-first, quality-focused photo and video compression workbench**
 
-Mediafold is a static web application intended for recent PCs and smartphones. It uses a Rust media engine compiled to WebAssembly, isolated in a worker, with a small browser JavaScript adapter for DOM, file selection, file handles, cryptographic hashing, download and offline-cache APIs. No C/C++ codec wrappers, FFmpeg runtime, backend, account, telemetry or user-media storage service is required.
+Medafold is a static web application intended for recent PCs and smartphones. It uses a Rust media engine compiled to WebAssembly, isolated in a worker, with a small browser JavaScript adapter for DOM, file selection, file handles, cryptographic hashing, download and offline-cache APIs. No C/C++ codec wrappers, FFmpeg runtime, backend, account, telemetry or user-media storage service is required.
 
 ## Status — release candidate, not yet production-certified
 
@@ -9,21 +9,21 @@ This package contains application source, build automation, native/WASM/media/br
 
 ## Quick start: GitHub Pages (no software for end users)
 
-1. Extract this ZIP. The `mediafold/` directory is the repository root.
+1. Extract this ZIP. The `medafold/` directory is the repository root.
 2. Create an empty GitHub repository (public for most free Pages accounts; review your organization's policy).
 3. Import the root contents, including the hidden `.github/` directory, to a branch named **deployment**. The source is never served to visitors.
 4. Repository **Settings → Actions → General → Workflow permissions**: allow read/write permissions where organization policy permits. The workflow uses its repository-scoped GITHUB_TOKEN to publish the separate `web` branch.
 5. **Settings → Pages → Build and deployment → Source: GitHub Actions**. If restricted, permit the workflow's github-pages environment to deploy from deployment.
-6. Push to deployment, or run **Compile and publish Mediafold** from Actions on that branch. The build performs Rust compilation, native and WASM tests, independent video checks with FFmpeg in CI, and Chromium end-to-end offline tests. Successful static output is committed to the **web** branch and deployed with the official Pages workflow.
+6. Push to deployment, or run **Compile and publish Medafold** from Actions on that branch. The build performs Rust compilation, native and WASM tests, independent video checks with FFmpeg in CI, and Chromium end-to-end offline tests. Successful static output is committed to the **web** branch and deployed with the official Pages workflow.
 7. Open the Pages URL from the successful workflow. Wait for “Engine ready” and “Offline assets installed”. The app then runs offline in that browser when the cache remains present.
-8. Download the Actions artifact **mediafold-static** to retain the generated site and Cargo.lock. Commit the generated Cargo.lock to deployment after a successful first build, then future builds use --locked. The handoff ZIP does not contain compiled WASM or a generated lockfile because the toolchain wasn't available here.
+8. Download the Actions artifact **medafold-static** to retain the generated site and Cargo.lock. Commit the generated Cargo.lock to deployment after a successful first build, then future builds use --locked. The handoff ZIP does not contain compiled WASM or a generated lockfile because the toolchain wasn't available here.
 
 Example repository initialization (requires Git, only for maintainers):
 ```sh
-cd mediafold
+cd medafold
 git init -b deployment
 git add .
-git commit -m "Initial Mediafold source"
+git commit -m "Initial Medafold source"
 git remote add origin https://github.com/YOUR_ACCOUNT/YOUR_REPOSITORY.git
 git push -u origin deployment
 ```

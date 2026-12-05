@@ -13,7 +13,7 @@ with sync_playwright() as p:
     page=browser.new_page(viewport={'width':1280,'height':900},service_workers='block')
     page.context.route('**/worker.js',lambda r:r.fulfill(status=200,content_type='text/javascript',body=mock))
     page.goto(url);page.locator('#engine.ready').wait_for()
-    page.screenshot(path=str(root.parent.parent/'mediafold-desktop.png'),full_page=True)
+    page.screenshot(path=str(root.parent.parent/'medafold-desktop.png'),full_page=True)
     page.locator('#files').set_input_files({'name':'sample.png','mimeType':'image/png','buffer':b'1234567890'})
     assert page.locator('#count').inner_text()=='1'
     page.locator('#preset').select_option('compact')
@@ -24,7 +24,7 @@ with sync_playwright() as p:
     page.get_by_role('button',name='Remove').click()
     assert page.locator('#count').inner_text()=='0'
     page.set_viewport_size({'width':390,'height':844})
-    page.screenshot(path=str(root.parent.parent/'mediafold-mobile.png'),full_page=True)
+    page.screenshot(path=str(root.parent.parent/'medafold-mobile.png'),full_page=True)
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     browser.close()
 server.shutdown()

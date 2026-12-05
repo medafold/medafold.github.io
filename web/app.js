@@ -81,7 +81,7 @@ $('start').onclick=async()=>{if(running||!ready)return;const conf=settings();if(
 };
 $('cancel').onclick=()=>{cancelling=true;if(active){const a=active;active=null;worker.terminate();ready=false;a.reject(Error('Cancelled by user.'));}msg('Cancelling after any active file write…');};
 $('clear').onclick=()=>{if(!running){entries=[];render();msg('Queue cleared. Saved files are unaffected.');}};
-$('report').onclick=()=>download(jsonBlob(entries.filter(e=>e.config).map(provenance)),'mediafold_report_'+new Date().toISOString().slice(0,10)+'.json');
+$('report').onclick=()=>download(jsonBlob(entries.filter(e=>e.config).map(provenance)),'medafold_report_'+new Date().toISOString().slice(0,10)+'.json');
 function engineError(e){ready=false;$('engine').className='status failed';$('engine').lastChild.textContent=' Engine unavailable';msg('WASM engine could not load. Deploy the compiled package or check the connection for first load: '+e.message);render();}
 spawn().catch(engineError);render();
 if('serviceWorker'in navigator){navigator.serviceWorker.register('./sw.js').then(async()=>{await navigator.serviceWorker.ready;$('offline').textContent='Offline assets installed';}).catch(()=>{$('offline').textContent='Offline install unavailable';});}else $('offline').textContent='Offline install unsupported';
