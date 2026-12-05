@@ -5,6 +5,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+env:
+  CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE: "3 days"
+  CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: "deny"
 concurrency:
   group: medafold-web
   cancel-in-progress: true

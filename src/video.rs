@@ -119,7 +119,7 @@ fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>)>{
     let total:u64=t.dur.iter().map(|&x|u64::from(x)).sum();
     let fps=t.samples.len() as f64*t.scale as f64/total as f64;
     if fps<1.0||fps>120.0||total as f64/t.scale as f64>600.0{return Err("Supported video range: 1–120 fps, up to 10 minutes.".into());}
-    let mut cfg=EncoderConfig::new(ow as usize,oh as usize);cfg.qp=s.video_qp;cfg.bitrate=s.video_bitrate;cfg.framerate=fps;cfg.gop_size=(fps*2.0).round() as u32;cfg.mbtree=false;cfg.bframes=0;cfg.preset=match s.video_preset.as_str(){"fast"=>Preset::Fast,"quality"=>Preset::Quality,_=>Preset::Balanced};
+    let mut cfg=EncoderConfig::new(ow as usize,oh as usize);cfg.qp=s.video_qp;cfg.bitrate=s.video_bitrate;cfg.framerate=fps as f32;cfg.gop_size=(fps*2.0).round() as u32;cfg.mbtree=false;cfg.bframes=0;cfg.preset=match s.video_preset.as_str(){"fast"=>Preset::Fast,"quality"=>Preset::Quality,_=>Preset::Balanced};
     let enc=Encoder::new(cfg).map_err(|e|e.to_string())?;
     let mut out=Encoded{samples:vec![],keys:vec![],sps:vec![],pps:vec![],enc,w,h,ow,oh};
     if t.entry.0==b"avc1"{

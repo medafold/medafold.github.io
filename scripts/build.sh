@@ -3,6 +3,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # Use the lock file after the first successful resolution. CI archives it.
 if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
+# Preflight: check both compilation targets
+failed=0
+cargo check --locked --all-targets || failed=1
+cargo check --locked --target wasm32-unknown-unknown --lib || failed=1
+if [[ "$failed" != "0" ]]; then
+    echo "Rust compilation checks failed."
+    exit 1
+fi
+# Run tests and compile production WASM
 cargo test --locked --lib
 cargo build --locked --release --target wasm32-unknown-unknown
 version="$(cargo tree --locked -i wasm-bindgen --prefix none | sed -n '1s/^wasm-bindgen v//p' | cut -d' ' -f1)"
