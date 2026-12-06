@@ -6,7 +6,7 @@
 //! `entropy::Writer` with the Annex K standard tables.
 //!
 //! Only integer arithmetic is used (fixed-point colour conversion, the
-//! libjpeg "islow" integer DCT, integer rounding division), so native and
+//! libjpeg "islow" integer DCT, integer quantization), so native and
 //! wasm32 builds produce identical bytes for identical input. Work and memory
 //! are streamed one MCU row at a time: O(width) besides the output.
 //!
@@ -174,14 +174,19 @@ fn ycc(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     (y as u8, cb as u8, cr as u8)
 }
 
-/// Quantize one DCT block (×8 scale) into zigzag order with rounding to the
-/// nearest integer (ties away from zero), clamped to the baseline range.
+/// Quantize one DCT block (×8 scale) into zigzag order, clamped to the
+/// baseline range. Same rule as the `image` crate's encoder (and the same
+/// result as its f32 arithmetic, in integers): drop the ×8 scale by truncating
+/// toward zero, then divide by the table entry rounding to the nearest
+/// integer, ties away from zero. The truncation is a slight dead zone: plain
+/// rounding of the scaled value was 0.2–2.3 % larger at the same quality on
+/// the calibration set, at about the same PSNR.
 #[inline]
-fn quantize(d: &[i32; 64], div: &[i32; 64], z: &mut [i16; 64]) {
+fn quantize(d: &[i32; 64], qt: &[i32; 64], z: &mut [i16; 64]) {
     for (k, o) in z.iter_mut().enumerate() {
         let i = ZIGZAG[k];
-        let (t, q) = (d[i], div[i]);
-        let v = if t < 0 { -((-t + (q >> 1)) / q) } else { (t + (q >> 1)) / q };
+        let (t, q) = (d[i] / 8, qt[i]);
+        let v = if t < 0 { -((-2 * t + q) / (2 * q)) } else { (2 * t + q) / (2 * q) };
         *o = v.clamp(-1023, 1023) as i16;
     }
 }
@@ -213,7 +218,7 @@ pub(crate) fn encode(px: &[u8], width: u32, height: u32, channels: usize, qualit
         for id in [2, 3] { comps.push(Comp { id, h: 1, v: 1, tq: 1, dc: enc(&DC_CHROMA)?, ac: enc(&AC_CHROMA)? }); }
     }
     let qt = [quant_table(&STD_LUMA_Q, quality), quant_table(&STD_CHROMA_Q, quality)];
-    let div: [[i32; 64]; 2] = [qt[0].map(|q| i32::from(q) * 8), qt[1].map(|q| i32::from(q) * 8)];
+    let div: [[i32; 64]; 2] = [qt[0].map(i32::from), qt[1].map(i32::from)];
 
     let mut out = Vec::with_capacity(1024 + w * h * channels / 8);
     out.extend_from_slice(&[0xff, 0xd8]);
@@ -436,11 +441,14 @@ mod tests {
                 // Same header layout and tables up to the scan.
                 let (pa, pb) = (parse(&theirs).unwrap(), parse(&ours).unwrap());
                 assert_eq!(theirs[..pa.sos.end], ours[..pb.sos.end], "q{q}: headers differ");
-                // Only quantization rounding differs: size within 3 %, fidelity no worse.
+                // Same colour conversion, quantization rule and tables; the
+                // DCTs are both libjpeg "islow" but round differently in the
+                // second pass (theirs follows libjpeg 9), so the scans differ
+                // in a few coefficients only.
                 let ratio = ours.len() as f64 / theirs.len() as f64;
-                assert!((0.97..=1.03).contains(&ratio), "q{q}: {ratio}");
+                assert!((0.995..=1.005).contains(&ratio), "q{q}: {ratio}");
                 let (pt, po) = (psnr(&rgb, decode(&theirs).to_rgb8().as_raw()), psnr(&rgb, decode(&ours).to_rgb8().as_raw()));
-                assert!(po >= pt - 0.05, "q{q}: {po} vs {pt}");
+                assert!((po - pt).abs() < 0.05, "q{q}: {po} vs {pt}");
             }
         }
     }
@@ -478,5 +486,5 @@ mod tests {
         }
         assert_eq!(acc, PINNED, "encoder output changed: {acc:#x}");
     }
-    const PINNED: u64 = 0x5940_d56f_6e68_c7fa;
+    const PINNED: u64 = 0x2acc_7722_8e54_53bc;
 }
