@@ -1,7 +1,7 @@
 // Browser boundary: workspace state, file permissions and presentation only.
 // All decoding, encoding, pixel comparison and embedded metadata inspection are Rust/WASM.
 const $=id=>document.getElementById(id);
-const ENGINE_BUILD='1295544247a131bbcf520fdd8247cabe';
+const ENGINE_BUILD='868d73ffff679ae5a1b8c3e3b7ba242d';
 const WORKER_URL=new URL('./worker.js',import.meta.url);
 const controls=['photoFormat','jpegQuality','photoMaxEdge','minPsnr','preserveMetadata','timeBudget','allowColorLoss','videoQp','videoMaxEdge','videoPreset','videoBitrate','sidecar','autoSave','suffix'];
 const profiles={quality:[94,0,38,20,0,'balanced'],balanced:[90,2560,35,24,1920,'balanced'],compact:[84,1920,30,29,1280,'fast']};
@@ -16,9 +16,16 @@ const fileDate=f=>Number.isFinite(f.lastModified)?new Date(f.lastModified).toISO
 const needsSave=e=>!!e.output&&(!e.mediaWritten||(e.config?.sidecar&&!e.sidecarWritten))&&e.state!=='Downloaded';
 const retainedBytes=()=>entries.reduce((n,e)=>n+(e.output?.size||0)+(e.preview?.output?.size||0)+(e.sourcePreview?.size||0),0);
 function settings(){return {photoFormat:$('photoFormat').value,jpegQuality:+$('jpegQuality').value,photoMaxEdge:+$('photoMaxEdge').value,minPsnr:+$('minPsnr').value,preserveMetadata:$('preserveMetadata').checked,timeBudget:+$('timeBudget').value,allowColorLoss:$('allowColorLoss').checked,videoQp:+$('videoQp').value,videoMaxEdge:+$('videoMaxEdge').value,videoPreset:$('videoPreset').value,videoBitrate:Math.round(+$('videoBitrate').value*1e6),sidecar:$('sidecar').checked,autoSave:$('autoSave').checked,suffix:$('suffix').value};}
-function mediaKey(e,s){return JSON.stringify(isVideo(e)?[s.videoQp,s.videoMaxEdge,s.videoPreset,s.videoBitrate,s.preserveMetadata,s.allowColorLoss]:[s.photoFormat,s.jpegQuality,s.photoMaxEdge,s.minPsnr,s.preserveMetadata,s.allowColorLoss]);}
+// Cache keys follow the operation that will actually run. Auto at original
+// size, or with a size cap the image already fits (known after the first
+// result), is exact optimization: JPEG quality, PSNR and the cap cannot change it.
+const exactAuto=(e,s)=>s.photoFormat==='auto'&&(s.photoMaxEdge===0||(e.maxDim>0&&e.maxDim<=s.photoMaxEdge));
+function learn(e,info){const a=info?.photoAudit;if(a?.sourceWidth&&a?.sourceHeight)e.maxDim=Math.max(a.sourceWidth,a.sourceHeight);}
+function mediaKey(e,s){return JSON.stringify(isVideo(e)?[s.videoQp,s.videoMaxEdge,s.videoPreset,s.videoBitrate,s.preserveMetadata,s.allowColorLoss]:exactAuto(e,s)?['auto-exact',s.preserveMetadata,s.allowColorLoss]:[s.photoFormat,s.jpegQuality,s.photoMaxEdge,s.minPsnr,s.preserveMetadata,s.allowColorLoss]);}
+const retainedReason=info=>(info?.notes?.find(n=>n.startsWith('Original retained:'))||'Original retained: no verified size benefit.').replace(/^Original retained:\s*/,'');
+function qualityLabel(info){const a=info?.photoAudit;if(!a||a.decision!=='encoded')return info?.psnr!=null?info.psnr.toFixed(1)+' dB':null;if(a.qualityKind==='exact_coefficients')return 'Exact JPEG';if(a.qualityKind==='exact_samples')return 'Exact samples';return info.psnr!=null?info.psnr.toFixed(1)+' dB':null;}
 function valid(s){return Number.isFinite(s.videoBitrate)&&s.videoBitrate>=0&&s.videoBitrate<=1e8;}
-function showValues(){const name=$('preset').value;for(const b of document.querySelectorAll('button[data-profile]'))b.setAttribute('aria-pressed',String(b.dataset.profile===name));$('profile-hint').textContent=({quality:'Full resolution, high detail.',balanced:'Balanced detail and file size.',compact:'Smaller dimensions for sharing.',custom:'Custom settings.'})[name];$('jpegValue').textContent=$('jpegQuality').value;$('psnrValue').textContent=$('minPsnr').value==='0'?'Off':$('minPsnr').value+' dB';$('qpValue').textContent=$('videoQp').value;}
+function showValues(){const name=$('preset').value;for(const b of document.querySelectorAll('button[data-profile]'))b.setAttribute('aria-pressed',String(b.dataset.profile===name));$('profile-hint').textContent=({quality:'Full resolution; lossless optimization in Auto.',balanced:'2560 px max edge: only larger images are resized; a resized JPEG is re-encoded (generation loss). No PNG/WebP lossy quantization.',compact:'1920 px max edge: only larger images are resized; a resized JPEG is re-encoded (generation loss). No PNG/WebP lossy quantization.',custom:'Custom settings.'})[name];$('jpegValue').textContent=$('jpegQuality').value;$('psnrValue').textContent=$('minPsnr').value==='0'?'Off':$('minPsnr').value+' dB';$('qpValue').textContent=$('videoQp').value;}
 function profile(name){const p=profiles[name];if(!p)return;['jpegQuality','photoMaxEdge','minPsnr','videoQp','videoMaxEdge','videoPreset'].forEach((k,i)=>$(k).value=p[i]);$('photoFormat').value='auto';$('videoBitrate').value='0';showValues();}
 $('preset').onchange=()=>{profile($('preset').value);settingsChanged();};
 for(const b of document.querySelectorAll('button[data-profile]'))b.onclick=()=>{$('preset').value=b.dataset.profile;profile(b.dataset.profile);settingsChanged();};
@@ -128,7 +135,7 @@ async function preview(e){
  try{
   const r=await request(e,conf,'preview',m=>{if(epoch!==previewEpoch||selected!==e)return;if(m.output)e.sourcePreview=new Blob([m.output],{type:'image/png'});else e.sourceError=m.error;renderComparison();});
   if(epoch!==previewEpoch||selected!==e)return;
-  e.preview=outcome(r,key);previewMessage='Actual encoded output. Nothing saved yet.'+(r.output.length>=e.file.size?' Output is not smaller than the original.':'');
+  e.preview=outcome(r,key);learn(e,r.info);e.preview.key=mediaKey(e,conf);previewMessage='Actual encoded output. Nothing saved yet.'+(r.output.length>=e.file.size?' Output is not smaller than the original.':'');
  }catch(err){if(epoch===previewEpoch){previewMessage='Preview unavailable: '+err.message;e.previewError=previewMessage;e.autoPreviewBlocked=true;if(!e.sourcePreview)e.sourceError=err.message;msg(previewMessage);}}
  finally{if(epoch===previewEpoch){previewBusy=false;e.pendingKey=null;$('preview-elapsed').hidden=true;render();if(!ready){closeChannel();restartIdle();}}}
 }
@@ -205,8 +212,8 @@ function renderComparison(){
  else if(needsRustPreview(e)){placeholder('source-media','rust-'+e.id,'Color-managed source','Decoding the same source pixels used by the encoder.');$('source-caption').textContent='SDR comparison reference';}
  else{showMedia('source-media',e.file,video,'Original '+e.file.name);const n=slots['source-media']?.node;if(n?.naturalWidth)$('source-caption').textContent=n.naturalWidth+' × '+n.naturalHeight;else if(n?.videoWidth)$('source-caption').textContent=n.videoWidth+' × '+n.videoHeight+' · '+n.duration.toFixed(1)+' s';else $('source-caption').textContent='Original file';}
  if(r?.output){showMedia('result-media',r.output,video,'Actual encoded result');$('result-size').textContent=formatBytes(r.output.size);$('result-caption').textContent=r.info.extension.toUpperCase()+' · '+r.info.width+' × '+r.info.height;const saving=100*(1-r.output.size/e.file.size);$('file-savings').textContent=(saving>=0?'−':'+')+Math.abs(saving).toFixed(1)+'%';}
- else{placeholder('result-media','output-'+e.id+'-'+previewMessage+(r?.info?.skipped?'skip':''),r?.info?.skipped?'Original retained':active?'Working…':'No encoded preview',r?.info?.skipped?'No size benefit.':previewMessage||(video?'Press Preview to encode this clip.':'Adjust settings or wait for the preview.'));$('result-size').textContent='—';$('result-caption').textContent=r?.info?.skipped?'Skipped':'Actual output will appear here';$('file-savings').textContent='—';}
- $('file-quality').textContent=r?.info?.psnr!=null?r.info.psnr.toFixed(1)+' dB':r?.output&&video?'QP '+(r===e?e.config.videoQp:settings().videoQp):'—';
+ else{placeholder('result-media','output-'+e.id+'-'+previewMessage+(r?.info?.skipped?'skip':''),r?.info?.skipped?'Original retained':active?'Working…':'No encoded preview',r?.info?.skipped?retainedReason(r.info):previewMessage||(video?'Press Preview to encode this clip.':'Adjust settings or wait for the preview.'));$('result-size').textContent='—';$('result-caption').textContent=r?.info?.skipped?'Original retained · no new file':'Actual output will appear here';$('file-savings').textContent=r?.info?.skipped?'0%':'—';}
+ $('file-quality').textContent=!video&&r?.output&&qualityLabel(r.info)?qualityLabel(r.info):r?.info?.psnr!=null?r.info.psnr.toFixed(1)+' dB':r?.output&&video?'QP '+(r===e?e.config.videoQp:settings().videoQp):'—';
  const baseNote=r===e?(e.saveError||e.error||e.state):previewMessage||'Preview reflects current settings.';
  const gainNote=r?.info?.notes?.find(n=>n.startsWith('HDR gain map detected')||n.startsWith('HDR gain-map signaling')||n.startsWith('HDR-base JPEG'));
  $('preview-note').textContent=baseNote+(gainNote?' · '+(gainNote.startsWith('HDR-base JPEG')?'Approximate base-only rendering.':gainNote.startsWith('HDR gain-map signaling')?'Primary JPEG used; gain-map direction unavailable.':'SDR rendition; HDR enhancement omitted.'):'');
@@ -214,6 +221,19 @@ function renderComparison(){
  $('preview').textContent=previewBusy?'Cancel preview':video?'Preview video':'Refresh preview';
 }
 function addFact(dl,k,v){dl.append(make('dt','',k),make('dd','',v??'Unavailable'));}
+const AUDIT_TEXT={encoded:'New file encoded',retained_original:'Original retained',exact_samples:'Exact samples (decoded pixels identical)',exact_coefficients:'Exact JPEG (DCT coefficients identical)',perceptual_checked:'Lossy; every fidelity guard passed',lossless_prepared:'Lossless relative to the prepared image',not_verified:'Not verified'};
+function renderAudit(root,a){
+ root.append(make('h3','','Optimization'));const dl=make('dl');
+ addFact(dl,'Decision',AUDIT_TEXT[a.decision]||a.decision);if(a.decision==='retained_original')addFact(dl,'Reason',a.reasonCode.replaceAll('_',' '));
+ addFact(dl,'Method',a.method.replaceAll('_',' '));addFact(dl,'Verification',AUDIT_TEXT[a.qualityKind]||a.qualityKind);
+ addFact(dl,'Source',a.sourceFormat+(a.sourceWidth?' · '+a.sourceWidth+' × '+a.sourceHeight:'')+(a.nativeBitDepth?' · '+a.nativeBitDepth+'-bit':''));
+ if(a.actualJpegQuality!=null)addFact(dl,'Actual JPEG quality',String(a.actualJpegQuality));
+ if(a.acceptedBytes!=null)addFact(dl,'Accepted size',formatBytes(a.acceptedBytes)+' of '+formatBytes(a.sourceBytes));
+ if(a.trials?.length)addFact(dl,'Quality trials',a.trials.map(t=>'q'+t.quality+' '+formatBytes(t.bytes)+(t.passed?' ✓':' ✗')).join(' · '));
+ if(a.metrics)addFact(dl,'Fidelity',(a.metrics.psnr!=null&&isFinite(a.metrics.psnr)?'PSNR '+a.metrics.psnr.toFixed(2)+' dB · ':'')+'SSIM '+a.metrics.ssimMean.toFixed(4)+' · max error '+a.metrics.maxError);
+ addFact(dl,'Metadata',a.metadataStatus.replaceAll('_',' '));if(a.policyVersion)addFact(dl,'Policy',a.policyVersion);
+ root.append(dl);if(a.limitations?.length){const ul=make('ul','warning');for(const n of a.limitations)ul.append(make('li','',n));root.append(ul);}
+}
 function renderInfo(){
  const root=$('file-info');root.replaceChildren();if(!selected){root.append(make('p','','Select a file to inspect its attributes.'));return;}
  const e=selected,r=currentResult(e),info=r?.info,meta=info?.metadata;
@@ -222,7 +242,7 @@ function renderInfo(){
  dl=make('dl');
  if(meta){addFact(dl,'Capture time',meta.captureTime);addFact(dl,'Camera',meta.camera);addFact(dl,'EXIF',meta.exif);addFact(dl,'ICC profile',meta.icc);addFact(dl,'XMP',meta.xmp);addFact(dl,'Source GPS tags',meta.gps);if(meta.movieCreatedUnix!=null)addFact(dl,'Movie creation',new Date(Number(meta.movieCreatedUnix)*1000).toISOString());}
  else root.append(make('p','','Encode or preview the file to inspect supported embedded metadata.'));
- root.append(dl);if(info){root.append(make('h3','','Result'));dl=make('dl');addFact(dl,'Dimensions',info.width+' × '+info.height);addFact(dl,'Format',info.extension.toUpperCase());if(r.output)addFact(dl,'Output size',formatBytes(r.output.size));if(info.psnr!=null)addFact(dl,'RGB PSNR',info.psnr.toFixed(2)+' dB (not a visual guarantee)');root.append(dl);if(info.notes?.length){const ul=make('ul','warning');for(const n of info.notes)ul.append(make('li','',n));root.append(ul);}}
+ root.append(dl);if(info){root.append(make('h3','','Result'));dl=make('dl');addFact(dl,'Dimensions',info.width+' × '+info.height);addFact(dl,'Format',info.extension.toUpperCase());if(r.output)addFact(dl,'Output size',formatBytes(r.output.size));if(info.psnr!=null)addFact(dl,'RGB PSNR',info.psnr.toFixed(2)+' dB (not a visual guarantee)');root.append(dl);if(info.photoAudit)renderAudit(root,info.photoAudit);if(info.notes?.length){const ul=make('ul','warning');for(const n of info.notes)ul.append(make('li','',n));root.append(ul);}}
  if(e.name){root.append(make('h3','','Saved output'));dl=make('dl');addFact(dl,'Filename',e.name);addFact(dl,'Status',e.state);addFact(dl,'Original SHA-256',e.originalHash);addFact(dl,'Output SHA-256',e.hash);root.append(dl);}
  if(e.error||e.saveError)root.append(make('p','warning',e.error||e.saveError));
  root.append(make('p','description','Filesystem timestamps cannot be restored by a website, including WASM. Original modification time and hashes can be exported in the provenance JSON.'));
@@ -260,8 +280,8 @@ $('start').onclick=async()=>{
   try{let result=cached;
    if(!result){const raw=await request(e,conf,'convert',m=>{if(selected===e){if(m.output)e.sourcePreview=new Blob([m.output],{type:'image/png'});else e.sourceError=m.error;renderComparison();}});result=outcome(raw,key);}
    if(cancelling)throw Error('Cancelled');
-   e.info=result.info;e.originalHash=result.originalHash;e.hash=result.hash;e.output=result.output;e.preview=null;e.committedKey=key;
-   if(e.info.skipped)e.state='Skipped';else{e.name=nameFor(e);e.state='Ready to save';if(e.config.autoSave&&(e.dir||dest))await save(e);else if(singleDownload){downloadEntry(e);e.state='Downloaded';}}
+   e.info=result.info;e.originalHash=result.originalHash;e.hash=result.hash;e.output=result.output;e.preview=null;learn(e,result.info);e.committedKey=mediaKey(e,conf);
+   if(e.info.skipped)e.state='Original retained';else{e.name=nameFor(e);e.state='Ready to save';if(e.config.autoSave&&(e.dir||dest))await save(e);else if(singleDownload){downloadEntry(e);e.state='Downloaded';}}
   }catch(err){e.error=String(err.message||err);e.state=cancelling?'Cancelled':e.error.startsWith('Timed out')?'Timed out':'Error';e.preview=null;e.autoPreviewBlocked=true;e.previewError=e.error;if(!e.sourcePreview)e.sourceError=e.error;}
   finally{closeChannel();$('preview-elapsed').hidden=true;render();}
  }
