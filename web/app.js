@@ -6,6 +6,9 @@ const WORKER_URL=new URL('./worker.js',import.meta.url);
 const controls=['photoFormat','jpegQuality','photoMaxEdge','minPsnr','preserveMetadata','timeBudget','allowColorLoss','videoQp','videoMaxEdge','videoPreset','videoBitrate','sidecar','autoSave','suffix'];
 const profiles={quality:[94,0,38,20,0,'balanced'],balanced:[90,2560,35,24,1920,'balanced'],compact:[84,1920,30,29,1280,'fast']};
 let entries=[],dest=null,selected=null,channel=null,ready=false,running=false,cancelling=false,sequence=0,requestId=0,previewEpoch=0,previewTimer=null,previewBusy=false,previewMessage='',sync=true,nativeZoom=false;
+// Web Crypto, workers and the service worker require a secure context.
+const SECURE=window.isSecureContext&&!!crypto?.subtle&&typeof crypto.randomUUID==='function';
+const INSECURE_MESSAGE='Open Medafold over HTTPS (or localhost). This page was loaded without a secure context, so hashing and saving are unavailable.';
 const MAX_FILES=100,MAX_BYTES=350*1024*1024;
 const fileSupported=f=>/\.(heic|heif|hif|jpe?g|png|webp|tiff?|mp4|mov|m4v)$/i.test(f.name);
 const isVideo=e=>/\.(mp4|mov|m4v)$/i.test(e.file.name);
@@ -35,9 +38,10 @@ function jobLimits(e,type,conf){
 }
 function closeChannel(reason='Cancelled'){
  const c=channel;channel=null;ready=false;
- if(c){c.worker.terminate();c.fail(Error(reason));}engineStatus('','Engine stopped');
+ if(c){c.worker.terminate();c.fail(Error(reason));}if(SECURE)engineStatus('','Engine stopped');
 }
 function openChannel(){
+ if(!SECURE)throw Error(INSECURE_MESSAGE);
  if(channel)return channel;
  const w=new Worker(WORKER_URL,{type:'module'});let resolveReady,rejectReady;
  const c={worker:w,task:null,startTimer:null,
@@ -95,7 +99,7 @@ async function request(e,conf,type,onSource){
   catch(err){clearInterval(t.timer);c.task=null;reject(err);}
  });
 }
-function restartIdle(){if(!channel){try{const c=openChannel();c.ready.catch(err=>{if(ready||(channel&&channel!==c)||err.message==='Cancelled')return;msg('Engine could not load: '+err.message);render();});}catch(err){engineStatus('failed','Engine unavailable');msg('Engine could not load: '+err.message);}}}
+function restartIdle(){if(SECURE&&!channel){try{const c=openChannel();c.ready.catch(err=>{if(ready||(channel&&channel!==c)||err.message==='Cancelled')return;msg('Engine could not load: '+err.message);render();});}catch(err){engineStatus('failed','Engine unavailable');msg('Engine could not load: '+err.message);}}}
 function clearPreviewJob(){clearTimeout(previewTimer);previewTimer=null;previewEpoch++;if(previewBusy){previewBusy=false;closeChannel();} $('preview-elapsed').hidden=true;}
 function select(e){if(e===selected)return;clearPreviewJob();if(selected){selected.preview=null;selected.sourcePreview=null;selected.sourceError=null;}selected=e;previewMessage=e?.previewError||'';nativeZoom=false;$('stage').classList.remove('native');$('zoom').setAttribute('aria-pressed','false');render();schedulePreview();}
 function schedulePreview(){
@@ -116,7 +120,7 @@ async function sourceOnly(e){
  const epoch=++previewEpoch;previewBusy=true;
  try{await request(e,settings(),'source',m=>{if(epoch!==previewEpoch||selected!==e)return;if(m.output)e.sourcePreview=new Blob([m.output],{type:'image/png'});else e.sourceError=m.error;renderComparison();});}
  catch(err){if(epoch===previewEpoch){e.sourceError=err.message;e.autoPreviewBlocked=true;e.previewError=err.message;}}
- finally{if(epoch===previewEpoch){previewBusy=false;previewMessage=e.sourceError||'Source reference ready.';$('preview-elapsed').hidden=true;render();if(!ready){closeChannel();restartIdle();}}}
+ finally{if(epoch===previewEpoch){previewBusy=false;previewMessage=e.sourceError||'Source reference ready.';$('preview-elapsed').hidden=true;closeChannel();restartIdle();render();}}
 }
 function outcome(r,key){const mime=r.info.extension==='mp4'?'video/mp4':r.info.extension==='jpg'?'image/jpeg':'image/'+r.info.extension;return {key,info:r.info,originalHash:r.originalHash,hash:r.hash,output:r.info.skipped?null:new Blob([r.output],{type:mime})};}
 async function preview(e){
@@ -293,7 +297,15 @@ function settingsOpen(on){
  if(on)$('close-settings').focus();else $('settings-toggle').focus();
 }
 $('scrim').onclick=()=>settingsOpen(false);
-drawerQuery.addEventListener('change',()=>{if($('inspector').classList.contains('open'))settingsOpen(false);});
+drawerQuery.addEventListener('change',()=>{if(!$('inspector').classList.contains('open'))return;settingsOpen(false);if(!drawerQuery.matches)$('add').focus();});
+// Keep Tab inside the modal drawer (inert removes the background, not the browser chrome).
+$('inspector').addEventListener('keydown',e=>{
+ if(e.key!=='Tab'||$('inspector').getAttribute('aria-modal')!=='true')return;
+ const items=[...$('inspector').querySelectorAll('button,select,input,summary,a[href],[tabindex]:not([tabindex="-1"])')].filter(x=>!x.disabled&&x.getClientRects().length);
+ if(!items.length)return;const first=items[0],last=items[items.length-1];
+ if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}
+ else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}
+});
 $('settings-toggle').onclick=()=>settingsOpen(!$('inspector').classList.contains('open'));$('close-settings').onclick=()=>settingsOpen(false);document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('inspector').classList.contains('open'))settingsOpen(false);});
 $('start').onclick=async()=>{
  if(running)return;const conf=settings();if(!valid(conf)){msg('Invalid bitrate.');return;}
@@ -319,7 +331,7 @@ $('clear').onclick=()=>{if(!running&&!entries.some(e=>e.saving)){clearPreviewJob
 $('report').onclick=()=>download(jsonBlob(entries.filter(e=>e.config).map(provenance)),'medafold_report_'+new Date().toISOString().slice(0,10)+'.json');
 window.addEventListener('beforeunload',e=>{if(running||entries.some(x=>needsSave(x)||x.saving)){e.preventDefault();e.returnValue='';}});
 // L. Web Crypto, workers and the service worker require a secure context.
-if(!window.isSecureContext||!crypto?.subtle||!crypto.randomUUID){engineStatus('failed','Secure context required');msg('Open Medafold over HTTPS (or localhost). This page was loaded without a secure context, so hashing and saving are unavailable.');}
+if(!SECURE){engineStatus('failed','Secure context required');msg(INSECURE_MESSAGE);}
 else restartIdle();
 render();
 // The service worker is rooted at the site, not the immutable release folder.

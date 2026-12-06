@@ -132,5 +132,15 @@ with sync_playwright() as p:
     expect(stalled_page.locator('#preview-elapsed')).to_be_hidden()
     stalled.close()
     browser.close()
+    # A non-localhost http origin is not a secure context: the app must say so
+    # and never start the engine, instead of failing later with a TypeError.
+    insecure_browser = p.chromium.launch(args=['--host-resolver-rules=MAP medafold.test 127.0.0.1'])
+    insecure = insecure_browser.new_page()
+    insecure.goto(f'http://medafold.test:{server.server_port}/')
+    expect(insecure.locator('#engine')).to_contain_text('Secure context required')
+    insecure.locator('#files').set_input_files({'name':'insecure.png','mimeType':'image/png','buffer':png})
+    expect(insecure.locator('#preview-note')).to_contain_text('HTTPS', timeout=10000)
+    expect(insecure.locator('#engine')).to_contain_text('Secure context required')
+    insecure_browser.close()
 server.shutdown()
 print('Actual WASM preview, matching download, metadata inspector, offline reload and mobile controls passed')
