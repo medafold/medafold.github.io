@@ -87,7 +87,7 @@ fn count(b: &[u8], at: usize, stride: usize) -> Result<usize> {
     if n > 500_000
         || n.checked_mul(stride)
             .and_then(|n| n.checked_add(at + 4))
-            .map_or(true, |x| x > b.len())
+            .is_none_or(|x| x > b.len())
     {
         return Err("Invalid sample table".into());
     }
@@ -213,7 +213,7 @@ fn track<'a>(raw: &'a [u8], file: &'a [u8]) -> Result<Track<'a>> {
         if n > ns - dur.len() || d == 0 {
             return Err("Invalid timing table".into());
         }
-        dur.extend(std::iter::repeat(d).take(n));
+        dur.extend(std::iter::repeat_n(d, n));
     }
     if dur.len() != ns {
         return Err("Timing count mismatch".into());
@@ -391,8 +391,8 @@ fn encode(t: &Track, s: &Settings) -> Result<(Encoded, Vec<u32>, i64, Vec<u8>)> 
     let h = u16at(b, 26)? as u32;
     if w == 0
         || h == 0
-        || w % 2 != 0
-        || h % 2 != 0
+        || !w.is_multiple_of(2)
+        || !h.is_multiple_of(2)
         || w.max(h) > 4096
         || u64::from(w) * u64::from(h) > 9_000_000
     {
@@ -490,12 +490,12 @@ fn encode(t: &Track, s: &Settings) -> Result<(Encoded, Vec<u32>, i64, Vec<u8>)> 
         for sample in &t.samples {
             for n in rust_h264::nal::parse_avcc(sample, length_size as _) {
                 for f in d.decode_nal(&n).map_err(|e| format!("AVC decode: {e:?}"))? {
-                    out.frame(f.width as u32, f.height as u32, &f.y, &f.u, &f.v)?;
+                    out.frame(f.width, f.height, &f.y, &f.u, &f.v)?;
                 }
             }
         }
         for f in d.flush() {
-            out.frame(f.width as u32, f.height as u32, &f.y, &f.u, &f.v)?;
+            out.frame(f.width, f.height, &f.y, &f.u, &f.v)?;
         }
     } else {
         let (len, init) = hvcc(get(&c, b"hvcC")?)?;

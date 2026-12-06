@@ -109,9 +109,11 @@ fn png_nonstandard_color(bytes: &[u8]) -> bool {
             b"cHRM" if n == 32 => {
                 let expected = [31270u32, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
                 nonstandard |= data
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .zip(expected)
-                    .any(|(v, e)| u32::from_be_bytes(v.try_into().unwrap()).abs_diff(e) > 5);
+                    .any(|(v, e)| u32::from_be_bytes(*v).abs_diff(e) > 5);
             }
             _ => {}
         }
@@ -710,7 +712,7 @@ pub(crate) fn convert_with_progress(
     ext: &str,
     s: &Settings,
     progress: &mut dyn FnMut(&str),
-    reference: Option<&mut dyn FnMut(&[u8])>,
+    reference: Option<crate::ReferenceObserver>,
 ) -> Result<Output> {
     progress("Decoding source image");
     let mut src = decode(bytes, ext, s)?;
@@ -913,7 +915,7 @@ fn sdr_icc(p3: bool, bt709: bool) -> Vec<u8> {
         out[a + 4..a + 8].copy_from_slice(&offset.to_be_bytes());
         out[a + 8..a + 12].copy_from_slice(&(data.len() as u32).to_be_bytes());
         out.extend(data);
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push(0);
         }
     }

@@ -212,7 +212,7 @@ fn mpf_offsets(tiff: &[u8], origin: usize, file_len: usize) -> Option<Vec<usize>
         if get16(p)? == 0xb002 {
             let size = get32(p + 4)? as usize;
             let offset = get32(p + 8)? as usize;
-            if size % 16 != 0 || size / 16 > MAX_AUX_IMAGES + 1 {
+            if !size.is_multiple_of(16) || size / 16 > MAX_AUX_IMAGES + 1 {
                 return None;
             }
             entries = Some((offset, size / 16));

@@ -14,6 +14,8 @@ pub fn engine_revision() -> String {
 }
 
 pub type Result<T> = std::result::Result<T, String>;
+/// Receives the encoded source-reference PNG produced from the same decode.
+pub(crate) type ReferenceObserver<'a> = &'a mut dyn FnMut(&[u8]);
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -156,7 +158,7 @@ fn convert_wasm_observed(
             let _ = data;
         }
     };
-    let observer: Option<&mut dyn FnMut(&[u8])> = if include_reference {
+    let observer: Option<ReferenceObserver> = if include_reference {
         Some(&mut reference)
     } else {
         None
@@ -191,7 +193,7 @@ fn convert_native_with_progress(
     name: &str,
     s: &Settings,
     progress: &mut dyn FnMut(&str),
-    reference: Option<&mut dyn FnMut(&[u8])>,
+    reference: Option<ReferenceObserver>,
 ) -> Result<Output> {
     if bytes.is_empty() || bytes.len() > 350 * 1024 * 1024 {
         return Err("Empty file or above the 350 MiB safety limit.".into());
