@@ -138,9 +138,10 @@ fn decide_failure(bytes: &[u8], id: &Identity, intent: Intent, e: OptError) -> R
 struct Exact { bytes: Vec<u8>, method: String, kind: &'static str, candidates: u32, notes: Vec<String>, bit_depth: Option<u8> }
 
 fn exact_png(bytes: &[u8], progress: &mut dyn FnMut(&str)) -> std::result::Result<Exact, OptError> {
+    // Both optimizer paths already compare the candidate, through the
+    // independent decoder, with the original's decoded samples, ICC and
+    // EXIF; decoding both files again here would only repeat that check.
     let o = png::optimize(bytes, progress)?;
-    progress("Independently decoding original and optimized PNG");
-    verify::independent_equal(bytes, &o.bytes)?;
     Ok(Exact {
         bytes: o.bytes,
         method: format!("png_exact_idat_recompression ({})", o.strategy),
@@ -443,9 +444,17 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
         return Ok(retained(bytes, id, intent, "metadata_not_transferable", "the JFIF physical density could not be carried into the resized file.".into(), vec!["JFIF density".into()]));
     }
     if out.bytes.len() >= bytes.len() {
-        return Ok(retained(bytes, id, intent, "no_size_benefit",
+        let mut r = retained(bytes, id, intent, "no_size_benefit",
             format!("resizing to a {} px maximum edge did not produce a smaller file ({} bytes vs {} bytes). Auto never writes a larger file; choose an explicit output format to keep the resized image.", s.photo_max_edge, out.bytes.len(), bytes.len()),
-            vec![]));
+            vec![]);
+        // Keep the evidence: which qualities were tried and why the accepted one was needed.
+        if let (Some(to), Some(from)) = (r.info.photo_audit.as_mut(), out.info.photo_audit.take()) {
+            to.trials = from.trials;
+            to.metrics = from.metrics;
+            to.thresholds = from.thresholds;
+            if let Some(q) = from.actual_jpeg_quality { r.info.notes.push(format!("The resized candidate needed JPEG quality {q} to pass the quality guards; see the trials.")); }
+        }
+        return Ok(r);
     }
     Ok(out)
 }

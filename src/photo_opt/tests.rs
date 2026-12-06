@@ -235,6 +235,7 @@ fn auto_resize_never_writes_a_larger_file() {
     let o = convert_native(&j, "s.jpg", &Settings { photo_max_edge: 590, jpeg_quality: 95, min_psnr: 0.0, ..auto() }).unwrap();
     assert!(o.info.skipped && o.bytes.is_empty());
     assert_eq!(audit(&o).reason_code, "no_size_benefit");
+    assert!(!audit(&o).trials.is_empty(), "the quality trials behind the rejected candidate stay in the audit");
 }
 
 #[test]
