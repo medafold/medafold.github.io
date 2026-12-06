@@ -1315,6 +1315,10 @@ mod hardening_tests {
         let mut anim = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
         anim.extend_from_slice(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(webp_is_animated(&anim));
+        // A maximal chunk size must end the walk, not overflow (wasm32 usize is 32-bit).
+        let mut huge = b"RIFF\0\0\0\0WEBPEXIF".to_vec();
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!webp_is_animated(&huge));
     }
 
     #[test]

@@ -13,7 +13,7 @@ Automated tests use synthetic fixtures. Before relying on Medafold for important
 
 1. Fork or push this repository to GitHub with the source on a branch named **deployment** (the default branch here). The generated site is never committed to `deployment`.
 2. **Settings → Pages → Build and deployment → Source: GitHub Actions.** If environments are restricted, allow the `github-pages` environment to deploy from `deployment`.
-3. **Settings → Actions → General → Workflow permissions:** read/write lets the optional publish job mirror the generated site to a `web` branch. The workflow itself runs with read-only permissions; only that job and the Pages deploy job are granted write access.
+3. **Settings → Actions → General → Workflow permissions:** allow read/write so the publish job, which runs on every push to `deployment`, can mirror the generated site to a `web` branch. The workflow itself runs with read-only permissions; only that job and the Pages deploy job are granted write access.
 4. Push to `deployment` (or run **Compile and publish Medafold** manually). CI builds, tests, deploys the static site to Pages, and attaches the `medafold-static` artifact (site plus `Cargo.lock`).
 5. Open the Pages URL. Wait for “Engine ready” and “Offline assets installed”; the app then also works offline in that browser while its cache remains.
 
@@ -42,7 +42,7 @@ Open http://localhost:8080. Do not open index.html with file://; WASM modules, w
 - Open folder queues up to 100 supported files from that folder (subfolders are not scanned; the app tells you when files were left out) and grants access to that folder. Individual file selection does not reveal a parent directory; choose the desired folder explicitly. Mobile browsers may offer download-only saving.
 - A worker isolates conversion, and cancellation terminates active computation. An in-progress file write may finish. Completed outputs remain available. Clear/remove files to release references and memory.
 - Every output uses a suffix and random identifier, checks that the target does not exist, and does not intentionally open originals for writing. The browser has no atomic exclusive-create operation; use a dedicated output folder if an independent concurrent writer might race.
-- Export Report for original modification times, SHA-256 hashes, result metadata, warnings, and settings. Embedded timestamps differ from filesystem timestamps; browsers cannot restore creation or modification timestamps. Multiple downloads may require browser permission.
+- Report downloads `medafold_report_YYYY-MM-DD.json` with original modification times, SHA-256 hashes, result metadata, warnings, and settings. Embedded timestamps differ from filesystem timestamps; browsers cannot restore creation or modification timestamps. Multiple downloads may require browser permission.
 
 ## Default settings
 
@@ -88,14 +88,14 @@ Detailed format restrictions, refusal policy, and verification steps are in [doc
 | `tests/timeout-unit.mjs` | Real `app.js` watchdog: deadlines, late results, cancellation, release handshake | `scripts/build.sh` |
 | `tests/release-unit.mjs` | Real `sw.js`: atomic verified install, retention, offline navigation, eviction recovery | `scripts/build.sh` |
 | `tests/release-assemble.py` | The assembled `dist/`: precache manifest hashes, coverage, no leftover build tokens | `scripts/build.sh` |
-| `scripts/verify-media.sh` + `tests/video-smoke.mjs` | H.264 and HEVC MP4 conversion checked with FFmpeg: decodes cleanly, frame count, bit-identical audio | CI |
+| `scripts/verify-media.sh` + `tests/video-smoke.mjs` | H.264/HEVC MP4, a timecode MOV and a VFR B-frame clip through the WASM engine, checked with FFmpeg: clean decode (`-xerror`), frame count, bit-identical audio, fast-start box order | CI |
 | `tests/browser-ci.py` | Chromium end to end: real preview equals the download, metadata inspector, offline reload, mobile drawer, insecure origin, stalled-worker timeout | CI |
 
 Run everything locally after `bash scripts/build.sh`:
 
 ```sh
 bash scripts/verify-media.sh               # needs ffmpeg
-pip install playwright==1.63.0 && python -m playwright install chromium
+pip install playwright==1.63.0 && python -m playwright install --with-deps chromium
 python3 tests/browser-ci.py
 ```
 
@@ -103,7 +103,7 @@ python3 tests/browser-ci.py
 
 - **“Secure context required”**: open the site over HTTPS or `http://localhost`, never `file://` or a LAN IP over plain HTTP.
 - **“Update required” / release mismatch**: a newer release was deployed while the tab was open. Save your results, then reload online.
-- **“Offline install failed”**: the release could not be verified (often a CDN still serving older files). Reload online a little later; the app keeps working online.
+- **“Offline install failed”**: the release could not be verified and cached. Reload online later; the app still works while online. “Offline install unavailable” means the browser does not allow a service worker here (for example private browsing).
 - **Timed out**: raise Advanced → Processing time limit, or reduce output resolution. Keep the tab in the foreground.
 - **A file is refused**: the message names the reason (for example HDR, CMYK, animated, multi-image, or a metadata block too large for JPEG). Most color refusals can be overridden with “Allow color approximation” when an approximate result is acceptable.
 
