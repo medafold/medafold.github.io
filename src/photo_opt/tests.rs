@@ -149,7 +149,7 @@ fn v05_auto_resize_preserves_format_alpha_and_records_reference() {
     assert_eq!((o.info.width, o.info.height, o.info.extension.as_str()), (256, 128, "jpg"));
     assert_eq!(a.quality_kind, "perceptual_checked");
     let q = a.actual_jpeg_quality.unwrap();
-    assert!((78..=100).contains(&q));
+    assert!((90..=100).contains(&q), "selected quality is a floor");
     assert!(a.metrics.as_ref().unwrap().psnr.unwrap() >= 35.0);
     assert!(a.trials.iter().any(|t| t.passed && t.quality == q));
     assert!(a.source_width == Some(600) && a.resized);
@@ -167,13 +167,109 @@ fn auto_resize_refuses_to_drop_requested_metadata() {
 }
 
 #[test]
-fn auto_adaptive_unresized_never_emits_a_larger_file() {
+fn auto_adaptive_unresized_is_exact_or_retained_never_lossy() {
     for q in [60u8, 95] {
         let j = jpeg(200, 120, q);
-        let o = convert_native(&j, "a.jpg", &Settings { photo_max_edge: 2560, ..auto() }).unwrap();
-        if o.info.skipped { assert!(o.bytes.is_empty()); } else { assert!(o.bytes.len() < j.len()); }
+        let o = convert_native(&j, "a.jpg", &Settings { photo_max_edge: 2560, jpeg_quality: 84, min_psnr: 30.0, ..auto() }).unwrap();
+        if o.info.skipped { assert!(o.bytes.is_empty()); } else {
+            assert!(o.bytes.len() < j.len());
+            assert_eq!(audit(&o).quality_kind, "exact_coefficients");
+            jpeg::verify_coefficients(&j, &o.bytes).unwrap();
+        }
         assert_eq!((o.info.width, o.info.height), (200, 120));
+        assert!(audit(&o).actual_jpeg_quality.is_none() && audit(&o).trials.is_empty());
     }
+}
+
+#[test]
+fn jpeg_quality_is_a_floor_for_explicit_and_resized_output() {
+    let src = png_bytes(&DynamicImage::ImageRgb8(image::RgbImage::from_raw(96, 64, photo(96, 64)).unwrap()), CompressionType::Default, FilterType::Adaptive);
+    for q in [60u8, 82, 94] {
+        let o = convert_native(&src, "a.png", &Settings { photo_format: "jpg".into(), jpeg_quality: q, min_psnr: 0.0, ..auto() }).unwrap();
+        let a = audit(&o);
+        assert_eq!(a.actual_jpeg_quality, Some(q), "a passing selected quality is used as is");
+        assert!(a.trials.iter().all(|t| t.quality >= q));
+    }
+    let j = jpeg(600, 300, 95);
+    let o = convert_native(&j, "a.jpg", &Settings { photo_max_edge: 256, jpeg_quality: 84, min_psnr: 30.0, ..auto() }).unwrap();
+    assert!(audit(&o).trials.iter().all(|t| t.quality >= 84));
+}
+
+#[test]
+fn auto_resize_rotates_pixels_so_orientation_never_depends_on_metadata() {
+    let j = insert_after_soi(&jpeg(600, 300, 95), &segment(0xe1, &exif_orientation6()));
+    for preserve in [true, false] {
+        let o = convert_native(&j, "r.jpg", &Settings { photo_max_edge: 256, preserve_metadata: preserve, ..auto() }).unwrap();
+        assert_eq!((o.info.width, o.info.height), (128, 256), "physically upright");
+        let mut d = image::ImageReader::new(std::io::Cursor::new(&o.bytes)).with_guessed_format().unwrap().into_decoder().unwrap();
+        assert_eq!(d.orientation().unwrap(), image::metadata::Orientation::NoTransforms);
+    }
+}
+
+#[test]
+fn auto_resize_never_discards_trailing_or_unknown_content() {
+    let base = jpeg(600, 300, 95);
+    let mut motion = base.clone(); motion.extend_from_slice(b"\0\0\0\x18ftypmp42 appended video");
+    let unknown = insert_after_soi(&base, &segment(0xe9, b"VENDOR\0data"));
+    let jumbf = insert_after_soi(&base, &segment(0xeb, b"JP\0\0jumb"));
+    for preserve in [true, false] {
+        let s = Settings { photo_max_edge: 256, preserve_metadata: preserve, ..auto() };
+        for f in [&motion, &unknown, &jumbf] {
+            let o = convert_native(f, "m.jpg", &s).unwrap();
+            assert!(o.info.skipped && o.bytes.is_empty(), "{}", o.info.notes.join(" "));
+            assert_eq!(audit(&o).reason_code, "unsupported_structure");
+        }
+        assert!(convert_native(&base[..base.len() - 40], "t.jpg", &s).is_err(), "truncated input is an error");
+    }
+    // PNG: data after IEND and unknown unsafe-to-copy chunks are retained.
+    let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(600, 300, photo(600, 300)).unwrap());
+    let mut p = png_bytes(&im, CompressionType::Default, FilterType::Adaptive); p.extend_from_slice(b"trailer");
+    let o = convert_native(&p, "p.png", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "unsupported_structure"));
+}
+
+#[test]
+fn auto_resize_never_writes_a_larger_file() {
+    // A heavily compressed small JPEG re-encoded at quality 95 is larger.
+    let j = jpeg(600, 300, 8);
+    let o = convert_native(&j, "s.jpg", &Settings { photo_max_edge: 590, jpeg_quality: 95, min_psnr: 0.0, ..auto() }).unwrap();
+    assert!(o.info.skipped && o.bytes.is_empty());
+    assert_eq!(audit(&o).reason_code, "no_size_benefit");
+}
+
+#[test]
+fn metadata_off_removes_optional_metadata_in_exact_mode() {
+    let xmp = segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>");
+    let com = segment(0xfe, b"camera serial 123");
+    let j = insert_after_soi(&insert_after_soi(&insert_after_soi(&jpeg(96, 64, 92), &com), &xmp), &segment(0xe1, &exif_orientation6()));
+    let on = convert_native(&j, "a.jpg", &auto()).unwrap();
+    assert!(on.bytes.windows(17).any(|w| w == b"camera serial 123"), "kept when preservation is on");
+    let off = convert_native(&j, "a.jpg", &Settings { preserve_metadata: false, ..auto() }).unwrap();
+    let a = audit(&off);
+    assert_eq!((a.quality_kind.as_str(), a.metadata_status.as_str()), ("exact_coefficients", "optional_metadata_removed"));
+    assert!(!off.bytes.windows(17).any(|w| w == b"camera serial 123"));
+    assert!(!off.bytes.windows(9).any(|w| w == b"xmpmeta/>"));
+    assert!(off.bytes.len() < on.bytes.len());
+    assert_eq!(image::load_from_memory(&j).unwrap().as_bytes(), image::load_from_memory(&off.bytes).unwrap().as_bytes());
+    let mut d = image::ImageReader::new(std::io::Cursor::new(&off.bytes)).with_guessed_format().unwrap().into_decoder().unwrap();
+    assert_eq!(d.orientation().unwrap().to_exif(), 6, "display orientation kept");
+    // PNG text chunks are removed; samples stay identical. Works even when
+    // the image data itself cannot be compressed further.
+    let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(40, 30, photo(40, 30)).unwrap());
+    let p = png::tests::make_png(40, 30, 8, 2, im.as_bytes(), &[(b"tEXt", b"GPS\0 51.5N 0.1W".to_vec())]);
+    let once = convert_native(&p, "a.png", &auto()).unwrap();
+    let base = if once.info.skipped { p.clone() } else { once.bytes.clone() };
+    let off = convert_native(&base, "a.png", &Settings { preserve_metadata: false, ..auto() }).unwrap();
+    assert!(!off.info.skipped);
+    assert!(!off.bytes.windows(3).any(|w| w == b"GPS"));
+    assert_eq!(image::load_from_memory(&off.bytes).unwrap().as_bytes(), im.as_bytes());
+}
+
+#[test]
+fn explicit_png_uses_the_existing_single_pass_encoder() {
+    let src = png_bytes(&DynamicImage::ImageRgb8(image::RgbImage::from_raw(64, 40, photo(64, 40)).unwrap()), CompressionType::Fast, FilterType::NoFilter);
+    let o = convert_native(&src, "a.png", &Settings { photo_format: "png".into(), ..auto() }).unwrap();
+    assert_eq!(audit(&o).method, "png_encoder");
 }
 
 #[test]

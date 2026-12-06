@@ -396,6 +396,50 @@ pub(crate) fn classify(marker: u8, payload: &[u8]) -> Result<&'static str, Strin
     })
 }
 
+/// Container-level walk of a JPEG of any coding process (baseline,
+/// progressive, multi-scan): every segment and entropy-coded segment must be
+/// complete and the file must end exactly at EOI. Used before any automatic
+/// re-encode, so that appended content (motion photos, trailers) is never
+/// silently discarded.
+pub(crate) fn container_check(b: &[u8]) -> Result<(), OptError> {
+    if b.get(..2) != Some(&[0xff, 0xd8][..]) { return Err(bad("missing SOI")); }
+    let mut p = 2usize;
+    loop {
+        if b.get(p) != Some(&0xff) { return Err(bad("expected a marker")); }
+        while b.get(p + 1) == Some(&0xff) { p += 1; }
+        let m = *b.get(p + 1).ok_or_else(|| bad("truncated marker"))?;
+        match m {
+            0xd9 => {
+                if p + 2 != b.len() { return Err(unsupported("data after the JPEG end-of-image marker (for example motion-photo or appended content)")); }
+                return Ok(());
+            }
+            0xd8 => return Err(bad("nested SOI")),
+            0x00 => return Err(bad("stuffed byte outside entropy data")),
+            0x01 | 0xd0..=0xd7 => { p += 2; }
+            _ => {
+                let len = usize::from(u16::from_be_bytes([*b.get(p + 2).ok_or_else(|| bad("truncated segment"))?, *b.get(p + 3).ok_or_else(|| bad("truncated segment"))?]));
+                if len < 2 { return Err(bad("segment length")); }
+                let end = p + 2 + len;
+                if end > b.len() { return Err(bad("truncated segment")); }
+                p = end;
+                if m == 0xda {
+                    // Skip entropy-coded data up to the next non-RST marker.
+                    loop {
+                        let rel = b.get(p..).unwrap_or(&[]).iter().position(|&x| x == 0xff).ok_or_else(|| bad("missing EOI"))?;
+                        let mut n = p + rel + 1;
+                        while b.get(n) == Some(&0xff) { n += 1; }
+                        match b.get(n) {
+                            None => return Err(bad("missing EOI")),
+                            Some(0x00) | Some(0xd0..=0xd7) => p = n + 1,
+                            Some(_) => { p = n - 1; break; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// APPn/COM segments before the first scan, found by walking real marker
 /// boundaries; works for any SOF type. `None` if the header is malformed.
 pub(crate) fn header_metadata(b: &[u8]) -> Option<Vec<(u8, &[u8])>> {

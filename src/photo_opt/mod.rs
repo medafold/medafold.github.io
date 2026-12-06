@@ -4,8 +4,10 @@
 //! Decision flow (see `policy::Intent`):
 //! * `OptimizeExact` (Auto, original size): only the in-house exact PNG/JPEG
 //!   optimizers may produce output; anything else retains the original.
-//! * `OptimizeAdaptive` (Auto with an edge cap): format preserved. Resizing
-//!   happens only above the cap; JPEG may also use the verified adaptive search.
+//! * `OptimizeAdaptive` (Auto with an edge cap): format preserved. Images
+//!   within the cap are handled exactly like `OptimizeExact`; larger images are
+//!   resized (JPEG through the guarded quality search, never below the selected
+//!   quality) after a container check, and kept only if smaller.
 //! * `ExplicitTransform`: the existing conversion pipeline (`photo::transform`).
 pub(crate) mod budget;
 pub(crate) mod jpeg;
@@ -13,6 +15,7 @@ pub(crate) mod png;
 pub(crate) mod policy;
 pub(crate) mod quality;
 pub(crate) mod search;
+pub(crate) mod strip;
 pub(crate) mod verify;
 
 use crate::{photo, Info, MetadataSummary, Output, PhotoAudit, Result, Settings};
@@ -202,7 +205,34 @@ fn exact_output(bytes: &[u8], id: &Identity, intent: Intent, e: Exact) -> Output
     }
 }
 
-fn exact(bytes: &[u8], id: &Identity, intent: Intent, progress: &mut dyn FnMut(&str)) -> Result<Output> {
+/// Source EXIF orientation value (1..=8; 1 when absent).
+fn orientation_of(bytes: &[u8]) -> u8 {
+    ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()
+        .and_then(|r| r.into_decoder().ok())
+        .and_then(|mut d| d.orientation().ok())
+        .map(|o| o.to_exif()).unwrap_or(1)
+}
+
+/// Remove optional metadata from an exact result (or from the original when
+/// exact optimization found no gain). Returns `None` when there is nothing to
+/// remove. The result must decode independently to the same samples, ICC
+/// profile and orientation as the original.
+fn strip_exact(src: &[u8], format: SourceFormat, candidate: &[u8], progress: &mut dyn FnMut(&str)) -> std::result::Result<Option<strip::Stripped>, OptError> {
+    let orientation = orientation_of(src);
+    progress("Removing optional embedded metadata");
+    let st = match format { SourceFormat::Png => strip::png(candidate, orientation)?, SourceFormat::Jpeg => strip::jpeg(candidate, orientation)?, _ => return Ok(None) };
+    if st.removed.is_empty() { return Ok(None); }
+    progress("Independently decoding metadata-reduced file");
+    let a = verify::independent_digest(src)?;
+    let b = verify::independent_digest(&st.bytes)?;
+    if (a.width, a.height, &a.color, a.digest, a.icc) != (b.width, b.height, &b.color, b.digest, b.icc) {
+        return Err(OptError::Verify("metadata removal changed decoded samples or the ICC profile".into()));
+    }
+    if orientation_of(&st.bytes) != orientation { return Err(OptError::Verify("metadata removal changed the display orientation".into())); }
+    Ok(Some(st))
+}
+
+fn exact(bytes: &[u8], id: &Identity, intent: Intent, preserve: bool, progress: &mut dyn FnMut(&str)) -> Result<Output> {
     let r = match id.format {
         SourceFormat::Png => exact_png(bytes, progress),
         SourceFormat::Jpeg => exact_jpeg(bytes, progress),
@@ -211,84 +241,140 @@ fn exact(bytes: &[u8], id: &Identity, intent: Intent, progress: &mut dyn FnMut(&
             vec![format!("{} has no in-house exact optimizer in this release.", f.name())])),
     };
     progress("Choosing result");
-    match r {
-        Ok(e) if e.bytes.len() < bytes.len() => Ok(exact_output(bytes, id, intent, e)),
-        Ok(_) => decide_failure(bytes, id, intent, OptError::NoGain),
-        Err(err) => decide_failure(bytes, id, intent, err),
+    let optimized = match r {
+        Ok(e) if e.bytes.len() < bytes.len() => Some(e),
+        Ok(_) | Err(OptError::NoGain) => None,
+        Err(err) => return decide_failure(bytes, id, intent, err).map(|o| metadata_off_note(o, preserve)),
+    };
+    if !preserve {
+        let base = optimized.as_ref().map(|e| e.bytes.as_slice()).unwrap_or(bytes);
+        match strip_exact(bytes, id.format, base, progress) {
+            Ok(Some(st)) if st.bytes.len() < bytes.len() => {
+                let mut e = match optimized {
+                    Some(e) => e,
+                    None => Exact { bytes: Vec::new(), method: "container_only".into(), kind: if id.format == SourceFormat::Png { "exact_samples" } else { "exact_coefficients" }, candidates: 0,
+                        notes: vec!["Image data is copied unchanged; only optional metadata was removed.".into()], bit_depth: None },
+                };
+                e.bytes = st.bytes;
+                e.method = format!("{} + optional metadata removed", e.method);
+                e.candidates += 1;
+                let mut out = exact_output(bytes, id, intent, e);
+                out.info.notes.retain(|n| !n.starts_with("Embedded metadata is kept unchanged") && !n.starts_with("Metadata segments kept") && !n.starts_with("All ") );
+                out.info.notes.push(format!("Metadata preservation is off: removed {}. ICC/colour information and display orientation are kept; decoded samples verified identical.", st.removed.join(", ")));
+                if let Some(a) = out.info.photo_audit.as_mut() { a.metadata_status = "optional_metadata_removed".into(); }
+                out.info.metadata = Some(source_metadata(&out.bytes, id.format, "Reduced (metadata preservation off)"));
+                return Ok(out);
+            }
+            Ok(_) => {}
+            Err(err) => return decide_failure(bytes, id, intent, err),
+        }
     }
+    match optimized {
+        Some(e) => Ok(exact_output(bytes, id, intent, e)),
+        None => decide_failure(bytes, id, intent, OptError::NoGain),
+    }
+}
+
+/// A retained original is the untouched source: say so when the user asked
+/// for metadata removal.
+fn metadata_off_note(mut o: Output, preserve: bool) -> Output {
+    if !preserve && o.info.skipped {
+        o.info.notes.push("Metadata preservation is off, but no new file is written: the original, with its metadata, is unchanged.".into());
+    }
+    o
+}
+
+/// Before any automatic re-encode (Auto with a size cap), make sure the
+/// container holds nothing that would be silently lost. Corrupt input is an
+/// error; unsupported or non-transferable content retains the original.
+fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Option<Output>> {
+    let intent = Intent::OptimizeAdaptive;
+    let keep = |code: &str, msg: String, lim: Vec<String>| Ok(Some(retained(bytes, id, intent, code, msg, lim)));
+    let structural = |e: OptError| -> Result<Option<Output>> {
+        match e {
+            OptError::Corrupt(m) => Err(format!("Invalid or damaged image ({m}). Original retained; nothing was written.")),
+            other => keep("unsupported_structure", format!("Auto will not re-encode this file because content would be lost ({}).", other), vec![other.to_string()]),
+        }
+    };
+    match id.format {
+        SourceFormat::Jpeg => {
+            if let Err(e) = jpeg::container_check(bytes) { return structural(e); }
+            let aux = crate::gainmap::jpeg_aux(bytes);
+            if aux.gain_map || aux.multi_picture {
+                return keep("auxiliary_images", "this JPEG carries a gain map or auxiliary images that Auto will not discard. Choose explicit JPEG output to convert the primary image with the documented limitations.".into(), vec!["Gain-map / multi-picture JPEG".into()]);
+            }
+            let Some(segments) = jpeg::header_metadata(bytes) else {
+                return keep("metadata_unreadable", "its embedded metadata could not be inspected, so Auto cannot tell what a re-encode would drop.".into(), vec![]);
+            };
+            let mut dropped: Vec<String> = Vec::new();
+            for (m, payload) in segments {
+                match jpeg::classify(m, payload) {
+                    // Unrecognized or signature-bearing segments block regardless of the metadata setting.
+                    Err(reason) => return keep("unsupported_structure", format!("Auto will not re-encode this file ({reason})."), vec![reason]),
+                    Ok(kind) if !policy::TRANSFERABLE_JPEG_METADATA.contains(&kind) && !dropped.iter().any(|d| d == kind) => dropped.push(kind.to_string()),
+                    Ok(_) => {}
+                }
+            }
+            if s.preserve_metadata && !dropped.is_empty() {
+                return keep("metadata_not_transferable", format!("resizing would re-encode the JPEG and drop embedded metadata ({}). Turn off metadata preservation to allow it, or choose explicit JPEG output.", dropped.join(", ")), dropped);
+            }
+        }
+        SourceFormat::Png => {
+            let parsed = match png::chunks::parse(bytes) { Ok(p) => p, Err(e) => return structural(e) };
+            let mut dropped: Vec<String> = Vec::new();
+            for c in &parsed.chunks {
+                let k = c.name();
+                let blocks = match &c.kind {
+                    b"cICP" | b"mDCV" | b"cLLI" | b"sTER" | b"gIFg" | b"gIFx" => true,
+                    b"tEXt" | b"zTXt" | b"iTXt" | b"tIME" => s.preserve_metadata,
+                    _ => false,
+                };
+                if blocks && !dropped.contains(&k) { dropped.push(k); }
+            }
+            if !dropped.is_empty() {
+                return keep("metadata_not_transferable", format!("resizing would re-encode the PNG and drop chunks ({}). Turn off metadata preservation to allow text/time chunks to be dropped, or choose an explicit output format.", dropped.join(", ")), dropped);
+            }
+        }
+        SourceFormat::WebP => {
+            let declared = bytes.get(4..8).map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as usize + 8);
+            match declared {
+                Some(n) if n == bytes.len() => {}
+                Some(n) if n < bytes.len() => return keep("unsupported_structure", "Auto will not re-encode this file because data follows the WebP container.".into(), vec!["data after RIFF container".into()]),
+                _ => return Err("Invalid or damaged image (truncated WebP container). Original retained; nothing was written.".into()),
+            }
+            let flags = if bytes.get(12..16) == Some(b"VP8X") { bytes.get(20).copied().unwrap_or(0) } else { 0 };
+            if s.preserve_metadata && flags & 0x04 != 0 {
+                return keep("metadata_not_transferable", "resizing would re-encode the WebP and drop its XMP metadata. Turn off metadata preservation to allow it.".into(), vec!["XMP".into()]);
+            }
+        }
+        _ => {}
+    }
+    Ok(None)
 }
 
 fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut dyn FnMut(&str)) -> Result<Output> {
     let intent = Intent::OptimizeAdaptive;
-    let needs_resize = id.width.max(id.height) > s.photo_max_edge;
-    let plan = |target: &'static str| photo::Plan { target, orient: false, intent: intent.code() };
-    match id.format {
-        SourceFormat::Png if !needs_resize => exact(bytes, id, intent, progress),
-        SourceFormat::Png => photo::transform(bytes, ext, s, &plan("png"), progress, None),
-        SourceFormat::WebP if needs_resize => photo::transform(bytes, ext, s, &plan("webp"), progress, None),
-        SourceFormat::Jpeg => adaptive_jpeg(bytes, ext, s, id, needs_resize, progress),
-        SourceFormat::WebP | SourceFormat::Tiff | SourceFormat::Heif | SourceFormat::Unknown => exact(bytes, id, intent, progress),
-    }
-}
-
-fn adaptive_jpeg(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, needs_resize: bool, progress: &mut dyn FnMut(&str)) -> Result<Output> {
-    let intent = Intent::OptimizeAdaptive;
-    let aux = crate::gainmap::jpeg_aux(bytes);
-    if aux.gain_map || aux.multi_picture {
-        return Ok(retained(bytes, id, intent, "auxiliary_images",
-            "this JPEG carries a gain map or auxiliary images that Auto will not discard. Choose explicit JPEG output to convert the primary image with the documented limitations.".into(),
-            vec!["Gain-map / multi-picture JPEG".into()]));
-    }
-    // Which metadata would a re-encode drop?
-    let mut dropped: Vec<String> = Vec::new();
-    for (m, payload) in jpeg::header_metadata(bytes).unwrap_or_default() {
-        let kind = jpeg::classify(m, payload).unwrap_or("unrecognized application segment");
-        if !policy::TRANSFERABLE_JPEG_METADATA.contains(&kind) && !dropped.iter().any(|d| d == kind) { dropped.push(kind.to_string()); }
-    }
-    let icc = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok().and_then(|r| r.into_decoder().ok()).and_then(|mut d| d.icc_profile().ok().flatten());
-    let srgb = policy::icc_is_srgb(icc.as_deref());
-    let metadata_block = s.preserve_metadata && !dropped.is_empty();
-    let allow_lossy = !metadata_block && (needs_resize || srgb);
-    if needs_resize && !allow_lossy {
-        return Ok(retained(bytes, id, intent, "metadata_not_transferable",
-            format!("resizing would re-encode the JPEG and drop embedded metadata ({}). Turn off metadata preservation to allow it, or choose explicit JPEG output.", dropped.join(", ")),
-            dropped));
-    }
-    let plan = photo::Plan { target: "jpg", orient: false, intent: intent.code() };
-    if needs_resize { return photo::transform(bytes, ext, s, &plan, progress, None); }
-    let mut limitations = Vec::new();
-    let exact_r = exact_jpeg(bytes, progress);
-    let lossy = if allow_lossy {
-        match photo::transform(bytes, ext, s, &plan, progress, None) {
-            Ok(o) => Some(o),
-            Err(e) => { limitations.push(format!("Adaptive JPEG candidate rejected: {e}")); None }
-        }
-    } else {
-        if metadata_block { limitations.push(format!("Adaptive re-encoding skipped to keep metadata ({}).", dropped.join(", "))); }
-        if !srgb { limitations.push("Adaptive re-encoding skipped: non-sRGB color profile at original size; exact optimization only.".into()); }
-        None
+    // Already within the requested size: exactly the Detail behaviour. No
+    // lossy re-encode is ever made without a resize.
+    if id.width.max(id.height) <= s.photo_max_edge { return exact(bytes, id, intent, s.preserve_metadata, progress); }
+    let target = match id.format {
+        SourceFormat::Jpeg => "jpg",
+        SourceFormat::Png => "png",
+        SourceFormat::WebP => "webp",
+        _ => return exact(bytes, id, intent, s.preserve_metadata, progress),
     };
-    progress("Choosing result");
-    let exact_len = exact_r.as_ref().map(|e| e.bytes.len()).unwrap_or(usize::MAX);
-    match lossy {
-        // Prefer exact on ties; a lossy result must be strictly smaller than both.
-        Some(o) if o.bytes.len() < exact_len && o.bytes.len() < bytes.len() => {
-            let mut o = o;
-            if let Ok(e) = &exact_r { o.info.notes.push(format!("Chosen over the exact optimization ({} bytes) because it is smaller and passed every fidelity guard.", e.bytes.len())); }
-            if let Some(a) = o.info.photo_audit.as_mut() { a.limitations.extend(limitations); a.candidate_count += 1; }
-            Ok(o)
-        }
-        _ => match exact_r {
-            Ok(e) if e.bytes.len() < bytes.len() => {
-                let mut out = exact_output(bytes, id, intent, e);
-                if let Some(a) = out.info.photo_audit.as_mut() { a.limitations.extend(limitations); }
-                Ok(out)
-            }
-            Ok(_) => decide_failure(bytes, id, intent, OptError::NoGain),
-            Err(OptError::NoGain) if allow_lossy => Ok(retained(bytes, id, intent, "already_efficient", "neither exact optimization nor a verified adaptive JPEG candidate was smaller than the original.".into(), limitations)),
-            Err(e) => decide_failure(bytes, id, intent, e).map(|mut o| { if let Some(a) = o.info.photo_audit.as_mut() { a.limitations.extend(limitations); } o }),
-        },
+    progress("Checking container before resizing");
+    if let Some(r) = container_gate(bytes, id, s)? { return Ok(r); }
+    // Pixels are physically rotated to upright, so orientation never depends
+    // on metadata that may be omitted.
+    let plan = photo::Plan { target, orient: true, intent: intent.code() };
+    let out = photo::transform(bytes, ext, s, &plan, progress, None)?;
+    if out.bytes.len() >= bytes.len() {
+        return Ok(retained(bytes, id, intent, "no_size_benefit",
+            format!("resizing to a {} px maximum edge did not produce a smaller file ({} bytes vs {} bytes). Auto never writes a larger file; choose an explicit output format to keep the resized image.", s.photo_max_edge, out.bytes.len(), bytes.len()),
+            vec![]));
     }
+    Ok(out)
 }
 
 /// Entry point for every photo conversion.
@@ -314,7 +400,7 @@ pub(crate) fn convert(bytes: &[u8], ext: &str, s: &Settings, progress: &mut dyn 
         if let Ok(png) = photo::reference_preview(bytes, ext, s) { observer(&png); }
     }
     match intent {
-        Intent::OptimizeExact => exact(bytes, &id, intent, progress),
+        Intent::OptimizeExact => exact(bytes, &id, intent, s.preserve_metadata, progress),
         _ => adaptive(bytes, ext, s, &id, progress),
     }
 }

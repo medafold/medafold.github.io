@@ -327,7 +327,7 @@ pub(crate) fn convert_with_progress(bytes:&[u8],ext:&str,s:&Settings,progress:&m
 /// format-preserving Auto resize. `target` is the resolved output format.
 pub(crate) struct Plan<'a> { pub target:&'a str, pub orient:bool, pub intent:&'static str }
 pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mut dyn FnMut(&str),reference:Option<&mut dyn FnMut(&[u8])>)->Result<Output>{
-    use crate::photo_opt::{png as own_png, search, verify, policy};
+    use crate::photo_opt::{search, policy};
     progress("Decoding source image");
     let mut src=decode(bytes,ext,s,plan.target,plan.orient)?;
     progress("Checking source dimensions and color profile");
@@ -386,16 +386,10 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
             audit.quality_kind="lossless_prepared".into();
             audit.reason_code="lossless_encoding".into();
             audit.candidate_count=1;
-            let mut out=base;
+            // Ordinary transforms keep the existing single-pass encoder; the
+            // multi-strategy exact optimizer runs only in strict Auto.
+            let out=base;
             audit.method="png_encoder".into();
-            match own_png::optimize(&out,progress) {
-                Ok(o)=>{
-                    progress("Independently decoding optimized PNG");
-                    if verify::independent_equal(&out,&o.bytes).is_ok(){audit.method=format!("png_encoder+in_house_deflate ({})",o.strategy);audit.candidate_count+=o.candidates;out=o.bytes;}
-                    else {audit.limitations.push("In-house PNG recompression was discarded because independent verification disagreed.".into());}
-                }
-                Err(_)=>{}
-            }
             (out,None)
         }
         "webp"=>{progress("Encoding WEBP");audit.method="webp_lossless_encoder".into();audit.quality_kind="lossless_prepared".into();audit.reason_code="lossless_encoding".into();audit.candidate_count=1;
