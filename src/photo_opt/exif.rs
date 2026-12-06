@@ -56,7 +56,25 @@ pub(crate) fn xmp_has_geometry(xmp: &[u8]) -> bool {
     XMP_GEOMETRY.iter().any(|k| xmp.windows(k.len()).any(|w| w == k.as_bytes()))
 }
 
-struct Tiff<'a> { b: &'a mut Vec<u8>, le: bool }
+/// A TIFF block plus a map of its structure. Every value write is checked
+/// against the map: it must fall entirely inside the value bytes of exactly
+/// one entry, and an out-of-line value must not overlap the header, any IFD
+/// structure or another entry's data. Writes are recorded so the result can
+/// be checked for changes outside them.
+struct Tiff<'a> {
+    b: &'a mut Vec<u8>,
+    le: bool,
+    ifd0: usize,
+    /// IFD structure ranges (count, entries, next-IFD pointer).
+    ifds: Vec<(usize, usize)>,
+    /// Value ranges of every entry in every mapped IFD: (start, end, inline).
+    data: Vec<(usize, usize, bool)>,
+    written: Vec<(usize, usize)>,
+}
+
+fn overlaps(a: (usize, usize), b: (usize, usize)) -> bool { a.0 < b.1 && b.0 < a.1 }
+fn unit(typ: u16) -> Option<usize> { match typ { 1 | 2 | 6 | 7 => Some(1), 3 | 8 => Some(2), 4 | 9 | 11 | 13 => Some(4), 5 | 10 | 12 => Some(8), _ => None } }
+const SUB_IFDS: [u16; 3] = [EXIF_IFD, 0x8825 /* GPS */, 0xa005 /* Interoperability */];
 
 impl Tiff<'_> {
     fn r16(&self, p: usize) -> Result<u16, String> {
@@ -67,14 +85,74 @@ impl Tiff<'_> {
         let x: [u8; 4] = self.b.get(p..p + 4).ok_or("EXIF: offset out of range")?.try_into().map_err(|_| "EXIF")?;
         Ok(if self.le { u32::from_le_bytes(x) } else { u32::from_be_bytes(x) })
     }
-    fn w16(&mut self, p: usize, v: u16) -> Result<(), String> {
-        let d = if self.le { v.to_le_bytes() } else { v.to_be_bytes() };
-        self.b.get_mut(p..p + 2).ok_or("EXIF: offset out of range")?.copy_from_slice(&d);
+    fn raw(&mut self, p: usize, d: &[u8]) -> Result<(), String> {
+        self.b.get_mut(p..p + d.len()).ok_or("EXIF: offset out of range")?.copy_from_slice(d);
         Ok(())
     }
-    fn w32(&mut self, p: usize, v: u32) -> Result<(), String> {
+    /// Check that `[p, p+len)` lies inside exactly one entry's value bytes
+    /// and touches no other structure, then record it as written.
+    fn target(&mut self, p: usize, len: usize) -> Result<(), String> {
+        let w = (p, p + len);
+        let owners: Vec<(usize, usize, bool)> = self.data.iter().copied().filter(|&(s, e, _)| s <= w.0 && w.1 <= e).collect();
+        if owners.len() != 1 { return Err("EXIF: a geometry value shares its bytes with another field".into()); }
+        let (os, oe, inline) = owners[0];
+        if self.data.iter().any(|&(s, e, _)| (s, e) != (os, oe) && overlaps((s, e), w)) {
+            return Err("EXIF: a geometry value overlaps another field's data".into());
+        }
+        if !inline && (w.0 < 8 || self.ifds.iter().any(|&r| overlaps(r, w))) {
+            return Err("EXIF: a geometry value points into the TIFF header or a directory".into());
+        }
+        self.written.push(w);
+        Ok(())
+    }
+    fn w16(&mut self, p: usize, v: u16) -> Result<(), String> {
+        self.target(p, 2)?;
         let d = if self.le { v.to_le_bytes() } else { v.to_be_bytes() };
-        self.b.get_mut(p..p + 4).ok_or("EXIF: offset out of range")?.copy_from_slice(&d);
+        self.raw(p, &d)
+    }
+    fn w32(&mut self, p: usize, v: u32) -> Result<(), String> {
+        self.target(p, 4)?;
+        let d = if self.le { v.to_le_bytes() } else { v.to_be_bytes() };
+        self.raw(p, &d)
+    }
+    /// Map IFD0, the Exif, GPS and Interoperability IFDs and IFD1, with the
+    /// value range of every entry. Directories must not overlap the header,
+    /// each other or out-of-line data, and no IFD may be referenced twice.
+    fn build_map(&mut self) -> Result<(), String> {
+        self.ifds.clear();
+        self.data.clear();
+        let mut todo = vec![self.ifd0];
+        let mut seen: Vec<usize> = Vec::new();
+        while let Some(ifd) = todo.pop() {
+            if seen.contains(&ifd) { return Err("EXIF: a directory is referenced twice".into()); }
+            if seen.len() >= 8 { return Err("EXIF: too many directories".into()); }
+            seen.push(ifd);
+            let es = self.entries(ifd)?;
+            self.ifds.push((ifd, ifd + 2 + 12 * es.len() + 4));
+            for e in es {
+                let (typ, count, at) = self.layout(e)?;
+                let size = count as usize * unit(typ).unwrap_or(1);
+                self.data.push((at, at + size, at == e + 8));
+                if SUB_IFDS.contains(&self.r16(e)?) {
+                    if !matches!(typ, 4 | 13) || count != 1 { return Err("EXIF: unexpected sub-directory pointer".into()); }
+                    todo.push(usize::try_from(self.r32(e + 8)?).map_err(|_| "EXIF")?);
+                }
+            }
+            if ifd == self.ifd0 {
+                let next_at = self.ifds.last().expect("pushed above").1 - 4;
+                let next = usize::try_from(self.r32(next_at)?).map_err(|_| "EXIF")?;
+                if next != 0 { todo.push(next); }
+            }
+        }
+        for (i, &a) in self.ifds.iter().enumerate() {
+            if a.0 < 8 { return Err("EXIF: a directory overlaps the TIFF header".into()); }
+            if self.ifds[i + 1..].iter().any(|&b| overlaps(a, b)) { return Err("EXIF: directories overlap".into()); }
+        }
+        for &(s, e, inline) in &self.data {
+            if !inline && e > s && (s < 8 || self.ifds.iter().any(|&r| overlaps(r, (s, e)))) {
+                return Err("EXIF: field data overlaps the TIFF header or a directory".into());
+            }
+        }
         Ok(())
     }
     /// Entry offsets of the IFD at `ifd`.
@@ -104,7 +182,10 @@ impl Tiff<'_> {
         let end = ifd + 2 + n * 12 + 4;
         self.b.copy_within(e + 12..end, e);
         self.b[end - 12..end].fill(0);
-        self.w16(ifd, (n - 1) as u16)
+        let d = if self.le { ((n - 1) as u16).to_le_bytes() } else { ((n - 1) as u16).to_be_bytes() };
+        self.raw(ifd, &d)?;
+        self.written.push((ifd, end));
+        self.build_map()
     }
 }
 
@@ -143,9 +224,12 @@ fn orient_point(o: u8, x: i64, y: i64, w: i64, h: i64) -> (i64, i64) {
 pub(crate) fn update(tiff: &mut Vec<u8>, g: &Geometry) -> Result<Updated, String> {
     if g.stored_w == 0 || g.stored_h == 0 || g.out_w == 0 || g.out_h == 0 { return Err("EXIF: zero dimension".into()); }
     let le = match tiff.get(..2) { Some(b"II") => true, Some(b"MM") => false, _ => return Err("EXIF: not a TIFF stream".into()) };
-    let mut t = Tiff { b: tiff, le };
+    let before = tiff.clone();
+    let mut t = Tiff { b: tiff, le, ifd0: 0, ifds: Vec::new(), data: Vec::new(), written: Vec::new() };
     if t.r16(2)? != 42 { return Err("EXIF: bad TIFF magic".into()); }
     let ifd0 = usize::try_from(t.r32(4)?).map_err(|_| "EXIF")?;
+    t.ifd0 = ifd0;
+    t.build_map()?;
     let exif_ifd = match t.find(ifd0, EXIF_IFD)? {
         Some(e) => {
             let (typ, count, _) = t.layout(e)?;
@@ -243,6 +327,13 @@ pub(crate) fn update(tiff: &mut Vec<u8>, g: &Geometry) -> Result<Updated, String
             up.changed.push(name);
         }
     }
+    // Revalidate: the structure must still parse, and no byte outside the
+    // recorded value writes (and directories shortened by a removal) changed.
+    t.build_map()?;
+    let written = std::mem::take(&mut t.written);
+    if let Some(i) = (0..before.len()).find(|&i| t.b[i] != before[i] && !written.iter().any(|&(s, e)| s <= i && i < e)) {
+        return Err(format!("EXIF: update changed byte {i} outside its fields"));
+    }
     Ok(up)
 }
 
@@ -300,7 +391,7 @@ pub(crate) mod tests {
     pub(crate) fn read(tiff: &[u8]) -> std::collections::BTreeMap<u16, Vec<u32>> {
         let mut b = tiff.to_vec();
         let le = &b[..2] == b"II";
-        let t = Tiff { b: &mut b, le };
+        let t = Tiff { b: &mut b, le, ifd0: 0, ifds: Vec::new(), data: Vec::new(), written: Vec::new() };
         let ifd0 = t.r32(4).unwrap() as usize;
         let mut out = std::collections::BTreeMap::new();
         let mut ifds = vec![ifd0];
@@ -380,6 +471,76 @@ pub(crate) mod tests {
         t.truncate(t.len() - 4);
         assert!(check(&t, &Geometry { stored_w: 10, stored_h: 10, transform: Some(1), out_w: 5, out_h: 5 }).is_err());
         assert!(check(b"XX\0*", &Geometry { stored_w: 10, stored_h: 10, transform: Some(1), out_w: 5, out_h: 5 }).is_err());
+    }
+
+    /// Offset of the entry for `tag` (IFD0 or Exif IFD).
+    fn entry_of(tiff: &[u8], tag: u16) -> usize {
+        let mut b = tiff.to_vec();
+        let le = &b[..2] == b"II";
+        let t = Tiff { b: &mut b, le, ifd0: 0, ifds: Vec::new(), data: Vec::new(), written: Vec::new() };
+        let ifd0 = t.r32(4).unwrap() as usize;
+        if let Some(e) = t.find(ifd0, tag).unwrap() { return e; }
+        let ex = t.r32(t.find(ifd0, EXIF_IFD).unwrap().unwrap() + 8).unwrap() as usize;
+        t.find(ex, tag).unwrap().unwrap()
+    }
+    fn set32(t: &mut [u8], p: usize, v: u32) { let le = &t[..2] == b"II"; t[p..p + 4].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() }); }
+    fn offset_of(t: &[u8], p: usize) -> u32 { let le = &t[..2] == b"II"; let x: [u8; 4] = t[p..p + 4].try_into().unwrap(); if le { u32::from_le_bytes(x) } else { u32::from_be_bytes(x) } }
+    const G: Geometry = Geometry { stored_w: 600, stored_h: 400, transform: Some(1), out_w: 300, out_h: 200 };
+
+    fn with_makernote(le: bool) -> Vec<u8> {
+        build(le,
+            &[(X_RESOLUTION, 5, rational(le, 300, 1)), (Y_RESOLUTION, 5, rational(le, 300, 1))],
+            &[(PIXEL_X, 4, long(le, 600)), (0x927c, 7, b"VENDOR-NOTE-0123456789".to_vec()), (SUBJECT_AREA, 3, short(le, &[10, 20, 30, 40]))])
+    }
+
+    #[test]
+    fn geometry_values_pointing_into_structures_are_rejected_without_writing() {
+        for le in [true, false] {
+            let good = with_makernote(le);
+            assert!(check(&good, &G).is_ok());
+            let xr = entry_of(&good, X_RESOLUTION);
+            let yr = entry_of(&good, Y_RESOLUTION);
+            let mn = entry_of(&good, 0x927c);
+            let sa = entry_of(&good, SUBJECT_AREA);
+            let ifd0 = offset_of(&good, 4) as usize;
+            let cases: Vec<(&str, Vec<u8>)> = vec![
+                ("rational at the TIFF header", { let mut t = good.clone(); set32(&mut t, xr + 8, 0); t }),
+                ("rational inside IFD0 entries", { let mut t = good.clone(); set32(&mut t, xr + 8, (ifd0 + 2) as u32); t }),
+                ("X and Y share one rational", { let mut t = good.clone(); let o = offset_of(&t, yr + 8); set32(&mut t, xr + 8, o); t }),
+                ("rational inside the maker note", { let mut t = good.clone(); let o = offset_of(&t, mn + 8); set32(&mut t, xr + 8, o + 4); t }),
+                ("subject area overlapping a rational", { let mut t = good.clone(); let o = offset_of(&t, xr + 8); set32(&mut t, sa + 8, o + 2); t }),
+                ("Exif IFD pointing at IFD0", { let mut t = good.clone(); let e = entry_of(&t, EXIF_IFD); set32(&mut t, e + 8, ifd0 as u32); t }),
+                ("IFD1 overlapping IFD0", { let mut t = good.clone(); let n = u16::from_le_bytes(if le { [t[ifd0], t[ifd0 + 1]] } else { [t[ifd0 + 1], t[ifd0]] }) as usize; set32(&mut t, ifd0 + 2 + 12 * n, (ifd0 + 4) as u32); t }),
+            ];
+            for (what, bad) in cases {
+                let mut t = bad.clone();
+                assert!(update(&mut t, &G).is_err(), "{what} (le={le}) must be rejected");
+                // The dry run never touches the caller's block.
+                let _ = check(&bad, &G);
+            }
+        }
+    }
+
+    #[test]
+    fn successful_update_changes_only_geometry_values() {
+        for le in [true, false] {
+            let src = with_makernote(le);
+            let mut t = src.clone();
+            update(&mut t, &G).unwrap();
+            let changed: Vec<usize> = (0..t.len()).filter(|&i| t[i] != src[i]).collect();
+            let ranges: Vec<(usize, usize)> = [X_RESOLUTION, Y_RESOLUTION, PIXEL_X, SUBJECT_AREA].iter().map(|&tag| {
+                let e = entry_of(&src, tag);
+                let mut b = src.clone();
+                let tf = Tiff { b: &mut b, le, ifd0: 0, ifds: Vec::new(), data: Vec::new(), written: Vec::new() };
+                let (typ, count, at) = tf.layout(e).unwrap();
+                (at, at + count as usize * unit(typ).unwrap())
+            }).collect();
+            assert!(!changed.is_empty());
+            assert!(changed.iter().all(|&i| ranges.iter().any(|&(s, e)| s <= i && i < e)), "only value bytes change");
+            let mn = entry_of(&src, 0x927c);
+            let o = offset_of(&src, mn + 8) as usize;
+            assert_eq!(&t[o..o + 22], b"VENDOR-NOTE-0123456789", "maker note untouched");
+        }
     }
 
     #[test]

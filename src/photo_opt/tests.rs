@@ -555,3 +555,52 @@ fn mutated_inputs_never_panic() {
         let _ = exif::update(&mut t, &g);
     }
 }
+
+/// Resize-then-orient (what `Source::prepare` does) against the previous
+/// orient-then-resize, for every EXIF orientation and 8/16-bit, opaque and
+/// transparent layouts. Orientation 1 is bit-identical; other orientations
+/// run the separable passes in a different order or direction relative to
+/// the upright image and may differ by at most one code value per sample.
+#[test]
+fn resize_then_orient_matches_orient_then_resize_within_one_code_value() {
+    use image::metadata::Orientation;
+    let (w, h) = (61u32, 37u32);
+    let p8 = photo(w, h);
+    let rgba8: Vec<u8> = p8.chunks(3).enumerate().flat_map(|(i, c)| [c[0], c[1], c[2], if i % 7 == 0 { 0 } else { (i * 37 % 256) as u8 }]).collect();
+    let rgba16: Vec<u16> = rgba8.iter().enumerate().map(|(i, &v)| u16::from(v) * 257 ^ (i as u16 & 0x3f)).collect();
+    let la16: Vec<u16> = rgba16.chunks(4).flat_map(|c| [c[0], c[3]]).collect();
+    let images = [
+        DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, p8.clone()).unwrap()),
+        DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba8).unwrap()),
+        DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(w, h, rgba16).unwrap()),
+        DynamicImage::ImageLumaA16(image::ImageBuffer::from_raw(w, h, la16).unwrap()),
+    ];
+    let mut differing = 0usize;
+    let mut total = 0usize;
+    for im in &images {
+        for o in 1..=8u8 {
+            let orientation = Orientation::from_exif(o).unwrap();
+            let upright = if o >= 5 { (h, w) } else { (w, h) };
+            let (nw, nh) = crate::dimensions(upright.0, upright.1, 23);
+            let mut src = crate::photo::Source { image: im.clone(), exif: None, icc: None, xmp: None, notes: vec![], heic: false, transform: Some(o), pending: orientation };
+            src.prepare(nw, nh);
+            let mut reference = im.clone();
+            reference.apply_orientation(orientation);
+            let reference = reference.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3);
+            assert_eq!((src.image.width(), src.image.height()), (nw, nh));
+            assert_eq!(src.image.color(), reference.color());
+            let (a, b): (Vec<i64>, Vec<i64>) = match (&src.image, &reference) {
+                (DynamicImage::ImageRgba16(_) | DynamicImage::ImageLumaA16(_), _) => (
+                    src.image.as_bytes().chunks(2).map(|c| i64::from(u16::from_ne_bytes([c[0], c[1]]))).collect(),
+                    reference.as_bytes().chunks(2).map(|c| i64::from(u16::from_ne_bytes([c[0], c[1]]))).collect()),
+                _ => (src.image.as_bytes().iter().map(|&v| i64::from(v)).collect(), reference.as_bytes().iter().map(|&v| i64::from(v)).collect()),
+            };
+            let max = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).max().unwrap();
+            if o == 1 { assert_eq!(a, b, "orientation 1 is bit-identical ({:?})", im.color()); }
+            assert!(max <= 1, "{:?} orientation {o}: max difference {max}", im.color());
+            differing += a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            total += a.len();
+        }
+    }
+    println!("resize-then-orient: {differing} of {total} samples differ by one code value");
+}

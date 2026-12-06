@@ -374,7 +374,8 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
     // Resize first, then rotate the (smaller) result, so no full-resolution
     // rotated copy is made. For a 90° orientation the two Lanczos3 passes run
     // in the other order relative to the upright image, which can change a
-    // sample by one code value versus rotate-then-resize.
+    // sample by one code value versus rotate-then-resize (orientation 1 is
+    // bit-identical; see resize_then_orient_matches_orient_then_resize_within_one_code_value).
     src.prepare(nw,nh);
     if resized{if let Some(e)=&mut src.exif{normalize_exif(e,false);}}
     // Embedded geometry must describe the written pixels: update EXIF
