@@ -1,6 +1,6 @@
 use crate::{Result,Settings,Info,Output,MetadataSummary,dimensions};
 use image::{DynamicImage,ImageDecoder,ImageEncoder,ImageReader,ExtendedColorType,GenericImageView};
-use image::codecs::{jpeg::JpegEncoder,png::{PngEncoder,CompressionType,FilterType},webp::WebPEncoder};
+use image::codecs::{png::{PngEncoder,CompressionType,FilterType},webp::WebPEncoder};
 use std::io::Cursor;
 const MAX_PIXELS:u64=48_000_000;
 fn err(e:impl std::fmt::Display)->String{e.to_string()}
@@ -215,13 +215,24 @@ pub(crate) fn encode(im:&DynamicImage,fmt:&str,q:u8,src:&Source,s:&Settings,png_
     let (w,h)=im.dimensions();let mut out=Vec::new();
     macro_rules! metadata {($enc:expr)=>{{ if s.preserve_metadata {if let Some(e)=&src.exif{$enc.set_exif_metadata(e.clone()).map_err(err)?;}} if let Some(c)=&src.icc{$enc.set_icc_profile(c.clone()).map_err(err)?;} }};}
     match fmt {
-        "jpg"=>{let mut enc=JpegEncoder::new_with_quality(&mut out,q);metadata!(enc);
-            if !im.color().has_color(){let gray=match im.as_luma8(){Some(p)=>std::borrow::Cow::Borrowed(p),None=>std::borrow::Cow::Owned(im.to_luma8())};enc.encode(gray.as_raw(),w,h,ExtendedColorType::L8).map_err(err)?;}else{let rgb=match im.as_rgb8(){Some(p)=>std::borrow::Cow::Borrowed(p),None=>std::borrow::Cow::Owned(im.to_rgb8())};enc.encode(rgb.as_raw(),w,h,ExtendedColorType::Rgb8).map_err(err)?;}
-            if s.preserve_metadata {if let Some(x)=&src.xmp {let hdr=b"http://ns.adobe.com/xap/1.0/\0";let n=hdr.len()+x.len()+2;if n>65535{return Err("XMP exceeds JPEG segment limit; refusing metadata loss.".into());}let mut marker=vec![255,225];marker.extend_from_slice(&(n as u16).to_be_bytes());marker.extend_from_slice(hdr);marker.extend_from_slice(x);out.splice(2..2,marker);}}}
+        "jpg"=>{
+            // Only for callers without prepared samples; the guarded search calls `encode_jpeg` directly.
+            let (px,ch):(std::borrow::Cow<[u8]>,usize)=if im.color().has_color(){(match im.as_rgb8(){Some(p)=>std::borrow::Cow::Borrowed(p.as_raw().as_slice()),None=>std::borrow::Cow::Owned(im.to_rgb8().into_raw())},3)}else{(match im.as_luma8(){Some(p)=>std::borrow::Cow::Borrowed(p.as_raw().as_slice()),None=>std::borrow::Cow::Owned(im.to_luma8().into_raw())},1)};
+            out=encode_jpeg(&px,w,h,ch,q,crate::photo_opt::jpeg::encoder::Sampling::S420,src,s)?;}
         "png"=>{let mut enc=PngEncoder::new_with_quality(&mut out,png_compression,FilterType::Adaptive);metadata!(enc);enc.write_image(im.as_bytes(),w,h,im.color().into()).map_err(err)?;}
         "webp"=>{let rgba=im.to_rgba8();let mut enc=WebPEncoder::new_lossless(&mut out);metadata!(enc);enc.write_image(rgba.as_raw(),w,h,ExtendedColorType::Rgba8).map_err(err)?;}
         _=>return Err("Invalid photo format.".into())
     } Ok(out)
+}
+/// JPEG through the in-house encoder (`photo_opt::jpeg::encoder`): 8-bit grey
+/// (`channels` 1) or RGB samples, the given chroma sampling, ICC always and
+/// EXIF/XMP when metadata is preserved (same segments and order as before).
+pub(crate) fn encode_jpeg(px:&[u8],w:u32,h:u32,channels:usize,q:u8,sampling:crate::photo_opt::jpeg::encoder::Sampling,src:&Source,s:&Settings)->Result<Vec<u8>>{
+    use crate::photo_opt::jpeg::encoder;
+    let meta=encoder::Meta{exif:if s.preserve_metadata{src.exif.as_deref()}else{None},icc:src.icc.as_deref()};
+    let mut out=encoder::encode(px,w,h,channels,q,sampling,&meta)?;
+    if s.preserve_metadata {if let Some(x)=&src.xmp {let hdr=b"http://ns.adobe.com/xap/1.0/\0";let n=hdr.len()+x.len()+2;if n>65535{return Err("XMP exceeds JPEG segment limit; refusing metadata loss.".into());}let mut marker=vec![255,225];marker.extend_from_slice(&(n as u16).to_be_bytes());marker.extend_from_slice(hdr);marker.extend_from_slice(x);out.splice(2..2,marker);}}
+    Ok(out)
 }
 /// Reference uses the same decoded pixels and ICC as the encoder, not the browser's
 /// native HDR gain-map renderer. It never modifies the underlying source.
@@ -431,6 +442,14 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
             audit.reason_code="quality_guards_passed".into();
             audit.quality_kind="perceptual_checked".into();
             audit.actual_jpeg_quality=Some(r.quality);
+            audit.jpeg_sampling=Some(r.sampling.map_or("grayscale",|x|x.code()).into());
+            audit.jpeg_content=r.content.map(|c|c.code().into());
+            if let (Some(c),Some(x))=(r.content,r.sampling) {
+                let what=if c==search::Content::Graphic{"text, drawing or screenshot-like"}else{"photographic"};
+                src.notes.push(if x==crate::photo_opt::jpeg::encoder::Sampling::S444 {
+                    format!("Chroma kept at full resolution (4:4:4, {what} content): no 4:2:0 candidate at or below this quality passed every guard.")
+                } else {format!("Chroma subsampled {} ({what} content); every guard was checked on the decoded file.",x.code())});
+            }
             audit.candidate_count=r.trials.len() as u32;
             audit.trials=r.trials;
             audit.thresholds=Some(r.thresholds);
@@ -574,7 +593,7 @@ mod color_time_tests {
     fn bigger_compatible_output_is_not_skipped() {
         let mut input=Vec::new();
         let pixels:Vec<u8>=(0..64*64*3).map(|i|((i*47+i/17)%256) as u8).collect();
-        JpegEncoder::new_with_quality(&mut input,5).encode(&pixels,64,64,ExtendedColorType::Rgb8).unwrap();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut input,5).encode(&pixels,64,64,ExtendedColorType::Rgb8).unwrap();
         let s=Settings{photo_format:"jpg".into(),jpeg_quality:100,min_psnr:0.0,skip_larger:true,..Default::default()};
         let result=convert(&input,"jpg",&s).unwrap();
         assert!(!result.info.skipped);

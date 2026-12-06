@@ -135,6 +135,8 @@ impl<'a> Reader<'a> {
 pub(crate) struct Writer { pub out: Vec<u8>, acc: u64, n: u32 }
 impl Writer {
     pub fn new(cap: usize) -> Self { Self { out: Vec::with_capacity(cap), acc: 0, n: 0 } }
+    /// Append entropy-coded data to an existing buffer (e.g. after the headers).
+    pub fn from_vec(out: Vec<u8>) -> Self { Self { out, acc: 0, n: 0 } }
     #[inline]
     pub fn put(&mut self, v: u32, size: u32) {
         if size == 0 { return; }

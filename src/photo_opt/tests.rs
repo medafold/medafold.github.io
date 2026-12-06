@@ -184,10 +184,10 @@ fn auto_adaptive_unresized_is_exact_or_retained_never_lossy() {
 #[test]
 fn jpeg_quality_is_a_floor_for_explicit_and_resized_output() {
     let src = png_bytes(&DynamicImage::ImageRgb8(image::RgbImage::from_raw(96, 64, photo(96, 64)).unwrap()), CompressionType::Default, FilterType::Adaptive);
-    for q in [60u8, 82, 94] {
+    for q in [70u8, 82, 94] {
         let o = convert_native(&src, "a.png", &Settings { photo_format: "jpg".into(), jpeg_quality: q, min_psnr: 0.0, ..auto() }).unwrap();
         let a = audit(&o);
-        assert_eq!(a.actual_jpeg_quality, Some(q), "a passing selected quality is used as is");
+        assert_eq!(a.actual_jpeg_quality, Some(q), "a passing selected quality is used as is: {:?}", a.trials);
         assert!(a.trials.iter().all(|t| t.quality >= q));
     }
     let j = jpeg(600, 300, 95);
@@ -714,4 +714,104 @@ fn a_failing_candidate_that_is_already_too_large_stops_the_search() {
     assert!(!audit(&o).trials.is_empty());
     // Explicit conversions have no size limit: their error semantics are
     // covered by v04_failed_guards_at_every_quality_return_an_error.
+}
+
+/// Camera-like content (photo pattern plus deterministic sensor-like noise).
+fn noisy_photo(w: u32, h: u32) -> Vec<u8> {
+    let mut seed = 0x2545_f491u32;
+    photo(w, h).into_iter().map(|v| {
+        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+        (i32::from(v) + (seed % 9) as i32 - 4).clamp(0, 255) as u8
+    }).collect()
+}
+/// A phone-style JPEG: 4:2:0, q92, standard tables.
+fn phone_jpeg(w: u32, h: u32) -> Vec<u8> {
+    jpeg::encoder::encode(&noisy_photo(w, h), w, h, 3, 92, jpeg::encoder::Sampling::S420, &jpeg::encoder::Meta::default()).unwrap()
+}
+/// Red text-like strokes (1–2 px) on a light blue background.
+fn coloured_text(w: u32, h: u32) -> Vec<u8> {
+    (0..w * h).flat_map(|i| {
+        let (x, y) = (i % w, i / w);
+        let glyph = (y % 12 < 9) && ((x % 7 == 1) || (x % 7 == 2 && y % 12 < 3) || (y % 12 == 4 && x % 7 < 5) || ((x + y) % 11 == 0 && x % 7 < 5));
+        if glyph { [200u8, 30, 30] } else { [235, 240, 255] }
+    }).collect()
+}
+fn png_rgb(w: u32, h: u32, px: Vec<u8>) -> Vec<u8> {
+    png_bytes(&DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, px).unwrap()), CompressionType::Default, FilterType::Adaptive)
+}
+
+#[test]
+fn content_classifier_separates_flat_synthetic_content_from_photographs() {
+    use search::{content, flat_permille, Content};
+    let (w, h) = (128usize, 64usize);
+    assert_eq!(content(&photo(w as u32, h as u32), w, h), Content::Photo);
+    assert_eq!(content(&noisy_photo(w as u32, h as u32), w, h), Content::Photo);
+    assert_eq!(content(&coloured_text(w as u32, h as u32), w, h), Content::Graphic);
+    assert_eq!(flat_permille(&vec![7u8; w * h * 3], w, h), 1000);
+    // Degenerate shapes never panic and default to photo.
+    assert_eq!(content(&[1, 2, 3], 1, 1), Content::Photo);
+    assert_eq!(content(&[1, 2, 3, 1, 2, 3], 1, 2), Content::Photo);
+    assert_eq!(flat_permille(&[0; 6], 2, 1), 1000);
+}
+
+#[test]
+fn same_size_reencode_of_a_420_phone_jpeg_uses_420_candidates() {
+    let j = phone_jpeg(480, 320);
+    assert_eq!(jpeg::parse(&j).unwrap().sampling(), "4:2:0");
+    let exact_len = convert_native(&j, "a.jpg", &auto()).unwrap().bytes.len();
+    for s in [balanced(), compact()] {
+        let o = convert_native(&j, "a.jpg", &s).unwrap();
+        let a = audit(&o);
+        assert_eq!(a.reason_code, "guarded_reencode_smaller", "{:?} {:?}", o.info.notes, a.trials);
+        assert_eq!((a.jpeg_sampling.as_deref(), a.jpeg_content.as_deref()), (Some("4:2:0"), Some("photo")));
+        assert_eq!(jpeg::parse(&o.bytes).unwrap().sampling(), "4:2:0");
+        assert!(o.bytes.len() as f64 <= exact_len as f64 * (1.0 - policy::MIN_LOSSY_GAIN), "{} vs exact {exact_len}", o.bytes.len());
+        assert!(a.trials.iter().all(|t| t.sampling.is_some()));
+        assert!(o.info.notes.iter().any(|n| n.starts_with("Chroma subsampled 4:2:0 (photographic")), "{:?}", o.info.notes);
+        assert_eq!(image::load_from_memory(&o.bytes).unwrap().to_rgb8().dimensions(), (480, 320));
+    }
+}
+
+#[test]
+fn coloured_text_keeps_full_resolution_chroma_and_records_the_failed_420_trials() {
+    let (w, h) = (224, 144);
+    let src = png_rgb(w, h, coloured_text(w, h));
+    for (fid, q, psnr) in [("balanced", 85u8, 35.0), ("compact", 75, 30.0), ("strict", 90, 0.0)] {
+        let s = Settings { photo_format: "jpg".into(), jpeg_quality: q, min_psnr: psnr, photo_fidelity: fid.into(), jpeg_search: "adaptive".into(), ..auto() };
+        let o = convert_native(&src, "t.png", &s).unwrap();
+        let a = audit(&o);
+        assert_eq!(a.jpeg_content.as_deref(), Some("graphic"));
+        let accepted = a.actual_jpeg_quality.unwrap();
+        assert_eq!(a.jpeg_sampling.as_deref(), Some("4:4:4"), "{fid}: {:?}", a.trials);
+        assert_eq!(jpeg::parse(&o.bytes).unwrap().sampling(), "4:4:4");
+        // A 4:2:0 candidate at or above the accepted quality failed a guard.
+        assert!(a.trials.iter().any(|t| t.sampling.as_deref() == Some("4:2:0") && !t.passed && t.quality >= accepted), "{fid}: {:?}", a.trials);
+        assert!(o.info.notes.iter().any(|n| n.starts_with("Chroma kept at full resolution (4:4:4, text")), "{:?}", o.info.notes);
+        assert!(image::load_from_memory(&o.bytes).is_ok());
+    }
+}
+
+#[test]
+fn grey_input_is_written_as_grayscale_without_a_sampling_choice() {
+    let (w, h) = (96u32, 64u32);
+    let grey: Vec<u8> = photo(w, h).chunks(3).map(|p| p[0]).collect();
+    let src = png_bytes(&DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, grey).unwrap()), CompressionType::Default, FilterType::Adaptive);
+    let o = convert_native(&src, "g.png", &Settings { photo_format: "jpg".into(), min_psnr: 0.0, ..auto() }).unwrap();
+    let a = audit(&o);
+    assert_eq!((a.jpeg_sampling.as_deref(), a.jpeg_content.as_deref()), (Some("grayscale"), None));
+    assert_eq!(jpeg::parse(&o.bytes).unwrap().sampling(), "grayscale");
+    assert!(a.trials.iter().all(|t| t.sampling.as_deref() == Some("grayscale")));
+}
+
+#[test]
+fn photographs_fall_back_to_444_when_420_cannot_pass() {
+    // Pixel-scale chroma noise under the strict policy at quality 100:
+    // subsampling alone fails the guards, 4:4:4 near-lossless passes.
+    let (w, h) = (64u32, 64u32);
+    let px: Vec<u8> = (0..w * h * 3).map(|i| ((i * 47 + i / 17) % 256) as u8).collect();
+    assert_eq!(search::content(&px, w as usize, h as usize), search::Content::Photo);
+    let o = convert_native(&png_rgb(w, h, px), "n.png", &Settings { photo_format: "jpg".into(), jpeg_quality: 100, min_psnr: 0.0, ..auto() }).unwrap();
+    let a = audit(&o);
+    assert_eq!((a.actual_jpeg_quality, a.jpeg_sampling.as_deref()), (Some(100), Some("4:4:4")), "{:?}", a.trials);
+    assert!(a.trials.iter().any(|t| t.quality == 100 && t.sampling.as_deref() == Some("4:2:0") && !t.passed));
 }

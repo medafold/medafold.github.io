@@ -233,9 +233,9 @@ function renderAudit(root,a){
  addFact(dl,'Decision',AUDIT_TEXT[a.decision]||a.decision);if(a.decision==='retained_original')addFact(dl,'Reason',a.reasonCode.replaceAll('_',' '));
  addFact(dl,'Method',a.method.replaceAll('_',' '));addFact(dl,'Verification',AUDIT_TEXT[a.qualityKind]||a.qualityKind);
  addFact(dl,'Source',a.sourceFormat+(a.sourceWidth?' · '+a.sourceWidth+' × '+a.sourceHeight:'')+(a.nativeBitDepth?' · '+a.nativeBitDepth+'-bit':''));
- if(a.actualJpegQuality!=null)addFact(dl,'Actual JPEG quality',String(a.actualJpegQuality)+(a.jpegSearch==='adaptive'?' · smallest passing (adaptive search)':a.jpegSearch==='floor'?' · selected minimum or raised':''));
+ if(a.actualJpegQuality!=null)addFact(dl,'Actual JPEG quality',String(a.actualJpegQuality)+(a.jpegSearch==='adaptive'?' · smallest passing (adaptive search)':a.jpegSearch==='floor'?' · selected minimum or raised':'')+(a.jpegSampling?' · '+(a.jpegSampling==='grayscale'?'grayscale':a.jpegSampling+' chroma'):''));
  if(a.acceptedBytes!=null)addFact(dl,'Accepted size',formatBytes(a.acceptedBytes)+' of '+formatBytes(a.sourceBytes));
- if(a.trials?.length)addFact(dl,'Quality trials',a.trials.map(t=>'q'+t.quality+' '+formatBytes(t.bytes)+(t.passed?' ✓':' ✗')).join(' · '));
+ if(a.trials?.length)addFact(dl,'Quality trials',a.trials.map(t=>'q'+t.quality+(t.sampling&&t.sampling!=='grayscale'?' '+t.sampling:'')+' '+formatBytes(t.bytes)+(t.passed?' ✓':' ✗')).join(' · '));
  if(a.metrics)addFact(dl,'Fidelity',(a.metrics.psnr!=null&&isFinite(a.metrics.psnr)?'PSNR '+a.metrics.psnr.toFixed(2)+' dB · ':'')+'SSIM '+a.metrics.ssimMean.toFixed(4)+' · max error '+a.metrics.maxError);
  addFact(dl,'Metadata',a.metadataStatus.replaceAll('_',' '));if(a.policyVersion)addFact(dl,'Policy',a.policyVersion);
  root.append(dl);if(a.limitations?.length){const ul=make('ul','warning');for(const n of a.limitations)ul.append(make('li','',n));root.append(ul);}

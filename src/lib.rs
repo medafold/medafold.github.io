@@ -69,6 +69,14 @@ pub struct PhotoAudit {
     pub source_height: Option<u32>,
     pub native_bit_depth: Option<u8>,
     pub actual_jpeg_quality: Option<u8>,
+    /// Chroma sampling of a guarded JPEG result (`4:2:0`, `4:4:4`, or
+    /// `grayscale`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jpeg_sampling: Option<String>,
+    /// Content class that chose the sampling candidates (`photo`: 4:2:0 only;
+    /// `graphic`: 4:2:0, then 4:4:4 where 4:2:0 fails a guard).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jpeg_content: Option<String>,
     pub resized: bool,
     pub source_bytes: u64,
     pub accepted_bytes: Option<u64>,
@@ -82,7 +90,12 @@ pub struct PhotoAudit {
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QualityTrial { pub quality: u8, pub bytes: u64, pub passed: bool, pub detail: String }
+pub struct QualityTrial {
+    pub quality: u8, pub bytes: u64, pub passed: bool, pub detail: String,
+    /// Chroma sampling of this candidate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<String>,
+}
 /// Embedded metadata audit. Values describe the actual output, not a promise
 /// that every vendor-specific tag survived.
 #[derive(Debug, Default, Serialize)]
@@ -183,19 +196,17 @@ pub(crate) fn dimensions(w:u32,h:u32,edge:u32)->(u32,u32) {
 }
 
 /// Benchmark/calibration hook; the application never calls it. Encodes 8-bit
-/// RGB pixels with the production JPEG encoder at quality `q`, decodes the
-/// result with the independent decoder and returns the encoded size, the
-/// fidelity metrics (JSON) and each policy's verdict ("pass" or the first
-/// failing guard), evaluated without a PSNR limit.
+/// RGB pixels with the production JPEG encoder at quality `q` and chroma
+/// `sampling` (`444`, `422` or `420`), decodes the result with the
+/// independent decoder and returns the size after Huffman optimization (what
+/// the search would write), the fidelity metrics (JSON) and each policy's
+/// verdict ("pass" or the first failing guard), evaluated without a PSNR limit.
 #[doc(hidden)]
 pub type CalibrationRow = (u64, String, Vec<(String, String)>);
 #[doc(hidden)]
-pub fn calibration_jpeg_metrics(rgb: &[u8], w: u32, h: u32, q: u8) -> Result<CalibrationRow> {
-    use image::ImageEncoder;
+pub fn calibration_jpeg_metrics(rgb: &[u8], w: u32, h: u32, q: u8, sampling: &str) -> Result<CalibrationRow> {
     use photo_opt::quality::{check, evaluate, Fidelity, Image};
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q)
-        .write_image(rgb, w, h, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
+    let out = calibration_jpeg(rgb, w, h, q, sampling)?;
     let back = image::load_from_memory(&out).map_err(|e| e.to_string())?.to_rgb8().into_raw();
     let a = Image { width: w as usize, height: h as usize, channels: 3, data: rgb };
     let b = Image { width: w as usize, height: h as usize, channels: 3, data: &back };
@@ -204,5 +215,21 @@ pub fn calibration_jpeg_metrics(rgb: &[u8], w: u32, h: u32, q: u8) -> Result<Cal
         let t = Fidelity::parse(p).unwrap().thresholds(0.0);
         (p.to_string(), check(&m, &t).err().unwrap_or_else(|| "pass".into()))
     }).collect();
-    Ok((out.len() as u64, serde_json::to_string(&m).map_err(|e| e.to_string())?, verdicts))
+    let size = photo_opt::jpeg::optimize(&out).map_or(out.len(), |o| o.bytes.len());
+    Ok((size as u64, serde_json::to_string(&m).map_err(|e| e.to_string())?, verdicts))
+}
+/// Calibration hook: the in-house encoder's candidate for 8-bit RGB pixels at
+/// quality `q` and chroma `sampling` (`444`, `422` or `420`), standard tables.
+#[doc(hidden)]
+pub fn calibration_jpeg(rgb: &[u8], w: u32, h: u32, q: u8, sampling: &str) -> Result<Vec<u8>> {
+    use photo_opt::jpeg::encoder::{encode, Meta, Sampling};
+    let sampling = match sampling { "444" => Sampling::S444, "422" => Sampling::S422, "420" => Sampling::S420, _ => return Err("sampling must be 444, 422 or 420".into()) };
+    encode(rgb, w, h, 3, q, sampling, &Meta::default())
+}
+/// Calibration hook: the search's content class for 8-bit RGB pixels and the
+/// flat-pair share (per mille) it is based on.
+#[doc(hidden)]
+pub fn calibration_content(rgb: &[u8], w: u32, h: u32) -> (&'static str, u32) {
+    use photo_opt::search::{content, flat_permille};
+    (content(rgb, w as usize, h as usize).code(), flat_permille(rgb, w as usize, h as usize))
 }

@@ -6,6 +6,7 @@
 //! rewritten; every other segment is copied byte-for-byte in order. The
 //! quantized DCT coefficients are re-encoded unchanged with per-image optimal
 //! Huffman tables (T.81 Annex K.2), then verified block-by-block.
+pub(crate) mod encoder;
 pub(crate) mod entropy;
 
 use crate::photo_opt::OptError;
@@ -258,7 +259,9 @@ fn walk_scan(b: &[u8], p: &Parsed, mut visit: impl FnMut(usize, &[i16; 64]) -> R
     Ok(())
 }
 
-fn symbols(coef: &[i16; 64], pred: i32, mut emit: impl FnMut(bool, u8, u32, u32)) {
+/// Huffman symbols of one block (zigzag coefficients, DC predictor `pred`):
+/// `emit(is_dc, symbol, extra bits, extra bit count)`.
+pub(crate) fn symbols(coef: &[i16; 64], pred: i32, mut emit: impl FnMut(bool, u8, u32, u32)) {
     let diff = i32::from(coef[0]) - pred;
     let s = category(diff);
     let bits = if diff < 0 { (diff - 1) as u32 } else { diff as u32 };
