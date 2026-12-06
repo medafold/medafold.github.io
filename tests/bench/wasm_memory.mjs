@@ -1,19 +1,37 @@
-// Peak WASM linear memory for one conversion in a fresh instance (test-only).
-// usage: node tests/bench/wasm_memory.mjs DIST_ROOT IMAGE profile
-// Linear memory only grows, so its size after the call is the peak inside
-// WASM. The JS heap (input copy, output Blob) and the browser's own image
-// decode for the preview pane are not included; process RSS is reported too.
+// Peak WASM linear memory, measured in one engine instance (test-only).
+// usage: node tests/bench/wasm_memory.mjs DIST_ROOT profile mode IMAGE [IMAGE...]
+//   mode convert   - convert_with_progress only (the engine alone)
+//   mode browser   - what the web app runs per selected photo, in the same
+//                    instance as the browser worker: preview_photo (source
+//                    pane), convert_with_reference (preview), then
+//                    convert_with_progress (commit/download). With several
+//                    images this is a batch in one worker.
+// Linear memory only grows, so its size after each step is the running peak
+// inside WASM. The JS heap (input copies, Blobs) and the browser's own image
+// decoding for display are not included; process RSS is reported too.
 import fs from 'node:fs';
-const [root,file,profile]=process.argv.slice(2);
+const [root,profile,mode,...files]=process.argv.slice(2);
 const release=JSON.parse(fs.readFileSync(root+'/release.json','utf8'));
 const pkg=root+'/'+release.path+'/pkg/';
-const {default:init,convert}=await import(pkg+'medafold.js');
-const w=await init({module_or_path:fs.readFileSync(pkg+'medafold_bg.wasm')});
+const engine=await import(pkg+'medafold.js');
+const w=await engine.default({module_or_path:fs.readFileSync(pkg+'medafold_bg.wasm')});
 const P={detail:{},balanced:{jpegQuality:90,photoMaxEdge:2560,minPsnr:35},small:{jpegQuality:84,photoMaxEdge:1920,minPsnr:30}}[profile];
-const b=fs.readFileSync(file);const before=w.memory.buffer.byteLength;
-const t=performance.now();let row;
-try{const r=convert(b,file.split('/').pop(),{photoFormat:'auto',...P});const i=r.info(),n=r.take_bytes().length;r.free();
- row={decision:i.photoAudit?.decision??(i.skipped?'retained_original':'encoded'),reason:i.photoAudit?.reasonCode,method:i.photoAudit?.method,out_bytes:n,dims:i.width+'x'+i.height};}
-catch(e){row={decision:'error',notes:String(e).slice(0,160)};}
-const ms=performance.now()-t;
-console.log(JSON.stringify({file:file.split('/').pop(),profile,source_bytes:b.length,...row,elapsed_ms:+ms.toFixed(0),wasm_initial_mib:+(before/2**20).toFixed(1),wasm_peak_mib:+(w.memory.buffer.byteLength/2**20).toFixed(1),rss_mib:+(process.memoryUsage().rss/2**20).toFixed(0)}));
+const settings={photoFormat:'auto',...P};
+globalThis.medafoldReportReference=()=>{};
+globalThis.medafoldReportProgress=()=>{};
+const mib=()=>+(w.memory.buffer.byteLength/2**20).toFixed(1);
+const has=n=>typeof engine[n]==='function';
+for(const file of files){
+ const b=fs.readFileSync(file);const name=file.split('/').pop();
+ const steps=mode==='browser'?['preview_photo','convert_with_reference','convert_with_progress']:['convert_with_progress'];
+ for(const step of steps){
+  const fn=has(step)?engine[step]:engine.convert;
+  const t=performance.now();let row;
+  try{
+   const r=fn(new Uint8Array(b),name,settings);
+   if(step==='preview_photo')row={out_bytes:r.length};
+   else{const i=r.info(),n=r.take_bytes().length;r.free();row={decision:i.photoAudit?.decision??(i.skipped?'retained_original':'encoded'),reason:i.photoAudit?.reasonCode,out_bytes:n,dims:i.width+'x'+i.height};}
+  }catch(e){row={decision:'error',notes:String(e).slice(0,160)};}
+  console.log(JSON.stringify({file:name,profile,step,source_bytes:b.length,...row,elapsed_ms:Math.round(performance.now()-t),wasm_peak_mib:mib(),rss_mib:Math.round(process.memoryUsage().rss/2**20)}));
+ }
+}

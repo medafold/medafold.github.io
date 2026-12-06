@@ -2,11 +2,13 @@
 //! floor; the search only moves upward when a fidelity guard fails.
 //!
 //! The existing pure-Rust pixel encoder (`image::codecs::jpeg::JpegEncoder`)
-//! is used as a compatibility primitive. Each candidate then goes through the
-//! in-house entropy optimizer, is decoded by the independent decoder from its
-//! final bytes (metadata included) and must pass every guard against the
-//! prepared full-resolution reference. Work depends only on settings and
-//! image size, never on elapsed time.
+//! is used as a compatibility primitive. Each candidate is decoded by the
+//! independent decoder and must pass every guard against the prepared
+//! reference. Only the accepted candidate then goes through the in-house
+//! entropy optimizer, which changes Huffman coding alone and verifies every
+//! DCT coefficient against the candidate, so the decoded pixels that passed
+//! the guards are exactly the pixels written. Work depends only on settings
+//! and image size, never on elapsed time.
 use super::{budget, jpeg, quality};
 use crate::photo::{encode, Source};
 use crate::{QualityTrial, Settings};
@@ -35,7 +37,7 @@ pub(crate) fn schedule(q: u8) -> Vec<u8> {
     upper
 }
 
-struct Accepted { bytes: Vec<u8>, quality: u8, metrics: quality::Metrics, optimized: bool }
+struct Accepted { bytes: Vec<u8>, quality: u8, metrics: quality::Metrics }
 
 pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut(&str)) -> Result<SearchOutcome, String> {
     let im = &src.image;
@@ -58,8 +60,7 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
     let mut last_failure = String::new();
     let mut run = |q: u8, trials: &mut Vec<QualityTrial>, best: &mut Option<Accepted>, last_failure: &mut String| -> Result<bool, String> {
         progress(&format!("Encoding JPG · quality {q}"));
-        let raw = encode(im, "jpg", q, src, s, CompressionType::Default)?;
-        let (bytes, optimized) = match jpeg::optimize(&raw) { Ok(o) => (o.bytes, true), Err(_) => (raw, false) };
+        let bytes = encode(im, "jpg", q, src, s, CompressionType::Default)?;
         progress(&format!("Decoding JPEG candidate · quality {q}"));
         let decoded = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
         if decoded.dimensions() != (w, h) { return Err("Decoded JPEG candidate has unexpected dimensions.".into()); }
@@ -74,7 +75,7 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
         trials.push(QualityTrial { quality: q, bytes: bytes.len() as u64, passed, detail: verdict.clone().err().unwrap_or_else(|| "all guards passed".into()) });
         if let Err(e) = verdict { *last_failure = format!("{e} at JPEG quality {q}"); return Ok(false); }
         let better = match best { None => true, Some(b) => bytes.len() < b.bytes.len() || (bytes.len() == b.bytes.len() && q > b.quality) };
-        if better { *best = Some(Accepted { bytes, quality: q, metrics, optimized }); }
+        if better { *best = Some(Accepted { bytes, quality: q, metrics }); }
         Ok(true)
     };
     let q = s.jpeg_quality.clamp(1, 100);
@@ -85,7 +86,11 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
         }
     }
     match best {
-        Some(a) => Ok(SearchOutcome { bytes: a.bytes, quality: a.quality, metrics: a.metrics, thresholds, trials, entropy_optimized: a.optimized }),
+        Some(a) => {
+            progress(&format!("Optimizing Huffman coding · quality {}", a.quality));
+            let (bytes, entropy_optimized) = match jpeg::optimize(&a.bytes) { Ok(o) if o.bytes.len() < a.bytes.len() => (o.bytes, true), _ => (a.bytes, false) };
+            Ok(SearchOutcome { bytes, quality: a.quality, metrics: a.metrics, thresholds, trials, entropy_optimized })
+        }
         None => Err(format!("Quality guard: {last_failure}; no tried JPEG quality passed every fidelity check. Original retained.")),
     }
 }

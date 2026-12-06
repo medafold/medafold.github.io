@@ -16,6 +16,8 @@ pub(crate) mod policy;
 pub(crate) mod quality;
 pub(crate) mod search;
 pub(crate) mod strip;
+pub(crate) mod exif;
+pub(crate) mod resample;
 pub(crate) mod verify;
 
 use crate::{photo, Info, MetadataSummary, Output, PhotoAudit, Result, Settings};
@@ -327,6 +329,9 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Option<Ou
             if s.preserve_metadata && orientation_of(bytes) > 1 && photo::jpeg_xmp(bytes).is_some() {
                 return keep("metadata_not_transferable", "resizing rotates the pixels upright, and the XMP packet (which may repeat orientation and dimensions) cannot be updated, so it would be dropped. Turn off metadata preservation to allow it.".into(), vec!["XMP with EXIF orientation".into()]);
             }
+            if s.preserve_metadata && photo::jpeg_xmp(bytes).is_some_and(|x| exif::xmp_has_geometry(&x)) {
+                return keep("metadata_not_transferable", "its XMP describes image dimensions or resolution, which Medafold cannot update for a resized image. Turn off metadata preservation to allow it.".into(), vec!["XMP geometry".into()]);
+            }
             if s.preserve_metadata && !dropped.is_empty() {
                 return keep("metadata_not_transferable", format!("resizing would re-encode the JPEG and drop embedded metadata ({}). Turn off metadata preservation to allow it, or choose explicit JPEG output.", dropped.join(", ")), dropped);
             }
@@ -354,20 +359,70 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Option<Ou
             }
         }
         SourceFormat::WebP => {
-            let declared = bytes.get(4..8).map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as usize + 8);
-            match declared {
-                Some(n) if n == bytes.len() => {}
-                Some(n) if n < bytes.len() => return keep("unsupported_structure", "Auto will not re-encode this file because data follows the WebP container.".into(), vec!["data after RIFF container".into()]),
-                _ => return Err("Invalid or damaged image (truncated WebP container). Original retained; nothing was written.".into()),
+            let chunks = match webp_chunks(bytes) { Ok(c) => c, Err(e) => return structural(e) };
+            // Conservative allowlist: image data, alpha, ICC and EXIF are
+            // carried by the re-encode; XMP only when it may be dropped.
+            // Animation and unknown (application) chunks retain the original.
+            let mut dropped: Vec<String> = Vec::new();
+            for (k, _) in &chunks {
+                let blocks = match k {
+                    b"VP8 " | b"VP8L" | b"VP8X" | b"ALPH" | b"ICCP" | b"EXIF" => false,
+                    b"XMP " => s.preserve_metadata,
+                    _ => true,
+                };
+                let name = String::from_utf8_lossy(k).trim_end().to_string();
+                if blocks && !dropped.contains(&name) { dropped.push(name); }
             }
-            let flags = if bytes.get(12..16) == Some(b"VP8X") { bytes.get(20).copied().unwrap_or(0) } else { 0 };
-            if s.preserve_metadata && flags & 0x04 != 0 {
-                return keep("metadata_not_transferable", "resizing would re-encode the WebP and drop its XMP metadata. Turn off metadata preservation to allow it.".into(), vec!["XMP".into()]);
+            if !dropped.is_empty() {
+                return keep("metadata_not_transferable", format!("resizing would re-encode the WebP and lose chunks it cannot carry ({}). Choose an explicit output format to convert it anyway.", dropped.join(", ")), dropped);
             }
         }
         _ => {}
     }
+    // EXIF that will be carried must be updatable for the new geometry
+    // (dimensions, resolutions, subject coordinates); otherwise retain.
+    if s.preserve_metadata {
+        if let Some(tiff) = source_exif(bytes) {
+            let t = orientation_of(bytes);
+            let (uw, uh) = if (5..=8).contains(&t) { (id.height, id.width) } else { (id.width, id.height) };
+            let (ow, oh) = crate::dimensions(uw, uh, s.photo_max_edge);
+            if let Err(e) = exif::check(&tiff, &exif::Geometry { stored_w: id.width, stored_h: id.height, transform: Some(t), out_w: ow, out_h: oh }) {
+                return keep("metadata_not_transferable", format!("its EXIF dimension/resolution fields could not be updated for the resized image ({e}); Auto does not write contradictory measurement metadata. Turn off metadata preservation to allow it."), vec!["EXIF geometry".into()]);
+            }
+        }
+    }
     Ok(None)
+}
+
+/// EXIF (TIFF stream, without the `Exif\0\0` prefix) as the existing decoder exposes it.
+fn source_exif(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut d = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let mut v = d.exif_metadata().ok().flatten()?;
+    if v.starts_with(b"Exif\0\0") { v.drain(..6); }
+    Some(v)
+}
+
+/// Strict RIFF/WebP chunk walk: every chunk must fit, odd sizes are padded,
+/// and the container must end exactly at the declared size. Returns the
+/// chunk FourCCs and payload ranges.
+fn webp_chunks(b: &[u8]) -> std::result::Result<Vec<([u8; 4], (usize, usize))>, OptError> {
+    if b.len() < 12 || &b[..4] != b"RIFF" || &b[8..12] != b"WEBP" { return Err(OptError::Corrupt("WebP: missing RIFF/WEBP header".into())); }
+    let declared = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize + 8;
+    if declared > b.len() { return Err(OptError::Corrupt("WebP: truncated RIFF container".into())); }
+    if declared < b.len() { return Err(OptError::Unsupported("data follows the WebP RIFF container".into())); }
+    let mut p = 12usize;
+    let mut out = Vec::new();
+    while p < declared {
+        let h = b.get(p..p + 8).ok_or_else(|| OptError::Corrupt("WebP: truncated chunk header".into()))?;
+        let k: [u8; 4] = [h[0], h[1], h[2], h[3]];
+        let n = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
+        let end = (p + 8).checked_add(n).filter(|&e| e <= declared).ok_or_else(|| OptError::Corrupt("WebP: chunk extends past the container".into()))?;
+        out.push((k, (p + 8, end)));
+        p = end + (n & 1);
+    }
+    if p != declared { return Err(OptError::Corrupt("WebP: chunk padding extends past the container".into())); }
+    if !out.iter().any(|(k, _)| k == b"VP8 " || k == b"VP8L") { return Err(OptError::Unsupported("WebP without a still-image bitstream".into())); }
+    Ok(out)
 }
 
 struct Jfif { units: u8, x: u16, y: u16 }

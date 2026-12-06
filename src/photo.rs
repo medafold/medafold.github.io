@@ -4,7 +4,22 @@ use image::codecs::{jpeg::JpegEncoder,png::{PngEncoder,CompressionType,FilterTyp
 use std::io::Cursor;
 const MAX_PIXELS:u64=48_000_000;
 fn err(e:impl std::fmt::Display)->String{e.to_string()}
-pub(crate) struct Source { pub image:DynamicImage, pub exif:Option<Vec<u8>>, pub icc:Option<Vec<u8>>, pub xmp:Option<Vec<u8>>, pub notes:Vec<String>, pub heic:bool }
+/// `transform`: EXIF orientation physically applied to the pixels (1 = none);
+/// `None` when a container transform of unknown kind may have been applied (HEIF).
+/// `pending`: orientation still to be applied to `image` by the caller, after
+/// any resize, so that no full-resolution rotated copy is ever made.
+pub(crate) struct Source { pub image:DynamicImage, pub exif:Option<Vec<u8>>, pub icc:Option<Vec<u8>>, pub xmp:Option<Vec<u8>>, pub notes:Vec<String>, pub heic:bool, pub transform:Option<u8>, pub pending:image::metadata::Orientation }
+impl Source {
+    /// Dimensions of the image once `pending` is applied.
+    pub(crate) fn upright(&self)->(u32,u32){let (w,h)=self.image.dimensions();if matches!(self.pending.to_exif(),5..=8){(h,w)}else{(w,h)}}
+    /// Resize (bounded memory) to upright size `nw`×`nh`, then apply the pending orientation.
+    pub(crate) fn prepare(&mut self,nw:u32,nh:u32){
+        let (sw,sh)=if matches!(self.pending.to_exif(),5..=8){(nh,nw)}else{(nw,nh)};
+        if (sw,sh)!=self.image.dimensions(){self.image=crate::photo_opt::resample::resize(&self.image,sw,sh);}
+        self.image.apply_orientation(self.pending);
+        self.pending=image::metadata::Orientation::NoTransforms;
+    }
+}
 use crate::gainmap::{jpeg_aux,gain_map_metadata,Direction};
 // ICC v4 cicp tag encodes transfer characteristics; PQ/HLG are not SDR.
 fn icc_hdr(profile: &[u8]) -> bool {
@@ -100,7 +115,7 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool)->
         if let Some(ref mut e)=exif { normalize_exif(e,true); }
         let mut xmp=ctx.xmp_item(id).and_then(|i|ctx.item_data(i).ok()).map(|x|x.into_owned());
         if xmp.as_deref().is_some_and(gain_map_metadata){xmp=None;notes.push("Gain-map XMP omitted because the referenced auxiliary image is not copied.".into());}
-        return Ok(Source{image,exif,icc,xmp,notes,heic:true});
+        return Ok(Source{image,exif,icc,xmp,notes,heic:true,transform:None,pending:image::metadata::Orientation::NoTransforms});
     }
     let mut reader=ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(err)?;
     let format=reader.format().ok_or("Unrecognized image format")?;
@@ -156,11 +171,13 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool)->
         if !s.allow_color_loss{return Err("PNG uses nonstandard unprofiled gamma or chromaticities. Original retained; explicit color approximation is required.".into());}
         notes.push("Nonstandard PNG gamma/chromaticities approximated as default SDR with permission.".into());
     }
-    let mut image=DynamicImage::from_decoder(d).map_err(err)?;
+    let image=DynamicImage::from_decoder(d).map_err(err)?;
+    let applied=if orient {orientation.to_exif()} else {1};
+    let mut pending=image::metadata::Orientation::NoTransforms;
     if orientation!=image::metadata::Orientation::NoTransforms && !orient {
         notes.push("EXIF orientation kept as metadata; stored pixels are not rotated.".into());
     } else if orientation!=image::metadata::Orientation::NoTransforms {
-        image.apply_orientation(orientation);
+        pending=orientation;
         if let Some(e)=&mut exif {normalize_exif(e,true);}
         // XMP may duplicate stale orientation/dimensions; avoid contradicting the pixels.
         if xmp.is_some(){xmp=None;notes.push("XMP omitted after orientation normalization to avoid conflicting orientation tags.".into());}
@@ -169,7 +186,7 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool)->
     if image.color().bits_per_pixel()/u16::from(image.color().channel_count())>8 && !s.allow_color_loss && target!="png" {return Err("High-bit-depth image: choose PNG or explicitly permit 8-bit conversion.".into());}
     if format==image::ImageFormat::Tiff {notes.push("TIFF first image only; specialized TIFF tags are not copied.".into());}
     if icc.is_none(){notes.push("No embedded ICC profile; reference and output use the default SDR color interpretation. Untagged non-sRGB color cannot be inferred reliably.".into());}
-    Ok(Source{image,exif,icc,xmp,notes,heic:false})
+    Ok(Source{image,exif,icc,xmp,notes,heic:false,transform:Some(applied),pending})
 }
 pub(crate) fn jpeg_xmp(b:&[u8])->Option<Vec<u8>>{
     const HEADER:&[u8]=b"http://ns.adobe.com/xap/1.0/\0";
@@ -213,10 +230,11 @@ fn source_reference(src: &Source) -> Result<Vec<u8>> {
         let expected=if src.image.color().has_color(){&b"RGB "[..]}else{&b"GRAY"[..]};
         if profile.get(16..20)!=Some(expected) {return Err("ICC profile does not match decoded pixel layout.".into());}
     }
-    let (w,h)=src.image.dimensions();
+    let (w,h)=src.upright();
     let (nw,nh)=dimensions(w,h,1800);
-    let im=if (nw,nh)==(w,h){std::borrow::Cow::Borrowed(&src.image)}
-        else{std::borrow::Cow::Owned(src.image.resize_exact(nw,nh,image::imageops::FilterType::Lanczos3))};
+    let (sw,sh)=if matches!(src.pending.to_exif(),5..=8){(nh,nw)}else{(nw,nh)};
+    let mut im=if (sw,sh)==src.image.dimensions(){src.image.clone()}else{crate::photo_opt::resample::resize(&src.image,sw,sh)};
+    im.apply_orientation(src.pending);
     let mut out=Vec::new();
     let mut enc=PngEncoder::new_with_quality(&mut out,CompressionType::Fast,FilterType::Adaptive);
     if let Some(profile)=&src.icc {enc.set_icc_profile(profile.clone()).map_err(err)?;}
@@ -343,7 +361,7 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
             Err(err)=>src.notes.push(format!("Source reference unavailable: {err}")),
         }
     }
-    let (w,h)=src.image.dimensions();let (nw,nh)=dimensions(w,h,s.photo_max_edge);
+    let (w,h)=src.upright();let (nw,nh)=dimensions(w,h,s.photo_max_edge);
     let native_depth=(src.image.color().bits_per_pixel()/u16::from(src.image.color().channel_count())) as u8;
     let alpha=src.image.color().has_alpha() && match src.image.as_rgba8(){
         Some(rgba)=>rgba.pixels().any(|p|p[3]!=255),
@@ -352,8 +370,37 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
     let fmt=plan.target;
     if alpha&&fmt=="jpg"{return Err("JPEG has no transparency. Choose PNG or WebP.".into());}
     let resized=(nw,nh)!=(w,h);
-    if resized{progress("Resizing image");src.image=src.image.resize_exact(nw,nh,image::imageops::FilterType::Lanczos3);
-        if let Some(e)=&mut src.exif{normalize_exif(e,false);}src.notes.push("Resized; some embedded EXIF dimensions may describe original.".into());}
+    if resized{progress("Resizing image");}
+    // Resize first, then rotate the (smaller) result, so no full-resolution
+    // rotated copy is made. For a 90° orientation the two Lanczos3 passes run
+    // in the other order relative to the upright image, which can change a
+    // sample by one code value versus rotate-then-resize.
+    src.prepare(nw,nh);
+    if resized{if let Some(e)=&mut src.exif{normalize_exif(e,false);}}
+    // Embedded geometry must describe the written pixels: update EXIF
+    // dimensions, resolutions and subject coordinates, or omit/refuse.
+    // Only blocks that will be written are checked (metadata preservation on).
+    if s.preserve_metadata && (resized || src.transform!=Some(1)) {
+        let adaptive=plan.intent=="optimize_adaptive";
+        if let Some(e)=src.exif.take(){
+            let (sw,sh)=if matches!(src.transform,Some(5..=8)){(h,w)}else{(w,h)};
+            let g=crate::photo_opt::exif::Geometry{stored_w:sw,stored_h:sh,transform:src.transform,out_w:nw,out_h:nh};
+            let mut updated=e.clone();
+            match crate::photo_opt::exif::update(&mut updated,&g) {
+                Ok(u)=>{
+                    if !u.changed.is_empty(){src.notes.push(format!("EXIF geometry updated to the output image: {}.",u.changed.join(", ")));}
+                    if !u.removed.is_empty(){src.notes.push(format!("EXIF {} removed: the coordinate frame after the HEIF transform is not known.",u.removed.join(", ")));}
+                    src.exif=Some(updated);
+                }
+                Err(m) if adaptive=>return Err(format!("EXIF geometry could not be updated for the resized image ({m}). Original retained.")),
+                Err(m)=>src.notes.push(format!("EXIF omitted: its dimension/resolution fields could not be updated safely ({m}).")),
+            }
+        }
+        if resized && src.xmp.as_deref().is_some_and(crate::photo_opt::exif::xmp_has_geometry){
+            if adaptive {return Err("XMP describes image dimensions or resolution and cannot be updated for the resized image. Original retained.".into());}
+            src.xmp=None;src.notes.push("XMP omitted: it describes image dimensions or resolution that no longer apply after resizing.".into());
+        }
+    }
     if src.heic && src.icc.is_none(){src.notes.push("No embedded ICC profile; compatible SDR color is assumed.".into());}
     if s.preserve_metadata && src.xmp.is_some() && fmt!="jpg"{src.notes.push("XMP not transferred to this output format.".into());}
     if fmt=="jpg" && src.image.color().has_color() && src.image.as_rgb8().is_none(){

@@ -387,3 +387,107 @@ fn auto_resize_jpeg_keeps_physical_density_and_refuses_lossy_metadata_cases() {
     let o = convert_native(&j, "x.jpg", &Settings { photo_max_edge: 256, preserve_metadata: false, ..auto() }).unwrap();
     assert_eq!((o.info.width, o.info.height, o.info.skipped), (128, 256, false));
 }
+
+fn exif_tiff_of(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut d = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().unwrap().into_decoder().unwrap();
+    d.exif_metadata().unwrap().map(|mut v| { if v.starts_with(b"Exif\0\0") { v.drain(..6); } v })
+}
+fn with_exif(j: &[u8], tiff: &[u8]) -> Vec<u8> { insert_after_soi(j, &segment(0xe1, &[b"Exif\0\0".as_slice(), tiff].concat())) }
+
+#[test]
+fn resize_updates_exif_dimensions_resolution_and_subject_coordinates() {
+    use exif::tests::{build, long, rational, short};
+    let le = false;
+    let tiff = build(le,
+        &[(0x0112, 3, short(le, &[6])), (0x011a, 5, rational(le, 300, 1)), (0x011b, 5, rational(le, 300, 1))],
+        &[(0xa002, 4, long(le, 600)), (0xa003, 3, short(le, &[300])), (0x9214, 3, short(le, &[300, 150, 60, 40]))]);
+    let j = with_exif(&jpeg(600, 300, 95), &tiff);
+    for fmt in ["auto", "jpg", "png"] {
+        let o = convert_native(&j, "e.jpg", &Settings { photo_format: fmt.into(), photo_max_edge: 256, ..auto() }).unwrap();
+        assert!(!o.info.skipped, "{fmt}: {:?}", o.info.notes);
+        assert_eq!((o.info.width, o.info.height), (128, 256));
+        let v = exif::tests::read(&exif_tiff_of(&o.bytes).expect("EXIF carried"));
+        assert_eq!(v[&0x0112], vec![1], "{fmt}");
+        assert_eq!((v[&0xa002][0], v[&0xa003][0]), (128, 256), "{fmt}");
+        // 300 dpi over 600 px → 128 dpi over 256 px: same physical size.
+        assert_eq!((v[&0x011a].clone(), v[&0x011b].clone()), (vec![128, 1], vec![128, 1]), "{fmt}");
+        // Stored (300,150) under orientation 6 is upright (149,300); scaled by 128/300, 256/600.
+        let sa = &v[&0x9214];
+        assert!((sa[0] as i64 - 64).abs() <= 1 && (sa[1] as i64 - 128).abs() <= 1, "{fmt}: {sa:?}");
+        assert_eq!((sa[2], sa[3]), (17, 26), "{fmt}: width/height swapped for the rotation");
+        assert!(o.info.notes.iter().any(|n| n.starts_with("EXIF geometry updated")), "{fmt}");
+    }
+}
+
+#[test]
+fn exif_or_xmp_geometry_that_cannot_be_updated_is_never_written() {
+    use exif::tests::{build, short};
+    let le = true;
+    // XResolution stored as SHORT: not a layout the updater accepts.
+    let j = with_exif(&jpeg(600, 300, 95), &build(le, &[(0x011a, 3, short(le, &[300]))], &[]));
+    let o = convert_native(&j, "e.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert!(o.info.skipped && o.bytes.is_empty());
+    assert_eq!(audit(&o).reason_code, "metadata_not_transferable");
+    let o = convert_native(&j, "e.jpg", &Settings { photo_max_edge: 256, preserve_metadata: false, ..auto() }).unwrap();
+    assert!(!o.info.skipped && exif_tiff_of(&o.bytes).is_none());
+    let o = convert_native(&j, "e.jpg", &Settings { photo_format: "jpg".into(), photo_max_edge: 256, ..auto() }).unwrap();
+    assert!(exif_tiff_of(&o.bytes).is_none(), "explicit conversion omits EXIF it cannot update");
+    assert!(o.info.notes.iter().any(|n| n.starts_with("EXIF omitted")));
+    // XMP carrying dimensions.
+    let x = insert_after_soi(&jpeg(600, 300, 95), &segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x tiff:ImageWidth=\"600\"/>"));
+    let o = convert_native(&x, "x.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert!(o.info.skipped);
+    assert_eq!(audit(&o).reason_code, "metadata_not_transferable");
+    let o = convert_native(&x, "x.jpg", &Settings { photo_format: "jpg".into(), photo_max_edge: 256, ..auto() }).unwrap();
+    assert!(crate::photo::jpeg_xmp(&o.bytes).is_none());
+    assert!(o.info.notes.iter().any(|n| n.starts_with("XMP omitted")));
+    // Unresized explicit conversion keeps such XMP.
+    let o = convert_native(&x, "x.jpg", &Settings { photo_format: "jpg".into(), ..auto() }).unwrap();
+    assert!(crate::photo::jpeg_xmp(&o.bytes).is_some());
+}
+
+fn webp(w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(&photo(w, h), w, h, ExtendedColorType::Rgb8).unwrap();
+    out
+}
+fn add_riff_chunk(b: &[u8], k: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut o = b.to_vec();
+    o.extend_from_slice(k);
+    o.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    o.extend_from_slice(data);
+    if data.len() % 2 == 1 { o.push(0); }
+    let n = (o.len() - 8) as u32;
+    o[4..8].copy_from_slice(&n.to_le_bytes());
+    o
+}
+
+#[test]
+fn auto_resize_webp_uses_a_strict_chunk_allowlist() {
+    let s = Settings { photo_max_edge: 128, ..auto() };
+    let base = webp(300, 200);
+    let o = convert_native(&base, "a.webp", &s).unwrap();
+    assert!(!o.info.skipped, "{:?}", o.info.notes);
+    assert_eq!(o.info.extension, "webp");
+    // An application-specific chunk would be lost: retained.
+    let app = add_riff_chunk(&base, b"ABCD", b"app");
+    let o = convert_native(&app, "a.webp", &s).unwrap();
+    assert!(o.info.skipped && o.bytes.is_empty());
+    assert_eq!(audit(&o).reason_code, "metadata_not_transferable");
+    assert!(audit(&o).limitations.iter().any(|l| l == "ABCD"));
+    // XMP blocks only while preservation is on.
+    let xmp = add_riff_chunk(&base, b"XMP ", b"<x/>");
+    assert!(convert_native(&xmp, "a.webp", &s).unwrap().info.skipped);
+    assert!(!convert_native(&xmp, "a.webp", &Settings { preserve_metadata: false, ..s.clone() }).unwrap().info.skipped);
+    // Data after the container is retained; a chunk running past it is an error.
+    let mut tail = base.clone();
+    tail.extend_from_slice(b"trailer");
+    let o = convert_native(&tail, "a.webp", &s).unwrap();
+    assert!(o.info.skipped);
+    assert_eq!(audit(&o).reason_code, "unsupported_structure");
+    let mut bad = add_riff_chunk(&base, b"ABCD", b"app");
+    let at = base.len() + 4;
+    bad[at..at + 4].copy_from_slice(&1000u32.to_le_bytes());
+    assert!(convert_native(&bad, "a.webp", &s).is_err());
+}
+
