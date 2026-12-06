@@ -88,7 +88,7 @@ Detailed format restrictions, refusal policy, and verification steps are in [doc
 | `tests/timeout-unit.mjs` | Real `app.js` watchdog: deadlines, late results, cancellation, release handshake | `scripts/build.sh` |
 | `tests/release-unit.mjs` | Real `sw.js`: atomic verified install, retention, offline navigation, eviction recovery | `scripts/build.sh` |
 | `tests/release-assemble.py` | The assembled `dist/`: precache manifest hashes, coverage, no leftover build tokens | `scripts/build.sh` |
-| `scripts/verify-media.sh` + `tests/video-smoke.mjs` | H.264/HEVC MP4, a timecode MOV and a VFR B-frame clip through the WASM engine, checked with FFmpeg: clean decode (`-xerror`), frame count, bit-identical audio, fast-start box order | CI |
+| `scripts/verify-media.sh` + `tests/video-smoke.mjs` | H.264/HEVC MP4, a timecode MOV and a VFR B-frame clip through the WASM engine, checked with FFmpeg: clean decode (`-xerror`), frame count, bit-identical audio, fast-start box order, audio/video interleaving | CI |
 | `tests/browser-ci.py` | Chromium end to end: real preview equals the download, metadata inspector, offline reload, mobile drawer, insecure origin, stalled-worker timeout | CI |
 
 Run everything locally after `bash scripts/build.sh`:

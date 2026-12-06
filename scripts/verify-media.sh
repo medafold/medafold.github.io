@@ -13,9 +13,11 @@ check() {
   local in="$1" out="$tmp/out.mp4"
   node tests/video-smoke.mjs "$in" "$out" > "$tmp/info.txt"
   ffmpeg -nostdin -y -v error -xerror -i "$out" -f null -
+  local frames=()
   for f in "$in" "$out"; do
-    ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$f"
-  done | uniq | [[ $(wc -l) == 1 ]] || { echo "frame count differs for $in" >&2; exit 1; }
+    frames+=("$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$f")")
+  done
+  [[ -n "${frames[0]}" && "${frames[0]}" == "${frames[1]}" ]] || { echo "frame count differs for $in: ${frames[*]}" >&2; exit 1; }
   if ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$in" | grep -q .; then
     ffmpeg -nostdin -y -v error -i "$in" -map 0:a:0 -c copy -f adts "$tmp/in.aac"
     ffmpeg -nostdin -y -v error -i "$out" -map 0:a:0 -c copy -f adts "$tmp/out.aac"
@@ -31,6 +33,12 @@ while p + 8 <= len(data):
     p += size
 assert order[:3] == ['ftyp', 'moov', 'mdat'], order
 PY
+  # Audio and video chunks are interleaved (first audio chunk precedes the last video chunk).
+  if ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$in" | grep -q .; then
+    first_audio=$(ffprobe -v error -select_streams a:0 -show_entries packet=pos -of default=nw=1:nk=1 "$out" | awk 'NR==1')
+    last_video=$(ffprobe -v error -select_streams v:0 -show_entries packet=pos -of default=nw=1:nk=1 "$out" | sort -n | awk 'END{print}')
+    (( first_audio < last_video )) || { echo "audio not interleaved: $first_audio >= $last_video" >&2; exit 1; }
+  fi
 }
 
 for codec in libx264 libx265; do
@@ -50,4 +58,4 @@ grep -q 'timecode/timed-metadata' "$tmp/info.txt"
 ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=size=96x64:rate=24 -t 2 \
   -vf "setpts='if(lt(N,12),N,12+(N-12)*2)/(24*TB)'" -c:v libx264 -bf 2 -fps_mode vfr "${tags[@]}" -an -threads 1 "$tmp/vfr.mp4"
 check "$tmp/vfr.mp4"
-echo "Video verification: H.264/HEVC, timecode MOV, VFR B-frames, fast start, audio identity passed"
+echo "Video verification: H.264/HEVC, timecode MOV, VFR B-frames, fast start, interleaving, audio identity passed"

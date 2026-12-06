@@ -772,16 +772,36 @@ pub fn convert(bytes: &[u8], ext: &str, s: &Settings) -> Result<Output> {
     // Fast start: moov precedes mdat so playback can begin before the whole file
     // is read. Chunk offsets depend on the moov size, which does not depend on
     // the offset values, so build once to measure and once with final offsets.
+    // Interleave samples by decode time so a progressive reader receives audio
+    // and video together rather than all video first.
+    let mut order: Vec<(f64, usize, usize)> =
+        Vec::with_capacity(track_samples.iter().map(Vec::len).sum());
+    for (ti, t) in tracks.iter().enumerate() {
+        let durations: &[u32] = if t.video { &d } else { &t.dur };
+        let mut dts = 0u64;
+        for (si, &duration) in durations.iter().enumerate().take(track_samples[ti].len()) {
+            order.push((dts as f64 / f64::from(t.scale), ti, si));
+            dts += u64::from(duration);
+        }
+    }
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut relative: Vec<Vec<usize>> = track_samples.iter().map(|s| vec![0; s.len()]).collect();
+    let mut at = 0usize;
+    for &(_, ti, si) in &order {
+        relative[ti][si] = at;
+        at += track_samples[ti][si].len();
+    }
     let build_moov = |base: usize| -> Result<Vec<u8>> {
         let mut rebuilt = vec![];
-        let mut at = base;
-        for (t, samples) in tracks.iter().zip(&track_samples) {
+        for (ti, (t, samples)) in tracks.iter().zip(&track_samples).enumerate() {
             let mut offsets = Vec::with_capacity(samples.len());
             let mut sizes = Vec::with_capacity(samples.len());
-            for x in samples {
-                offsets.push(u32::try_from(at).map_err(|_| "Output too large for 32-bit offsets")?);
+            for (si, x) in samples.iter().enumerate() {
+                offsets.push(
+                    u32::try_from(base + relative[ti][si])
+                        .map_err(|_| "Output too large for 32-bit offsets")?,
+                );
                 sizes.push(x.len() as u32);
-                at += x.len();
             }
             let new = if t.video {
                 Some((&e, d.as_slice(), first, cols.as_slice()))
@@ -805,6 +825,9 @@ pub fn convert(bytes: &[u8], ext: &str, s: &Settings) -> Result<Output> {
         Ok(boxout(b"moov", &m))
     };
     let moov_len = build_moov(0)?.len();
+    if ftyp.len() + moov_len + 8 + media_len > MAX_OUTPUT {
+        return Err("Output would exceed the 500 MB memory budget.".into());
+    }
     let moov_box = build_moov(ftyp.len() + moov_len + 8)?;
     debug_assert_eq!(moov_box.len(), moov_len);
     let mut result = Vec::with_capacity(ftyp.len() + moov_box.len() + 8 + media_len);
@@ -815,8 +838,8 @@ pub fn convert(bytes: &[u8], ext: &str, s: &Settings) -> Result<Output> {
         u32::try_from(media_len + 8).map_err(|_| "Output too large")?,
     );
     result.extend_from_slice(b"mdat");
-    for x in track_samples.iter().flatten() {
-        result.extend_from_slice(x);
+    for &(_, ti, si) in &order {
+        result.extend_from_slice(track_samples[ti][si]);
     }
     let mut notes=vec!["H.264 MP4; audio samples copied unchanged. Original movie timing, rotation and edit lists retained.".into(),"Container tags preserved where possible; codec-specific metadata is not transferred. Video quality is QP-based, not objectively verified.".into()];
     if s.allow_color_loss {
