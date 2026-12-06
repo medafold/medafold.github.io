@@ -59,9 +59,9 @@ Open http://localhost:8080. Do not open index.html with file://; WASM modules, w
 
 | Setting | Default |
 |---|---|
-| Photo format | Automatic: JPEG, or PNG for transparency / PNG / TIFF |
-| JPEG quality | 94, increase to 100 if the quality guard requires |
-| RGB PSNR threshold | 38 dB relative to decoded and optionally resized input |
+| Photo format | Auto · preserve format: lossless optimization at original size; otherwise the original is retained |
+| JPEG quality | 94 nominal; used for explicit JPEG output and resized Auto JPEG. The actual quality is shown in Info |
+| RGB PSNR threshold | 38 dB relative to decoded and optionally resized input; 0 disables PSNR only, the other quality safeguards remain |
 | Photo dimensions | Original |
 | Video format | H.264 AVC in MP4 |
 | Video quantizer | 20 (lower is higher quality) |
@@ -71,9 +71,18 @@ Open http://localhost:8080. Do not open index.html with file://; WASM modules, w
 | Embedded metadata | Preserve where supported |
 | Color-loss permission | Off |
 | Processing time limit | Automatic: photo preview 3 min, photo encoding 10 min, video 30 min; adjustable 1–60 min |
-| Larger output in any format | Keep candidate for review, with a size warning |
+| Larger output | Auto never writes a larger or equal file (the original is retained). An explicitly chosen format keeps the candidate for review, with a size warning |
 | Provenance sidecar | On |
 | Automatic save | On for writable directories; single-file download otherwise |
+
+## Quality-first photo optimization
+
+The Auto photo format preserves the source format and never trades fidelity for size at original dimensions:
+
+- **Auto, original size (Detail profile).** Baseline JPEGs are re-packed with optimal Huffman tables; every DCT coefficient, quantization table and metadata segment is kept and verified coefficient by coefficient. PNGs are re-compressed with Medafold's own DEFLATE encoder and filter search; the decoded samples (any bit depth, palette, alpha) and all ancillary chunks are kept and verified with an independent decoder. If nothing is gained, or the file uses features the optimizer does not handle (progressive/arithmetic/CMYK JPEG, interlaced PNG, APNG, HEIC, TIFF, WebP, gain maps), the result is **Original retained**: 0% saving, no new file, no download.
+- **Auto with a maximum edge (Balanced 2560 px, Small 1920 px).** The image is resized in its own format. JPEG is re-encoded by a bounded, deterministic quality search (nominal quality −12 … 100, at most 7 trials) and is accepted only if PSNR, SSIM (mean and worst 8×8 tile), p99/max error, tile RMSE, strong-edge error and smooth-region banding guards all pass; this is generation loss. PNG and WebP remain lossless relative to the resized image; no palette or lossy quantization is applied.
+- **Explicit JPEG/PNG/WebP.** Conversion semantics are unchanged, including larger outputs kept for review.
+- The Info tab shows the decision, method, verification kind, actual JPEG quality, every quality trial and the measured fidelity.
 
 Balanced and Compact profiles trade fidelity/resolution for output size and speed. JPEG PSNR is not subjective fidelity, nor a guarantee that small text or measurements stay intact. Video quantizer is a quality-control parameter, not an objective validation; video frame quality is not independently assessed by the application. The per-file deadline includes reading, decode, reference generation, encoding and hashing. It terminates the worker, rejects late results and does not automatically retry the timed-out file. Browser background suspension can delay actual termination; keep the tab foregrounded. No guaranteed compression ratio: modern HEIC/HEVC originals are often already efficient. Compatibility re-encoding to JPEG/H.264 may increase size. Choose lossless photo output for measurements, diagrams, overlays and artifacts that must remain pixel-exact; lossless applies to the supported decoded pixel data, not the entire original file.
 

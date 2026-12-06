@@ -21,6 +21,28 @@
 
 For non-fragmented MP4, the muxer reconstructs media samples and chunk offsets and copies original AAC samples. It retains the movie and track headers (including times/rotation), simple edit lists, audio timing, ordinary user metadata and safe sample-entry color/aspect tags. Video is coded with I/P frames in display order and reconstructed timing. The output moov is at the end; it is not optimized for progressive streaming. No unsupported track is silently removed. Unknown format/codec details must be checked against representative files.
 
+## Quality-first photo engine (`src/photo_opt`)
+Pure Rust, no `unsafe`, no new runtime dependencies. The intent is derived from the actual settings (never from the preset label):
+
+| Settings | Intent | JPEG source | PNG source | Other sources |
+|---|---|---|---|---|
+| Auto, original size | `optimize_exact` | Huffman-only optimization; coefficients verified | IDAT re-compression; samples verified | Original retained |
+| Auto, max edge | `optimize_adaptive` | Resize, guarded adaptive JPEG search | Resize, lossless PNG | Resize, existing lossless pipeline |
+| JPEG / PNG / WebP | `explicit_transform` | Existing conversion semantics (larger output kept for review) | same | same |
+
+Modules:
+- `policy` — intent, signature detection (extension is not trusted), transferable metadata list.
+- `png/` — strict chunk parser (CRC, IHDR combinations, PLTE/tRNS order, contiguous IDAT; APNG, interlace, dSIG, unknown critical or unsafe-to-copy chunks and data after IEND are unsupported), strict zlib inflater (exact length, Adler-32), DEFLATE encoder (hash chains, lazy matching, size-dependent effort, block splitting by cost, stored/fixed/dynamic choice, length-limited Huffman codes), filter strategies (original, none, min-sum, entropy). All chunks other than IDAT are copied byte for byte in place.
+- `jpeg/` — baseline (SOF0, 8-bit Huffman, single interleaved or grayscale scan) parser and entropy decoder/encoder with restart intervals, Annex K.2 optimal tables (16-bit limit), lock-step coefficient verification of the new scan against the original. Progressive, arithmetic, lossless, hierarchical, 12-bit, CMYK/Adobe-transform-2 and multi-scan files are retained.
+- `verify` — SHA-256 and an independent decode (the `image` crate's decoders, not the optimizer's own code) comparing dimensions, colour type, sample digest, ICC and EXIF digests.
+- `quality` — PSNR, linear-luma SSIM (mean and worst 8×8 tile), p99/max absolute error, worst tile RMSE, Sobel strong-edge error, smooth-region RMSE. Policy `medafold-guard-1`: SSIM ≥ 0.990, worst tile SSIM ≥ 0.94, p99 ≤ 10, max ≤ 32 (with p99), tile RMSE ≤ 12, edge error ≤ 0.15 (worst tile 0.30), smooth RMSE ≤ 4.0, plus the user PSNR.
+- `search` — deterministic schedule: nominal q; if it passes, q−4, q−8, max(1, q−12); otherwise q+3, q+7, 100 until one passes. q = 100 tries only 100. At most 7 trials, 4 above 24 MP. The smallest passing candidate wins (ties go to the higher quality).
+- `budget` — 48 MP / 12000 px product limits; 80 MiB filtered PNG data for the exact path; 448 MiB working estimate for the adaptive path. Limits depend only on input size, never on elapsed time.
+
+Decisions are recorded in `Info.photoAudit` (decision, reason code, intent, method, verification kind, source format/size/bit depth, actual JPEG quality, accepted bytes, trials, metrics, thresholds, policy version, metadata status, limitations). Exact paths never write an output that is not strictly smaller; equal-or-larger results become `retained_original` with empty output bytes. Spec-invalid input (bad CRC, truncated scan or zlib stream, missing EOI/IEND) is an error and produces nothing, even when a lenient decoder could render it.
+
+Limitations: the JPEG optimizer does not convert to progressive or apply trellis quantization; PNG optimization does not reduce bit depth, palette or colour type (that would change the stored samples); the adaptive JPEG search uses the existing 4:4:4 `image` encoder with standard tables, so a resized JPEG can be larger than a highly tuned original, in which case quality guards still apply and the result is reported. The fidelity metrics are objective guards, not a perceptual or engineering guarantee.
+
 ## Embedded metadata
 - Photo ICC is attached separately from the EXIF retention switch; color profiles are essential to visual fidelity. File conversion never deliberately strips supported ICC profiles. An incompatible profile/pixel layout is rejected. SDR HEIC NCLX with Rec.709/P3 primaries and known transfer can produce an ICC matrix/TRC profile.
 - HEIF physical transformations are applied. EXIF orientation is normalized and the embedded thumbnail pointer is removed to avoid double orientation or stale preview. EXIF may still contain legacy pixel-dimension and proprietary offset data; GPS/date/camera fields are best effort, not guaranteed.
