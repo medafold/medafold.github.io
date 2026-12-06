@@ -19,6 +19,79 @@ struct Source {
     xmp: Option<Vec<u8>>,
     notes: Vec<String>,
     heic: bool,
+    /// Source carries more than 8 bits per channel (JPEG output would quantize it).
+    high_bit_depth: bool,
+    /// Source container is lossless (PNG/TIFF); automatic format keeps it lossless.
+    lossless_source: bool,
+}
+/// Largest EXIF payload that fits one JPEG APP1 segment ("Exif\0\0" + data + length).
+const JPEG_MAX_EXIF: usize = 65_535 - 2 - 6;
+/// HEIF still-image brands (ISO/IEC 23008-12). AVIF shares the container but not the codec.
+fn is_heif(bytes: &[u8]) -> bool {
+    if bytes.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let size = bytes
+        .get(..4)
+        .map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()) as usize)
+        .clamp(16, 4096)
+        .min(bytes.len());
+    let mut brands: Vec<&[u8]> = bytes.get(8..12).into_iter().collect();
+    brands.extend(
+        bytes
+            .get(16..size)
+            .unwrap_or_default()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| &c[..]),
+    );
+    let heif = brands.iter().any(|b| {
+        matches!(
+            *b,
+            b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+        )
+    });
+    heif && !brands.iter().any(|b| matches!(*b, b"avif" | b"avis"))
+}
+/// Walk PNG chunks (not raw bytes) so text or compressed data cannot match.
+fn png_chunk_before_idat(bytes: &[u8], wanted: &[u8; 4]) -> bool {
+    let mut p = 8usize;
+    while let Some(header) = bytes.get(p..p.saturating_add(8)) {
+        let n = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+        match &header[4..8] {
+            tag if tag == wanted => return true,
+            b"IDAT" | b"IEND" => return false,
+            _ => {}
+        }
+        match p.checked_add(12).and_then(|v| v.checked_add(n)) {
+            Some(next) => p = next,
+            None => return false,
+        }
+    }
+    false
+}
+/// Top-level RIFF chunk walk for WebP animation (ANIM/ANMF), not a substring search.
+fn webp_is_animated(bytes: &[u8]) -> bool {
+    if bytes.get(..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WEBP") {
+        return false;
+    }
+    let mut p = 12usize;
+    while let Some(header) = bytes.get(p..p.saturating_add(8)) {
+        let tag = &header[..4];
+        if tag == b"ANIM" || tag == b"ANMF" {
+            return true;
+        }
+        if tag == b"VP8X" && bytes.get(p + 8).is_some_and(|flags| flags & 0x02 != 0) {
+            return true;
+        }
+        let n = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        match p.checked_add(8).and_then(|v| v.checked_add(n + (n & 1))) {
+            Some(next) => p = next,
+            None => return false,
+        }
+    }
+    false
 }
 use crate::gainmap::{gain_map_metadata, jpeg_aux, Direction};
 // ICC v4 cicp tag encodes transfer characteristics; PQ/HLG are not SDR.
@@ -122,8 +195,10 @@ fn png_nonstandard_color(bytes: &[u8]) -> bool {
     nonstandard
 }
 fn decode(bytes: &[u8], ext: &str, s: &Settings) -> Result<Source> {
-    let is_heic = matches!(ext, "heic" | "heif" | "hif");
-    if is_heic {
+    // Route by content, not extension: a JPEG named .heic still converts, and a
+    // HEIF named .jpg is not rejected as an unrecognized format.
+    let _ = ext;
+    if is_heif(bytes) {
         let info = heic_rs::probe(bytes).map_err(err)?;
         if u64::from(info.width) * u64::from(info.height) > MAX_PIXELS {
             return Err("HEIC exceeds 48 megapixels.".into());
@@ -204,6 +279,9 @@ fn decode(bytes: &[u8], ext: &str, s: &Settings) -> Result<Source> {
             xmp,
             notes,
             heic: true,
+            // Decoded as 8-bit RGBA; the quantization note above records it.
+            high_bit_depth: false,
+            lossless_source: false,
         });
     }
     let mut reader = ImageReader::new(Cursor::new(bytes))
@@ -219,10 +297,10 @@ fn decode(bytes: &[u8], ext: &str, s: &Settings) -> Result<Source> {
     ) {
         return Err("Unsupported still-image format.".into());
     }
-    if format == image::ImageFormat::WebP && bytes.windows(4).any(|x| x == b"ANIM") {
+    if format == image::ImageFormat::WebP && webp_is_animated(bytes) {
         return Err("Animated WebP is not supported.".into());
     }
-    if format == image::ImageFormat::Png && bytes.windows(4).any(|x| x == b"acTL") {
+    if format == image::ImageFormat::Png && png_chunk_before_idat(bytes, b"acTL") {
         return Err("Animated PNG is not supported.".into());
     }
     let mut limits = image::Limits::default();
@@ -236,6 +314,15 @@ fn decode(bytes: &[u8], ext: &str, s: &Settings) -> Result<Source> {
         return Err("Image exceeds 48 megapixels.".into());
     }
     let mut icc = d.icc_profile().map_err(err)?;
+    // The PNG decoder silently drops an iCCP chunk it cannot inflate. Treating
+    // that image as sRGB would change its colors without consent.
+    if format == image::ImageFormat::Png
+        && icc.is_none()
+        && png_chunk_before_idat(bytes, b"iCCP")
+        && !s.allow_color_loss
+    {
+        return Err("PNG color profile (iCCP) is unreadable. Original retained; enable color approximation only if default SDR color is acceptable.".into());
+    }
     let mut exif = d.exif_metadata().map_err(err)?.map(|mut v| {
         if v.starts_with(b"Exif\0\0") {
             v.drain(..6);
@@ -253,6 +340,16 @@ fn decode(bytes: &[u8], ext: &str, s: &Settings) -> Result<Source> {
         return Err("PQ/HLG HDR ICC profile requires a tone mapper. Original retained.".into());
     }
     if format == image::ImageFormat::Jpeg {
+        if crate::gainmap::jpeg_components(bytes) == Some(4) {
+            // CMYK/YCCK without a usable profile is converted with a naive transform.
+            if !s.allow_color_loss {
+                return Err("CMYK JPEG requires a color-managed conversion that is not available. Original retained; enable color approximation only if an approximate RGB rendering is acceptable.".into());
+            }
+            notes.push(
+                "CMYK JPEG converted to RGB with an approximate transform; colors may differ."
+                    .into(),
+            );
+        }
         let aux = jpeg_aux(bytes);
         if aux.direction() == Some(Direction::Hdr) && !s.allow_color_loss {
             return Err("JPEG explicitly declares an HDR-base gain map. Its SDR reconstruction is not available for this color encoding. Original retained; enable color approximation only if the base rendering is acceptable.".into());
@@ -328,14 +425,8 @@ fn decode(bytes: &[u8], ext: &str, s: &Settings) -> Result<Source> {
         }
         notes.push("EXIF orientation normalized to match physically upright pixels.".into());
     }
-    if image.color().bits_per_pixel() / u16::from(image.color().channel_count()) > 8
-        && !s.allow_color_loss
-        && s.photo_format != "png"
-    {
-        return Err(
-            "High-bit-depth image: choose PNG or explicitly permit 8-bit conversion.".into(),
-        );
-    }
+    let high_bit_depth =
+        image.color().bits_per_pixel() / u16::from(image.color().channel_count()) > 8;
     if format == image::ImageFormat::Tiff {
         notes.push("TIFF first image only; specialized TIFF tags are not copied.".into());
     }
@@ -349,6 +440,8 @@ fn decode(bytes: &[u8], ext: &str, s: &Settings) -> Result<Source> {
         xmp,
         notes,
         heic: false,
+        high_bit_depth,
+        lossless_source: matches!(format, image::ImageFormat::Png | image::ImageFormat::Tiff),
     })
 }
 fn jpeg_xmp(b: &[u8]) -> Option<Vec<u8>> {
@@ -416,6 +509,21 @@ fn normalize_exif(e: &mut [u8], orient: bool) {
     }
     e[end..end + 4].fill(0);
 }
+/// Offset just past SOI and any leading JFIF APP0 / Exif APP1 segments.
+fn after_jfif_and_exif(jpeg: &[u8]) -> usize {
+    let mut p = 2;
+    while let Some(&[0xff, marker, hi, lo]) = jpeg.get(p..p + 4) {
+        let len = usize::from(u16::from_be_bytes([hi, lo]));
+        let payload = jpeg.get(p + 4..p + 2 + len).unwrap_or_default();
+        let keep = (marker == 0xe0 && payload.starts_with(b"JFIF\0"))
+            || (marker == 0xe1 && payload.starts_with(b"Exif\0\0"));
+        if !keep || len < 2 || p + 2 + len > jpeg.len() {
+            break;
+        }
+        p += 2 + len;
+    }
+    p
+}
 fn encode(
     im: &DynamicImage,
     fmt: &str,
@@ -470,7 +578,9 @@ fn encode(
                     marker.extend_from_slice(&(n as u16).to_be_bytes());
                     marker.extend_from_slice(hdr);
                     marker.extend_from_slice(x);
-                    out.splice(2..2, marker);
+                    // JFIF APP0 and Exif APP1 must stay immediately after SOI.
+                    let at = after_jfif_and_exif(&out);
+                    out.splice(at..at, marker);
                 }
             }
         }
@@ -750,7 +860,8 @@ pub(crate) fn convert_with_progress(
         };
     let fmt = match s.photo_format.as_str() {
         "auto" => {
-            if alpha || matches!(ext, "png" | "tif" | "tiff") {
+            // Decided from the decoded content, not the file name.
+            if alpha || src.lossless_source || src.high_bit_depth {
                 "png"
             } else {
                 "jpg"
@@ -758,8 +869,21 @@ pub(crate) fn convert_with_progress(
         }
         x => x,
     };
+    let _ = ext;
     if alpha && fmt == "jpg" {
         return Err("JPEG has no transparency. Choose PNG or WebP.".into());
+    }
+    if src.high_bit_depth && fmt != "png" && !s.allow_color_loss {
+        return Err(
+            "High-bit-depth image: choose PNG or explicitly permit 8-bit conversion.".into(),
+        );
+    }
+    if fmt == "jpg"
+        && s.preserve_metadata
+        && src.exif.as_ref().is_some_and(|e| e.len() > JPEG_MAX_EXIF)
+    {
+        // The JPEG encoder would silently wrap the APP1 length and corrupt the file.
+        return Err("EXIF block exceeds the 64 KB JPEG segment limit; refusing metadata loss. Choose PNG/WebP or disable metadata preservation.".into());
     }
     if (nw, nh) != (w, h) {
         progress("Resizing image");
@@ -784,8 +908,10 @@ pub(crate) fn convert_with_progress(
         progress("Preparing RGB pixels");
         src.image = DynamicImage::ImageRgb8(src.image.into_rgb8());
     }
-    let mut q = s.jpeg_quality;
-    let (out, score) = loop {
+    // JPEG quality guard. Search upward from the requested quality for the
+    // lowest quality meeting the PSNR target; fail after one maximum-quality
+    // attempt instead of walking every step to a known failure.
+    let mut attempt = |q: u8| -> Result<(Vec<u8>, Option<f64>)> {
         progress(&format!(
             "Encoding {}{}",
             fmt.to_uppercase(),
@@ -798,19 +924,39 @@ pub(crate) fn convert_with_progress(
         // Balanced PNG compression is still lossless and avoids expensive best-level searches.
         let out = encode(&src.image, fmt, q, &src, s, CompressionType::Default)?;
         if fmt != "jpg" {
-            break (out, None);
+            return Ok((out, None));
         }
         progress(&format!("Decoding JPEG candidate · quality {q}"));
         let decoded = image::load_from_memory(&out).map_err(err)?;
         progress(&format!("Comparing pixels · quality {q}"));
         let score = psnr(&src.image, &decoded);
-        if score >= s.min_psnr || s.min_psnr == 0.0 {
-            break (out, Some(score));
+        Ok((out, Some(score)))
+    };
+    let passes = |score: Option<f64>| s.min_psnr == 0.0 || score.is_none_or(|v| v >= s.min_psnr);
+    let q = s.jpeg_quality;
+    let (out, score) = {
+        let first = attempt(q)?;
+        if passes(first.1) {
+            first
+        } else {
+            let best = attempt(100)?;
+            if !passes(best.1) {
+                return Err(format!("Quality guard: {:.1} dB below {:.1} dB target even at maximum quality. Original retained.", best.1.unwrap_or(0.0), s.min_psnr));
+            }
+            // Bisect (q, 100]: `hi` always meets the target.
+            let (mut lo, mut hi, mut found) = (q, 100u8, best);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                let candidate = attempt(mid)?;
+                if passes(candidate.1) {
+                    hi = mid;
+                    found = candidate;
+                } else {
+                    lo = mid;
+                }
+            }
+            found
         }
-        if q >= 100 {
-            return Err(format!("Quality guard: {:.1} dB below {:.1} dB target even at maximum quality. Original retained.",score,s.min_psnr));
-        }
-        q = (q + 2).min(100);
     };
     if out.len() >= bytes.len() {
         src.notes.push("Encoded output is not smaller than the source. Retained for review; file size does not cancel processing.".into());
@@ -1023,7 +1169,8 @@ mod color_time_tests {
         b.extend(marker(0xe2, b"MPF\0"));
         b.extend([0xff, 0xd9]);
         let a = jpeg_aux(&b);
-        assert!(a.gain_map && a.multi_picture && a.direction() == Some(Direction::Sdr));
+        // An MPF marker with no secondary image is not a multi-picture file.
+        assert!(a.gain_map && !a.multi_picture && a.direction() == Some(Direction::Sdr));
         let mut b = vec![0xff, 0xd8];
         b.extend(marker(
             0xe1,
@@ -1089,5 +1236,347 @@ mod color_time_tests {
         let result = convert(&input, "jpg", &s).unwrap();
         assert!(!result.info.skipped);
         assert!(result.bytes.len() > input.len());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn png_with_chunk_before_idat(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let im =
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([40, 90, 140])));
+        let mut png = Vec::new();
+        im.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // Insert the chunk right after IHDR (8-byte signature + 25-byte IHDR chunk).
+        let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
+        chunk.extend_from_slice(tag);
+        chunk.extend_from_slice(data);
+        let mut crc_input = tag.to_vec();
+        crc_input.extend_from_slice(data);
+        chunk.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        png.splice(33..33, chunk);
+        png
+    }
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        for &b in bytes {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ 0xedb8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+    fn jpeg_segments(jpeg: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut p = 2;
+        while let Some(&[0xff, m, hi, lo]) = jpeg.get(p..p + 4) {
+            if m == 0xda {
+                break;
+            }
+            let n = usize::from(u16::from_be_bytes([hi, lo]));
+            out.push((m, jpeg[p + 4..p + 2 + n].to_vec()));
+            p += 2 + n;
+        }
+        out
+    }
+    fn auto() -> Settings {
+        Settings {
+            min_psnr: 0.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn still_png_mentioning_actl_in_text_is_not_animated() {
+        let png = png_with_chunk_before_idat(b"tEXt", b"Comment\0acTL appears in text");
+        assert!(convert(&png, "png", &auto()).is_ok());
+        let apng = png_with_chunk_before_idat(b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(
+            convert(&apng, "png", &auto()).unwrap_err(),
+            "Animated PNG is not supported."
+        );
+    }
+
+    #[test]
+    fn webp_animation_is_detected_by_chunk_not_substring() {
+        let mut still = b"RIFF\0\0\0\0WEBPEXIF\x08\0\0\0ANIMATOR".to_vec();
+        still.extend_from_slice(b"VP8L\0\0\0\0");
+        assert!(!webp_is_animated(&still));
+        let mut anim = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
+        anim.extend_from_slice(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(webp_is_animated(&anim));
+    }
+
+    #[test]
+    fn default_auto_keeps_16_bit_png_lossless() {
+        let im = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(
+            8,
+            8,
+            image::Rgb([1000u16, 30000, 65535]),
+        ));
+        let mut png = Vec::new();
+        im.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let out = convert(&png, "png", &Settings::default()).unwrap();
+        assert_eq!(out.info.extension, "png");
+        let back = image::load_from_memory(&out.bytes).unwrap();
+        assert_eq!(
+            back.as_bytes(),
+            im.as_bytes(),
+            "16-bit samples survive bit-exactly"
+        );
+        let jpg = Settings {
+            photo_format: "jpg".into(),
+            ..Default::default()
+        };
+        assert!(convert(&png, "png", &jpg)
+            .unwrap_err()
+            .starts_with("High-bit-depth"));
+    }
+
+    #[test]
+    fn automatic_format_follows_content_not_extension() {
+        let im = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([10, 200, 30]),
+        ));
+        let mut jpeg = Vec::new();
+        im.write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(
+            convert(&jpeg, "png", &auto()).unwrap().info.extension,
+            "jpg"
+        );
+        assert_eq!(
+            convert(&jpeg, "heic", &auto()).unwrap().info.extension,
+            "jpg"
+        );
+    }
+
+    #[test]
+    fn recognizes_heif_brands_but_not_avif() {
+        let ftyp = |major: &[u8; 4], compat: &[&[u8; 4]]| {
+            let mut b = (16 + 4 * compat.len() as u32).to_be_bytes().to_vec();
+            b.extend_from_slice(b"ftyp");
+            b.extend_from_slice(major);
+            b.extend_from_slice(&[0; 4]);
+            for c in compat {
+                b.extend_from_slice(*c);
+            }
+            b
+        };
+        assert!(is_heif(&ftyp(b"heic", &[b"mif1", b"heic"])));
+        assert!(is_heif(&ftyp(b"mif1", &[b"heic"])));
+        assert!(!is_heif(&ftyp(b"avif", &[b"mif1", b"avif"])));
+        assert!(!is_heif(&ftyp(b"isom", &[b"mp41"])));
+        assert!(!is_heif(b"\xff\xd8\xff\xe0"));
+    }
+
+    #[test]
+    fn oversized_exif_is_refused_for_jpeg_instead_of_corrupting_it() {
+        let mut exif = b"MM\0*\0\0\0\x08\0\0\0\0\0\0".to_vec();
+        exif.resize(70_000, b'x');
+        let im = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            8,
+            8,
+            image::Rgb([90, 110, 120]),
+        ));
+        let mut png = Vec::new();
+        let mut enc = PngEncoder::new(&mut png);
+        enc.set_exif_metadata(exif).unwrap();
+        enc.write_image(im.as_bytes(), 8, 8, ExtendedColorType::Rgb8)
+            .unwrap();
+        let jpg = Settings {
+            photo_format: "jpg".into(),
+            min_psnr: 0.0,
+            ..Default::default()
+        };
+        assert!(convert(&png, "png", &jpg)
+            .unwrap_err()
+            .contains("EXIF block exceeds"));
+        let no_meta = Settings {
+            preserve_metadata: false,
+            ..jpg
+        };
+        assert!(convert(&png, "png", &no_meta).is_ok());
+    }
+
+    #[test]
+    fn unreadable_iccp_is_not_silently_treated_as_srgb() {
+        let png = png_with_chunk_before_idat(b"iCCP", b"bad\0\0not-zlib-data");
+        assert!(convert(&png, "png", &auto()).unwrap_err().contains("iCCP"));
+        let allowed = Settings {
+            allow_color_loss: true,
+            ..auto()
+        };
+        assert!(convert(&png, "png", &allowed).is_ok());
+    }
+
+    #[test]
+    fn xmp_follows_jfif_and_exif_segments() {
+        let im = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([90, 110, 120]),
+        ));
+        let mut base = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut base, 90);
+        enc.set_exif_metadata(b"MM\0*\0\0\0\x08\0\0\0\0\0\0".to_vec())
+            .unwrap();
+        enc.encode(im.as_bytes(), 16, 16, ExtendedColorType::Rgb8)
+            .unwrap();
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
+        let mut seg = vec![0xff, 0xe1];
+        seg.extend_from_slice(&((xmp.len() + 2) as u16).to_be_bytes());
+        seg.extend_from_slice(xmp);
+        let mut input = base.clone();
+        input.splice(2..2, seg);
+        let jpg = Settings {
+            photo_format: "jpg".into(),
+            min_psnr: 0.0,
+            ..Default::default()
+        };
+        let out = convert(&input, "jpg", &jpg).unwrap();
+        let segs = jpeg_segments(&out.bytes);
+        type Segment = (u8, Vec<u8>);
+        let pos = |f: &dyn Fn(&Segment) -> bool| segs.iter().position(f);
+        let jfif = pos(&|s| s.0 == 0xe0 && s.1.starts_with(b"JFIF\0"));
+        let exif = pos(&|s| s.0 == 0xe1 && s.1.starts_with(b"Exif\0\0")).unwrap();
+        let xmp_at =
+            pos(&|s| s.0 == 0xe1 && s.1.starts_with(b"http://ns.adobe.com/xap/1.0/")).unwrap();
+        assert!(jfif.is_none_or(|j| j < exif) && exif < xmp_at, "{segs:?}");
+        assert_eq!(jpeg_xmp(&out.bytes).as_deref(), Some(&b"<x:xmpmeta/>"[..]));
+    }
+
+    #[test]
+    fn unreachable_quality_target_fails_after_one_maximum_attempt() {
+        let pixels: Vec<u8> = (0..64 * 64 * 3)
+            .map(|i| ((i * 7919 + i / 3 * 104_729) % 251) as u8)
+            .collect();
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&pixels, 64, 64, ExtendedColorType::Rgb8)
+            .unwrap();
+        let s = Settings {
+            photo_format: "jpg".into(),
+            jpeg_quality: 1,
+            min_psnr: 60.0,
+            ..Default::default()
+        };
+        let mut encodes = 0;
+        let r = convert_with_progress(
+            &png,
+            "png",
+            &s,
+            &mut |stage| encodes += usize::from(stage.starts_with("Encoding")),
+            None,
+        );
+        assert!(r.unwrap_err().starts_with("Quality guard"));
+        assert_eq!(encodes, 2, "requested quality, then maximum quality only");
+    }
+
+    #[test]
+    fn quality_search_returns_lowest_passing_quality() {
+        let pixels: Vec<u8> = (0..48 * 48 * 3)
+            .map(|i| ((i * 31 + i / 144 * 7) % 256) as u8)
+            .collect();
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&pixels, 48, 48, ExtendedColorType::Rgb8)
+            .unwrap();
+        let base = Settings {
+            photo_format: "jpg".into(),
+            jpeg_quality: 10,
+            ..Default::default()
+        };
+        let target = 36.0;
+        let out = convert(
+            &png,
+            "png",
+            &Settings {
+                min_psnr: target,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        assert!(out.info.psnr.unwrap() >= target);
+        // Brute force: no lower quality in the searched range meets the target
+        // when PSNR is monotonic for this image.
+        let found = (10..=100u8)
+            .find(|&q| {
+                convert(
+                    &png,
+                    "png",
+                    &Settings {
+                        jpeg_quality: q,
+                        min_psnr: 0.0,
+                        ..base.clone()
+                    },
+                )
+                .unwrap()
+                .info
+                .psnr
+                .unwrap()
+                    >= target
+            })
+            .unwrap();
+        let chosen = convert(
+            &png,
+            "png",
+            &Settings {
+                jpeg_quality: found,
+                min_psnr: 0.0,
+                ..base
+            },
+        )
+        .unwrap();
+        assert_eq!(chosen.bytes, out.bytes);
+    }
+
+    #[test]
+    fn single_image_mpf_jpeg_is_not_multi_picture() {
+        let im = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            16,
+            16,
+            image::Rgb([90, 110, 120]),
+        ));
+        let mut jpeg = Vec::new();
+        im.write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        // MPF index with one entry: the primary image only.
+        let mut index = b"MPF\0MM\0*\0\0\0\x08\0\x01".to_vec();
+        index.extend_from_slice(&[0xb0, 0x02, 0, 7, 0, 0, 0, 16, 0, 0, 0, 26]);
+        index.extend_from_slice(&[0; 4]);
+        index.extend_from_slice(&[0; 16]);
+        let mut seg = vec![0xff, 0xe2];
+        seg.extend_from_slice(&((index.len() + 2) as u16).to_be_bytes());
+        seg.extend_from_slice(&index);
+        jpeg.splice(2..2, seg);
+        assert!(!jpeg_aux(&jpeg).multi_picture);
+        assert!(convert(&jpeg, "jpg", &auto()).is_ok());
+    }
+
+    #[test]
+    fn cmyk_jpeg_requires_color_approximation() {
+        // Adobe-style CMYK JPEG written by Pillow (the image crate cannot encode CMYK).
+        let jpeg = include_bytes!("../tests/fixtures/cmyk-16x16.jpg");
+        assert_eq!(crate::gainmap::jpeg_components(jpeg), Some(4));
+        assert!(convert(jpeg, "jpg", &auto())
+            .unwrap_err()
+            .starts_with("CMYK JPEG"));
+        let allowed = Settings {
+            allow_color_loss: true,
+            ..auto()
+        };
+        let out = convert(jpeg, "jpg", &allowed).unwrap();
+        assert!(out.info.notes.iter().any(|n| n.starts_with("CMYK JPEG")));
     }
 }

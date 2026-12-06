@@ -174,6 +174,18 @@ fn walk_jpeg(
     None
 }
 
+/// Component count from the first frame header (3 = YCbCr/RGB, 4 = CMYK/YCCK).
+pub(crate) fn jpeg_components(bytes: &[u8]) -> Option<u8> {
+    let mut components = None;
+    walk_jpeg(bytes, 0, false, |marker, _, payload| {
+        let sof = (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc);
+        if sof && components.is_none() {
+            components = payload.get(5).copied();
+        }
+    });
+    components
+}
+
 // MPF uses a TIFF index: auxiliary offsets are relative to the TIFF header
 // immediately after the MPF identifier. Validate sizes and offsets before use.
 fn mpf_offsets(tiff: &[u8], origin: usize, file_len: usize) -> Option<Vec<usize>> {
@@ -254,10 +266,11 @@ fn record(aux: &mut JpegAux, marker: u8, payload: &[u8]) {
 pub(crate) fn jpeg_aux(bytes: &[u8]) -> JpegAux {
     let mut aux = JpegAux::default();
     let mut offsets = Vec::new();
+    let mut has_mpf = false;
     let _ = walk_jpeg(bytes, 0, false, |marker, pos, payload| {
         if marker == 0xe2 {
             if let Some(tiff) = payload.strip_prefix(b"MPF\0") {
-                aux.multi_picture = true;
+                has_mpf = true;
                 if let Some(v) = mpf_offsets(tiff, pos + 4, bytes.len()) {
                     let remaining = MAX_AUX_IMAGES.saturating_sub(offsets.len());
                     offsets.extend(v.into_iter().take(remaining));
@@ -268,7 +281,7 @@ pub(crate) fn jpeg_aux(bytes: &[u8]) -> JpegAux {
     });
     // Ordinary JPEGs need no entropy scan. For gain maps and multi-picture
     // JPEGs, check the MPF index and the physically appended JPEGs (GContainer).
-    if !aux.gain_map && !aux.multi_picture {
+    if !aux.gain_map && !has_mpf {
         return aux;
     }
     let primary_end = walk_jpeg(bytes, 0, true, |marker, _, payload| {
@@ -294,6 +307,9 @@ pub(crate) fn jpeg_aux(bytes: &[u8]) -> JpegAux {
     }
     offsets.sort_unstable();
     offsets.dedup();
+    // Many cameras write an MPF index describing only the primary image. Only a
+    // secondary image that actually exists makes this a multi-picture file.
+    aux.multi_picture = !offsets.is_empty();
     for start in offsets.into_iter().take(MAX_AUX_IMAGES) {
         // Record each secondary image independently; only genuine gain-map
         // metadata can contribute direction. Ignore unrelated MPO images.
