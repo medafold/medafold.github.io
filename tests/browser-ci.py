@@ -76,6 +76,47 @@ with sync_playwright() as p:
     assert page.locator('#file-info').is_visible()
     page.locator('#close-settings').click()
     assert not page.locator('#inspector').is_visible()
+    # Quality-first Auto: exact at original size, original retained when nothing is gained.
+    auto = browser.new_context(viewport={'width':1280,'height':800}, accept_downloads=True)
+    ap = auto.new_page()
+    ap.on('pageerror', lambda e: errors.append(str(e)))
+    downloads = []
+    ap.on('download', lambda d: downloads.append(d))
+    ap.goto(url)
+    ap.locator('#engine.ready').wait_for(timeout=60000)
+    expect(ap.locator('#photoFormat option[value=auto]')).to_have_text('Auto · preserve format')
+    expect(ap.locator('#profile-hint')).to_have_text('Full resolution; lossless optimization in Auto.')
+    ap.locator('button[data-profile=balanced]').click()
+    assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr')] == ['90','2560','35'], 'Preset values unchanged'
+    expect(ap.locator('#profile-hint')).to_contain_text('2560 px')
+    ap.locator('button[data-profile=compact]').click()
+    assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr')] == ['84','1920','30']
+    ap.locator('button[data-profile=quality]').click()
+    assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr')] == ['94','0','38']
+    ap.locator('#quality-tab details').nth(1).locator('summary').click()
+    ap.locator('#sidecar').uncheck()
+    stored = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 48,48,8,2,0,0,0)) + chunk(b'IDAT', zlib.compress(pixels, 0)) + chunk(b'IEND', b'')
+    ap.locator('#files').set_input_files({'name':'stored.png','mimeType':'image/png','buffer':stored})
+    ap.locator('#result-media img').wait_for(timeout=60000)
+    expect(ap.locator('#file-quality')).to_have_text('Exact samples', timeout=60000)
+    with ap.expect_download() as dl:
+        ap.locator('#start').click()
+    exact = dl.value.path().read_bytes()
+    assert exact[:8] == b'\x89PNG\r\n\x1a\n' and len(exact) < len(stored)
+    ap.locator('button[data-tab=file]').click()
+    expect(ap.locator('#file-info')).to_contain_text('Exact samples (decoded pixels identical)')
+    ap.locator('button[data-tab=quality]').click()
+    ap.locator('#clear').click()
+    n = len(downloads)
+    ap.locator('#files').set_input_files({'name':'already.jpg','mimeType':'image/jpeg','buffer':jpeg})
+    expect(ap.locator('#result-media')).to_contain_text('Original retained', timeout=60000)
+    expect(ap.locator('#file-savings')).to_have_text('0%')
+    ap.locator('#start').click()
+    expect(ap.locator('#selected-subtitle')).to_contain_text('Original retained', timeout=60000)
+    ap.wait_for_timeout(500)
+    assert len(downloads) == n, 'A retained original must not be downloaded'
+    expect(ap.locator('#start')).to_be_disabled()
+    auto.close()
     assert not errors, errors
     # A deliberately stalled worker must time out without relaxing CSP or
     # blocking the UI. Virtual clock keeps this test fast.
@@ -114,4 +155,4 @@ with sync_playwright() as p:
     stalled.close()
     browser.close()
 server.shutdown()
-print('Actual WASM preview, matching download, metadata inspector, offline reload and mobile controls passed')
+print('Strict Auto exact output, retained originals, preset values, actual WASM preview, matching download, metadata inspector, offline reload and mobile controls passed')

@@ -77,6 +77,39 @@ for(const common of [false,true]){
  assert.deepEqual(preview_photo(fixture,'iso-sdr-base.jpg',config),baselineRef);
  }
 }
+
+// Independent PNG reader for 8-bit-aligned, non-interlaced images: returns unfiltered samples.
+function pngSamples(buf){let o=8,ihdr,idat=[];while(o<buf.length){const n=buf.readUInt32BE(o),t=buf.toString('latin1',o+4,o+8),d=buf.subarray(o+8,o+8+n);if(t==='IHDR')ihdr=d;if(t==='IDAT')idat.push(d);o+=12+n;}
+ const w=ihdr.readUInt32BE(0),h=ihdr.readUInt32BE(4),ch={0:1,2:3,4:2,6:4}[ihdr[9]],bpp=ch*ihdr[8]/8,stride=w*bpp,f=zlib.inflateSync(Buffer.concat(idat)),out=Buffer.alloc(h*stride);
+ for(let y=0;y<h;y++){const t=f[y*(stride+1)];for(let x=0;x<stride;x++){const r=f[y*(stride+1)+1+x],a=x>=bpp?out[y*stride+x-bpp]:0,u=y?out[(y-1)*stride+x]:0,c=x>=bpp&&y?out[(y-1)*stride+x-bpp]:0;
+  const p=a+u-c,pa=Math.abs(p-a),pb=Math.abs(p-u),pc=Math.abs(p-c),pr=pa<=pb&&pa<=pc?a:pb<=pc?u:c;out[y*stride+x]=(r+[0,a,u,(a+u)>>1,pr][t])&255;}}
+ return {ihdr,data:out};}
+// Quality-first Auto: original size is strictly lossless and format-preserving.
+const auto={photoFormat:'auto',photoMaxEdge:0,jpegQuality:94,minPsnr:38};
+const pngAuto=convert(png,'exact.png',auto);const pa=pngAuto.info(),pb=pngAuto.take_bytes();pngAuto.free();
+if(pa.skipped){assert.equal(pb.length,0,'Retained original must not produce bytes');assert.equal(pa.photoAudit.decision,'retained_original');}
+else{assert.equal(pa.extension,'png');assert.ok(pb.length<png.length,'Auto PNG output must be smaller');assert.equal(pa.photoAudit.qualityKind,'exact_samples');
+ assert.deepEqual(preview_photo(pb,'x.png',{}),preview_photo(png,'x.png',{}),'Exact PNG must decode to identical pixels');}
+// Auto must ignore the JPEG quality and PSNR controls at original size.
+for(const q of [1,60,100])for(const m of [0,50]){const r=convert(png,'exact.png',{...auto,jpegQuality:q,minPsnr:m});assert.deepEqual(r.take_bytes(),pb);r.free();}
+const jpgAuto=convert(bytes,'exact.jpg',auto);const ja=jpgAuto.info(),jb=jpgAuto.take_bytes();jpgAuto.free();
+assert.ok(ja.photoAudit);
+if(!ja.skipped){assert.equal(ja.extension,'jpg');assert.ok(jb.length<bytes.length);assert.equal(ja.photoAudit.qualityKind,'exact_coefficients');
+ assert.deepEqual(preview_photo(jb,'x.jpg',{}),preview_photo(bytes,'x.jpg',{}),'Exact JPEG must decode identically');
+ // A second pass has nothing left to gain: the original is retained.
+ const again=convert(jb,'again.jpg',auto);assert.equal(again.info().skipped,true);assert.equal(again.take_bytes().length,0);
+ assert.match(again.info().notes[0],/^Original retained:/);again.free();}
+assert.throws(()=>convert(bytes.slice(0,bytes.length>>1),'truncated.jpg',auto),'Truncated JPEG must be an error, not a retained original');
+assert.throws(()=>convert(png.slice(0,png.length-20),'truncated.png',auto));
+// 16-bit RGBA PNG stays exact (never reduced to 8-bit in Auto).
+{const h=Buffer.alloc(13);h.writeUInt32BE(16,0);h.writeUInt32BE(16,4);h[8]=16;h[9]=6;
+ const raw=Buffer.alloc(16*(16*8+1));for(let y=0;y<16;y++)for(let x=0;x<16;x++){const k=y*(16*8+1)+1+x*8;raw.writeUInt16BE(x*4097,k);raw.writeUInt16BE(y*4097,k+2);raw.writeUInt16BE(1234,k+4);raw.writeUInt16BE(65535-x*100,k+6);}
+ const p16=Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',h),chunk('IDAT',zlib.deflateSync(raw,{level:1})),chunk('IEND',Buffer.alloc(0))]);
+ const r=convert(p16,'deep.png',auto);const i=r.info(),b=r.take_bytes();r.free();
+ if(!i.skipped){assert.equal(i.photoAudit.qualityKind,'exact_samples');assert.equal(i.photoAudit.nativeBitDepth,16);
+  const {ihdr:oh,data}=pngSamples(Buffer.from(b));assert.equal(oh[8],16);assert.equal(oh[9],6);
+  assert.deepEqual(data,pngSamples(p16).data,'16-bit samples must be identical');}}
+console.log('WASM smoke: strict Auto exact PNG/JPEG, retention, truncation and 16-bit/alpha passed');
 console.log('WASM smoke: PNG/JPEG, ISO gain-map regression, corrupt-input rejection passed');
 
 await import("./timeout-unit.mjs");
