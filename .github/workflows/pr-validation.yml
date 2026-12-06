@@ -1,0 +1,53 @@
+name: Validate pull request (no publishing)
+
+on:
+  pull_request:
+    branches: [deployment]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE: "3 days"
+  CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: "deny"
+
+concurrency:
+  group: medafold-pr-validation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6.0.3
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Rust, run tests, assemble static web files
+        run: bash scripts/build.sh
+
+      - name: Photo optimizer tests in release mode and benchmark build
+        run: |
+          cargo test --locked --release --lib photo_opt
+          cargo build --locked --release --example photo_benchmark
+
+      - name: Install independent media verification tools (CI only)
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Verify video and metadata smoke fixtures
+        run: bash scripts/verify-media.sh
+
+      - name: Verify browser conversion and offline reload
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+          python tests/browser-ci.py

@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 mod photo;
+mod photo_opt;
 mod gainmap;
 mod video;
 
@@ -34,7 +35,43 @@ pub struct Info {
     pub extension: String, pub width: u32, pub height:u32, pub notes:Vec<String>,
     pub psnr: Option<f64>, pub skipped: bool,
     pub metadata: Option<MetadataSummary>,
+    /// Additive photo optimization audit (absent for video).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub photo_audit: Option<PhotoAudit>,
 }
+/// How a photo result was produced and what was verified. Strings are stable
+/// machine-readable codes; `limitations` holds human-readable caveats.
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoAudit {
+    /// `encoded` or `retained_original`.
+    pub decision: String,
+    pub reason_code: String,
+    /// `optimize_exact`, `optimize_adaptive` or `explicit_transform`.
+    pub intent: String,
+    pub method: String,
+    /// `exact_samples`, `exact_coefficients`, `perceptual_checked`,
+    /// `lossless_prepared` or `not_verified`.
+    pub quality_kind: String,
+    pub source_format: String,
+    pub source_width: Option<u32>,
+    pub source_height: Option<u32>,
+    pub native_bit_depth: Option<u8>,
+    pub actual_jpeg_quality: Option<u8>,
+    pub resized: bool,
+    pub source_bytes: u64,
+    pub accepted_bytes: Option<u64>,
+    pub candidate_count: u32,
+    pub trials: Vec<QualityTrial>,
+    pub metrics: Option<photo_opt::quality::Metrics>,
+    pub thresholds: Option<photo_opt::quality::Thresholds>,
+    pub policy_version: Option<String>,
+    pub metadata_status: String,
+    pub limitations: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityTrial { pub quality: u8, pub bytes: u64, pub passed: bool, pub detail: String }
 /// Embedded metadata audit. Values describe the actual output, not a promise
 /// that every vendor-specific tag survived.
 #[derive(Debug, Default, Serialize)]

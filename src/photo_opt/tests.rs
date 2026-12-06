@@ -1,0 +1,557 @@
+//! End-to-end policy tests through `crate::convert_native`.
+use super::*;
+use crate::convert_native;
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{DynamicImage, ExtendedColorType, ImageEncoder};
+
+fn photo(w: u32, h: u32) -> Vec<u8> {
+    (0..w * h).flat_map(|i| {
+        let (x, y) = ((i % w) as f64, (i / w) as f64);
+        let v = 120.0 + 50.0 * (x / 23.0).sin() * (y / 17.0).cos() + 20.0 * ((x + y) / 5.0).sin();
+        [v as u8, (v * 0.9 + 10.0) as u8, (230.0 - v * 0.7) as u8]
+    }).collect()
+}
+fn jpeg(w: u32, h: u32, q: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, q).encode(&photo(w, h), w, h, ExtendedColorType::Rgb8).unwrap();
+    out
+}
+fn segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+    let mut s = vec![0xff, marker];
+    s.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+    s.extend_from_slice(payload);
+    s
+}
+fn insert_after_soi(j: &[u8], seg: &[u8]) -> Vec<u8> { let mut o = j[..2].to_vec(); o.extend_from_slice(seg); o.extend_from_slice(&j[2..]); o }
+/// EXIF with orientation 6 (rotate 90 CW).
+fn exif_orientation6() -> Vec<u8> {
+    let mut t = b"Exif\0\0MM\0*\0\0\0\x08\0\x01".to_vec();
+    t.extend_from_slice(&[0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0]);
+    t.extend_from_slice(&[0, 0, 0, 0]);
+    t
+}
+fn png_bytes(im: &DynamicImage, compression: CompressionType, filter: FilterType) -> Vec<u8> {
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, compression, filter).write_image(im.as_bytes(), im.width(), im.height(), im.color().into()).unwrap();
+    out
+}
+fn audit(o: &Output) -> &PhotoAudit { o.info.photo_audit.as_ref().unwrap() }
+fn auto() -> Settings { Settings::default() }
+
+#[test]
+fn u02_strict_auto_jpeg_is_coefficient_exact_for_every_slider_value() {
+    let src = insert_after_soi(&jpeg(96, 64, 92), &segment(0xe1, &exif_orientation6()));
+    let mut first: Option<Vec<u8>> = None;
+    for q in [1u8, 94, 100] {
+        for p in [0.0, 38.0, 60.0] {
+            let o = convert_native(&src, "a.jpg", &Settings { jpeg_quality: q, min_psnr: p, ..auto() }).unwrap();
+            let a = audit(&o);
+            assert_eq!((a.decision.as_str(), a.quality_kind.as_str(), a.intent.as_str()), ("encoded", "exact_coefficients", "optimize_exact"));
+            assert!(o.bytes.len() < src.len());
+            // Stored (not rotated) dimensions, orientation tag untouched.
+            assert_eq!((o.info.width, o.info.height), (96, 64));
+            jpeg::verify_coefficients(&src, &o.bytes).unwrap();
+            assert_eq!(image::load_from_memory(&src).unwrap().as_bytes(), image::load_from_memory(&o.bytes).unwrap().as_bytes());
+            assert!(o.bytes.windows(exif_orientation6().len()).any(|w| w == exif_orientation6().as_slice()), "EXIF bytes kept");
+            if let Some(f) = &first { assert_eq!(f, &o.bytes, "slider/PSNR must not change exact output"); } else { first = Some(o.bytes.clone()); }
+        }
+    }
+}
+
+#[test]
+fn p05_p06_strict_auto_png_smaller_exact_then_retained() {
+    let im = DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(70, 50, |x, y| image::Rgba([(x * 900) as u16, (y * 1200) as u16, 65535 - (x * y) as u16, if x % 9 == 0 { 0 } else { 65534 }])));
+    let src = png_bytes(&im, CompressionType::Fast, FilterType::NoFilter);
+    let o = convert_native(&src, "a.png", &auto()).unwrap();
+    assert_eq!(audit(&o).quality_kind, "exact_samples");
+    assert!(o.bytes.len() < src.len());
+    let back = image::load_from_memory(&o.bytes).unwrap();
+    assert_eq!(back.color(), image::ColorType::Rgba16, "16-bit alpha kept");
+    assert_eq!(back.as_bytes(), im.as_bytes());
+    // Our own output is already efficient: retained, no duplicate bytes.
+    let again = convert_native(&o.bytes, "b.png", &auto()).unwrap();
+    assert!(again.info.skipped && again.bytes.is_empty());
+    assert_eq!(audit(&again).decision, "retained_original");
+    assert_eq!(audit(&again).reason_code, "no_gain_found");
+    assert_eq!((again.info.width, again.info.height, again.info.extension.as_str()), (70, 50, "png"));
+}
+
+#[test]
+fn u04_unsupported_formats_are_retained_not_converted() {
+    let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(40, 30, photo(40, 30)).unwrap());
+    let mut webp = Vec::new();
+    im.write_to(&mut Cursor::new(&mut webp), image::ImageFormat::WebP).unwrap();
+    let mut tiff = Vec::new();
+    im.write_to(&mut Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
+    for (b, name, ext) in [(&webp, "a.webp", "webp"), (&tiff, "a.tif", "tiff")] {
+        for edge in [0u32, 1920] {
+            let o = convert_native(b, name, &Settings { photo_max_edge: edge, ..auto() }).unwrap();
+            assert!(o.info.skipped && o.bytes.is_empty(), "{name}");
+            assert_eq!(o.info.extension, ext);
+            assert_eq!(audit(&o).reason_code, "unsupported_format");
+        }
+    }
+    // Extension lies: detected format wins.
+    let src = jpeg(32, 32, 80);
+    let o = convert_native(&src, "fake.png", &auto()).unwrap();
+    assert_eq!(o.info.extension, "jpg");
+}
+
+#[test]
+fn u05_corrupt_and_hostile_inputs_error_without_output() {
+    assert!(convert_native(&[1, 2, 3], "x.jpg", &auto()).is_err());
+    assert!(convert_native(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR", "x.png", &auto()).is_err());
+    let src = jpeg(64, 64, 85);
+    assert!(convert_native(&src[..src.len() / 2], "half.jpg", &auto()).is_err());
+    // Forged huge IHDR dimensions: product limit refusal.
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&50_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&50_000u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut big = png::chunks::SIGNATURE.to_vec();
+    png::chunks::write_chunk(&mut big, b"IHDR", &ihdr);
+    png::chunks::write_chunk(&mut big, b"IDAT", &[0x78, 0x9c, 3, 0, 0, 0, 0, 1]);
+    png::chunks::write_chunk(&mut big, b"IEND", &[]);
+    assert!(convert_native(&big, "big.png", &auto()).is_err());
+}
+
+#[test]
+fn j04_j07_unsupported_jpeg_features_are_retained() {
+    let src = jpeg(48, 32, 85);
+    let mpf = insert_after_soi(&src, &segment(0xe2, b"MPF\0MM\0*\0\0\0\x08\0\0"));
+    let iso = insert_after_soi(&src, &segment(0xe2, b"urn:iso:std:iso:ts:21496:-1\0\0\0\0\0"));
+    let app9 = insert_after_soi(&src, &segment(0xe9, b"vendor"));
+    let mut trailer = src.clone();
+    trailer.extend_from_slice(b"\0\0\0\x18ftypmp42");
+    for (b, edge) in [(&mpf, 0), (&iso, 0), (&app9, 0), (&trailer, 0), (&mpf, 32), (&iso, 32)] {
+        let o = convert_native(b, "x.jpg", &Settings { photo_max_edge: edge, ..auto() }).unwrap();
+        assert!(o.info.skipped && o.bytes.is_empty(), "{:?}", o.info.notes);
+    }
+    // Explicit JPEG conversion keeps its existing behavior for the ISO version-only marker.
+    let o = convert_native(&iso, "x.jpg", &Settings { photo_format: "jpg".into(), min_psnr: 0.0, ..auto() }).unwrap();
+    assert!(!o.info.skipped);
+}
+
+#[test]
+fn v05_auto_resize_preserves_format_alpha_and_records_reference() {
+    let im = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(600, 300, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 90, if x < 50 { 0 } else { 255 }])));
+    let src = png_bytes(&im, CompressionType::Default, FilterType::Adaptive);
+    let o = convert_native(&src, "a.png", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert_eq!((o.info.width, o.info.height, o.info.extension.as_str()), (256, 128, "png"));
+    let a = audit(&o);
+    assert!(a.resized && a.quality_kind == "lossless_prepared" && a.intent == "optimize_adaptive");
+    assert_eq!(image::load_from_memory(&o.bytes).unwrap().color(), image::ColorType::Rgba8);
+    // JPEG resize uses the verified adaptive search against the prepared image.
+    let j = jpeg(600, 300, 95);
+    let o = convert_native(&j, "a.jpg", &Settings { photo_max_edge: 256, jpeg_quality: 90, min_psnr: 35.0, ..auto() }).unwrap();
+    let a = audit(&o);
+    assert_eq!((o.info.width, o.info.height, o.info.extension.as_str()), (256, 128, "jpg"));
+    assert_eq!(a.quality_kind, "perceptual_checked");
+    let q = a.actual_jpeg_quality.unwrap();
+    assert!((90..=100).contains(&q), "selected quality is a floor");
+    assert!(a.metrics.as_ref().unwrap().psnr.unwrap() >= 35.0);
+    assert!(a.trials.iter().any(|t| t.passed && t.quality == q));
+    assert!(a.source_width == Some(600) && a.resized);
+}
+
+#[test]
+fn auto_resize_refuses_to_drop_requested_metadata() {
+    let j = insert_after_soi(&jpeg(600, 300, 90), &segment(0xed, b"Photoshop 3.0\0IPTC"));
+    let o = convert_native(&j, "a.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert!(o.info.skipped);
+    assert_eq!(audit(&o).reason_code, "metadata_not_transferable");
+    // Explicitly allowing metadata removal authorizes the resize.
+    let o = convert_native(&j, "a.jpg", &Settings { photo_max_edge: 256, preserve_metadata: false, ..auto() }).unwrap();
+    assert_eq!((o.info.width, o.info.skipped), (256, false));
+}
+
+#[test]
+fn auto_adaptive_unresized_is_exact_or_retained_never_lossy() {
+    for q in [60u8, 95] {
+        let j = jpeg(200, 120, q);
+        let o = convert_native(&j, "a.jpg", &Settings { photo_max_edge: 2560, jpeg_quality: 84, min_psnr: 30.0, ..auto() }).unwrap();
+        if o.info.skipped { assert!(o.bytes.is_empty()); } else {
+            assert!(o.bytes.len() < j.len());
+            assert_eq!(audit(&o).quality_kind, "exact_coefficients");
+            jpeg::verify_coefficients(&j, &o.bytes).unwrap();
+        }
+        assert_eq!((o.info.width, o.info.height), (200, 120));
+        assert!(audit(&o).actual_jpeg_quality.is_none() && audit(&o).trials.is_empty());
+    }
+}
+
+#[test]
+fn jpeg_quality_is_a_floor_for_explicit_and_resized_output() {
+    let src = png_bytes(&DynamicImage::ImageRgb8(image::RgbImage::from_raw(96, 64, photo(96, 64)).unwrap()), CompressionType::Default, FilterType::Adaptive);
+    for q in [60u8, 82, 94] {
+        let o = convert_native(&src, "a.png", &Settings { photo_format: "jpg".into(), jpeg_quality: q, min_psnr: 0.0, ..auto() }).unwrap();
+        let a = audit(&o);
+        assert_eq!(a.actual_jpeg_quality, Some(q), "a passing selected quality is used as is");
+        assert!(a.trials.iter().all(|t| t.quality >= q));
+    }
+    let j = jpeg(600, 300, 95);
+    let o = convert_native(&j, "a.jpg", &Settings { photo_max_edge: 256, jpeg_quality: 84, min_psnr: 30.0, ..auto() }).unwrap();
+    assert!(audit(&o).trials.iter().all(|t| t.quality >= 84));
+}
+
+#[test]
+fn auto_resize_rotates_pixels_so_orientation_never_depends_on_metadata() {
+    let j = insert_after_soi(&jpeg(600, 300, 95), &segment(0xe1, &exif_orientation6()));
+    for preserve in [true, false] {
+        let o = convert_native(&j, "r.jpg", &Settings { photo_max_edge: 256, preserve_metadata: preserve, ..auto() }).unwrap();
+        assert_eq!((o.info.width, o.info.height), (128, 256), "physically upright");
+        let mut d = image::ImageReader::new(std::io::Cursor::new(&o.bytes)).with_guessed_format().unwrap().into_decoder().unwrap();
+        assert_eq!(d.orientation().unwrap(), image::metadata::Orientation::NoTransforms);
+    }
+}
+
+#[test]
+fn auto_resize_never_discards_trailing_or_unknown_content() {
+    let base = jpeg(600, 300, 95);
+    let mut motion = base.clone(); motion.extend_from_slice(b"\0\0\0\x18ftypmp42 appended video");
+    let unknown = insert_after_soi(&base, &segment(0xe9, b"VENDOR\0data"));
+    let jumbf = insert_after_soi(&base, &segment(0xeb, b"JP\0\0jumb"));
+    for preserve in [true, false] {
+        let s = Settings { photo_max_edge: 256, preserve_metadata: preserve, ..auto() };
+        for f in [&motion, &unknown, &jumbf] {
+            let o = convert_native(f, "m.jpg", &s).unwrap();
+            assert!(o.info.skipped && o.bytes.is_empty(), "{}", o.info.notes.join(" "));
+            assert_eq!(audit(&o).reason_code, "unsupported_structure");
+        }
+        assert!(convert_native(&base[..base.len() - 40], "t.jpg", &s).is_err(), "truncated input is an error");
+    }
+    // PNG: data after IEND and unknown unsafe-to-copy chunks are retained.
+    let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(600, 300, photo(600, 300)).unwrap());
+    let mut p = png_bytes(&im, CompressionType::Default, FilterType::Adaptive); p.extend_from_slice(b"trailer");
+    let o = convert_native(&p, "p.png", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "unsupported_structure"));
+}
+
+#[test]
+fn auto_resize_never_writes_a_larger_file() {
+    // A heavily compressed small JPEG re-encoded at quality 95 is larger.
+    let j = jpeg(600, 300, 8);
+    let o = convert_native(&j, "s.jpg", &Settings { photo_max_edge: 590, jpeg_quality: 95, min_psnr: 0.0, ..auto() }).unwrap();
+    assert!(o.info.skipped && o.bytes.is_empty());
+    assert_eq!(audit(&o).reason_code, "no_size_benefit");
+    assert!(!audit(&o).trials.is_empty(), "the quality trials behind the rejected candidate stay in the audit");
+}
+
+#[test]
+fn metadata_off_removes_optional_metadata_in_exact_mode() {
+    let xmp = segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>");
+    let com = segment(0xfe, b"camera serial 123");
+    let j = insert_after_soi(&insert_after_soi(&insert_after_soi(&jpeg(96, 64, 92), &com), &xmp), &segment(0xe1, &exif_orientation6()));
+    let on = convert_native(&j, "a.jpg", &auto()).unwrap();
+    assert!(on.bytes.windows(17).any(|w| w == b"camera serial 123"), "kept when preservation is on");
+    let off = convert_native(&j, "a.jpg", &Settings { preserve_metadata: false, ..auto() }).unwrap();
+    let a = audit(&off);
+    assert_eq!((a.quality_kind.as_str(), a.metadata_status.as_str()), ("exact_coefficients", "optional_metadata_removed"));
+    assert!(!off.bytes.windows(17).any(|w| w == b"camera serial 123"));
+    assert!(!off.bytes.windows(9).any(|w| w == b"xmpmeta/>"));
+    assert!(off.bytes.len() < on.bytes.len());
+    assert_eq!(image::load_from_memory(&j).unwrap().as_bytes(), image::load_from_memory(&off.bytes).unwrap().as_bytes());
+    let mut d = image::ImageReader::new(std::io::Cursor::new(&off.bytes)).with_guessed_format().unwrap().into_decoder().unwrap();
+    assert_eq!(d.orientation().unwrap().to_exif(), 6, "display orientation kept");
+    // Metadata after the scan is never left in a file reported as reduced:
+    // the untouched original is retained instead.
+    let late = insert_before_eoi(&j, &segment(0xfe, b"late serial 456"));
+    let off = convert_native(&late, "a.jpg", &Settings { preserve_metadata: false, ..auto() }).unwrap();
+    assert!(off.info.skipped && off.bytes.is_empty(), "{:?}", off.info.notes);
+    assert!(off.info.notes.iter().any(|n| n.contains("original, with its metadata, is unchanged")));
+    // PNG text chunks are removed; samples stay identical. Works even when
+    // the image data itself cannot be compressed further.
+    let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(40, 30, photo(40, 30)).unwrap());
+    let p = png::tests::make_png(40, 30, 8, 2, im.as_bytes(), &[(b"tEXt", b"GPS\0 51.5N 0.1W".to_vec())]);
+    let once = convert_native(&p, "a.png", &auto()).unwrap();
+    let base = if once.info.skipped { p.clone() } else { once.bytes.clone() };
+    let off = convert_native(&base, "a.png", &Settings { preserve_metadata: false, ..auto() }).unwrap();
+    assert!(!off.info.skipped);
+    assert!(!off.bytes.windows(3).any(|w| w == b"GPS"));
+    assert_eq!(image::load_from_memory(&off.bytes).unwrap().as_bytes(), im.as_bytes());
+}
+
+#[test]
+fn explicit_png_uses_the_existing_single_pass_encoder() {
+    let src = png_bytes(&DynamicImage::ImageRgb8(image::RgbImage::from_raw(64, 40, photo(64, 40)).unwrap()), CompressionType::Fast, FilterType::NoFilter);
+    let o = convert_native(&src, "a.png", &Settings { photo_format: "png".into(), ..auto() }).unwrap();
+    assert_eq!(audit(&o).method, "png_encoder");
+}
+
+#[test]
+fn explicit_conversions_keep_existing_semantics() {
+    // q=100 searches only 100.
+    let src = png_bytes(&DynamicImage::ImageRgb8(image::RgbImage::from_raw(64, 40, photo(64, 40)).unwrap()), CompressionType::Default, FilterType::Adaptive);
+    let o = convert_native(&src, "a.png", &Settings { photo_format: "jpg".into(), jpeg_quality: 100, ..auto() }).unwrap();
+    let a = audit(&o);
+    assert_eq!(a.actual_jpeg_quality, Some(100));
+    assert!(a.trials.iter().all(|t| t.quality == 100));
+    assert_eq!(a.intent, "explicit_transform");
+    // Transparent input refuses JPEG.
+    let rgba = png_bytes(&DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 100]))), CompressionType::Default, FilterType::Adaptive);
+    assert!(convert_native(&rgba, "t.png", &Settings { photo_format: "jpg".into(), ..auto() }).is_err());
+    // 16-bit PNG stays 16-bit through explicit PNG and is losslessly optimized.
+    let im16 = DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(50, 40, |x, y| image::Luma([(x * 1000 + y * 7) as u16])));
+    let s16 = png_bytes(&im16, CompressionType::Fast, FilterType::NoFilter);
+    let o = convert_native(&s16, "g.png", &Settings { photo_format: "png".into(), ..auto() }).unwrap();
+    let back = image::load_from_memory(&o.bytes).unwrap();
+    assert_eq!(back.color(), image::ColorType::L16);
+    assert_eq!(back.as_bytes(), im16.as_bytes());
+    assert_eq!(audit(&o).quality_kind, "lossless_prepared");
+    // Deterministic bytes.
+    let o2 = convert_native(&s16, "g.png", &Settings { photo_format: "png".into(), ..auto() }).unwrap();
+    assert_eq!(o.bytes, o2.bytes);
+}
+
+#[test]
+fn v04_failed_guards_at_every_quality_return_an_error() {
+    // minPsnr 60 is unreachable for a textured image even at q=100.
+    let src = png_bytes(&DynamicImage::ImageRgb8(image::RgbImage::from_raw(64, 64, photo(64, 64).iter().enumerate().map(|(i, &v)| v ^ ((i * 7919) % 97) as u8).collect()).unwrap()), CompressionType::Default, FilterType::Adaptive);
+    let e = convert_native(&src, "a.png", &Settings { photo_format: "jpg".into(), min_psnr: 60.0, jpeg_quality: 90, ..auto() }).err().unwrap();
+    assert!(e.contains("Quality guard"), "{e}");
+}
+
+#[test]
+fn independent_verifier_rejects_tampered_candidates() {
+    let src = jpeg(64, 48, 90);
+    let opt = jpeg::optimize(&src).unwrap().bytes;
+    assert!(verify::independent_equal(&src, &opt).is_ok());
+    // Re-encode at a different quality: valid JPEG, different pixels.
+    let other = jpeg(64, 48, 89);
+    assert!(verify::independent_equal(&src, &other).is_err());
+    // Same pixels but an EXIF payload added: metadata mismatch is detected.
+    let with_exif = insert_after_soi(&opt, &segment(0xe1, &exif_orientation6()));
+    assert!(verify::independent_equal(&src, &with_exif).is_err());
+}
+
+fn with_jfif_density(mut j: Vec<u8>, units: u8, x: u16, y: u16) -> Vec<u8> {
+    assert_eq!(&j[6..11], b"JFIF\0");
+    j[13] = units; j[14..16].copy_from_slice(&x.to_be_bytes()); j[16..18].copy_from_slice(&y.to_be_bytes());
+    j
+}
+fn insert_before_eoi(j: &[u8], seg: &[u8]) -> Vec<u8> { let mut o = j[..j.len() - 2].to_vec(); o.extend_from_slice(seg); o.extend_from_slice(&[0xff, 0xd9]); o }
+fn png_with(w: u32, h: u32, extra: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    png::tests::make_png(w, h, 8, 2, &photo(w, h), extra)
+}
+
+#[test]
+fn auto_resize_inspects_metadata_after_the_first_scan() {
+    let base = jpeg(600, 300, 95);
+    let xmp_late = insert_before_eoi(&base, &segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x/>"));
+    let o = convert_native(&xmp_late, "l.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "metadata_not_transferable"));
+    assert!(audit(&o).limitations.iter().any(|l| l.contains("after the first scan")));
+    // Unknown segments between/after scans block even with preservation off.
+    let unknown_late = insert_before_eoi(&base, &segment(0xe9, b"VENDOR\0x"));
+    let o = convert_native(&unknown_late, "u.jpg", &Settings { photo_max_edge: 256, preserve_metadata: false, ..auto() }).unwrap();
+    assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "unsupported_structure"));
+}
+
+#[test]
+fn auto_resize_png_uses_a_conservative_chunk_allowlist() {
+    for (k, v) in [(b"sCAL", b"\x010.5\x000.5".to_vec()), (b"oFFs", vec![0; 9]), (b"bKGD", vec![0, 1, 0, 2, 0, 3]), (b"sBIT", vec![8, 8, 8]), (b"pHYs", [0, 0, 11, 196, 0, 0, 5, 226, 1].to_vec())] {
+        let p = png_with(600, 300, &[(k, v)]);
+        for preserve in [true, false] {
+            let o = convert_native(&p, "c.png", &Settings { photo_max_edge: 256, preserve_metadata: preserve, ..auto() }).unwrap();
+            assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "metadata_not_transferable"), "{}", String::from_utf8_lossy(k));
+            assert!(audit(&o).limitations.iter().any(|l| l.as_bytes() == k), "{:?}", audit(&o).limitations);
+        }
+    }
+    // Square pHYs (3780 px/m = 96 dpi) is rescaled so the physical size is
+    // unchanged. (The fixture also has a tEXt chunk, so preservation is off.)
+    let p = png_with(600, 300, &[(b"pHYs", [0, 0, 14, 196, 0, 0, 14, 196, 1].to_vec())]);
+    let o = convert_native(&p, "d.png", &Settings { photo_max_edge: 256, preserve_metadata: false, ..auto() }).unwrap();
+    assert_eq!((o.info.width, o.info.skipped), (256, false), "{:?}", o.info.notes);
+    let parsed = png::chunks::parse(&o.bytes).unwrap();
+    let c = parsed.chunks.iter().find(|c| &c.kind == b"pHYs").expect("pHYs carried");
+    let d = &o.bytes[c.data.0..c.data.1];
+    assert_eq!((u32::from_be_bytes([d[0], d[1], d[2], d[3]]), u32::from_be_bytes([d[4], d[5], d[6], d[7]]), d[8]), (1613, 1613, 1));
+}
+
+#[test]
+fn auto_resize_jpeg_keeps_physical_density_and_refuses_lossy_metadata_cases() {
+    let j = with_jfif_density(jpeg(600, 300, 95), 1, 300, 300);
+    let o = convert_native(&j, "d.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert!(!o.info.skipped);
+    let f = jfif(&o.bytes).unwrap();
+    assert_eq!((f.units, f.x, f.y), (1, 128, 128));
+    for (u, x, y) in [(0u8, 1u16, 2u16), (1, 300, 200)] {
+        let o = convert_native(&with_jfif_density(jpeg(600, 300, 95), u, x, y), "n.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+        assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "metadata_not_transferable"));
+    }
+    // XMP cannot be updated when pixels are rotated upright: retained while preservation is on.
+    let j = insert_after_soi(&insert_after_soi(&jpeg(600, 300, 95), &segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x/>")), &segment(0xe1, &exif_orientation6()));
+    let o = convert_native(&j, "x.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "metadata_not_transferable"));
+    let o = convert_native(&j, "x.jpg", &Settings { photo_max_edge: 256, preserve_metadata: false, ..auto() }).unwrap();
+    assert_eq!((o.info.width, o.info.height, o.info.skipped), (128, 256, false));
+}
+
+fn exif_tiff_of(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut d = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().unwrap().into_decoder().unwrap();
+    d.exif_metadata().unwrap().map(|mut v| { if v.starts_with(b"Exif\0\0") { v.drain(..6); } v })
+}
+fn with_exif(j: &[u8], tiff: &[u8]) -> Vec<u8> { insert_after_soi(j, &segment(0xe1, &[b"Exif\0\0".as_slice(), tiff].concat())) }
+
+#[test]
+fn resize_updates_exif_dimensions_resolution_and_subject_coordinates() {
+    use exif::tests::{build, long, rational, short};
+    let le = false;
+    let tiff = build(le,
+        &[(0x0112, 3, short(le, &[6])), (0x011a, 5, rational(le, 300, 1)), (0x011b, 5, rational(le, 300, 1))],
+        &[(0xa002, 4, long(le, 600)), (0xa003, 3, short(le, &[300])), (0x9214, 3, short(le, &[300, 150, 60, 40]))]);
+    let j = with_exif(&jpeg(600, 300, 95), &tiff);
+    for fmt in ["auto", "jpg", "png"] {
+        let o = convert_native(&j, "e.jpg", &Settings { photo_format: fmt.into(), photo_max_edge: 256, ..auto() }).unwrap();
+        assert!(!o.info.skipped, "{fmt}: {:?}", o.info.notes);
+        assert_eq!((o.info.width, o.info.height), (128, 256));
+        let v = exif::tests::read(&exif_tiff_of(&o.bytes).expect("EXIF carried"));
+        assert_eq!(v[&0x0112], vec![1], "{fmt}");
+        assert_eq!((v[&0xa002][0], v[&0xa003][0]), (128, 256), "{fmt}");
+        // 300 dpi over 600 px → 128 dpi over 256 px: same physical size.
+        assert_eq!((v[&0x011a].clone(), v[&0x011b].clone()), (vec![128, 1], vec![128, 1]), "{fmt}");
+        // Stored (300,150) under orientation 6 is upright (149,300); scaled by 128/300, 256/600.
+        let sa = &v[&0x9214];
+        assert!((sa[0] as i64 - 64).abs() <= 1 && (sa[1] as i64 - 128).abs() <= 1, "{fmt}: {sa:?}");
+        assert_eq!((sa[2], sa[3]), (17, 26), "{fmt}: width/height swapped for the rotation");
+        assert!(o.info.notes.iter().any(|n| n.starts_with("EXIF geometry updated")), "{fmt}");
+    }
+}
+
+#[test]
+fn exif_or_xmp_geometry_that_cannot_be_updated_is_never_written() {
+    use exif::tests::{build, short};
+    let le = true;
+    // XResolution stored as SHORT: not a layout the updater accepts.
+    let j = with_exif(&jpeg(600, 300, 95), &build(le, &[(0x011a, 3, short(le, &[300]))], &[]));
+    let o = convert_native(&j, "e.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert!(o.info.skipped && o.bytes.is_empty());
+    assert_eq!(audit(&o).reason_code, "metadata_not_transferable");
+    let o = convert_native(&j, "e.jpg", &Settings { photo_max_edge: 256, preserve_metadata: false, ..auto() }).unwrap();
+    assert!(!o.info.skipped && exif_tiff_of(&o.bytes).is_none());
+    let o = convert_native(&j, "e.jpg", &Settings { photo_format: "jpg".into(), photo_max_edge: 256, ..auto() }).unwrap();
+    assert!(exif_tiff_of(&o.bytes).is_none(), "explicit conversion omits EXIF it cannot update");
+    assert!(o.info.notes.iter().any(|n| n.starts_with("EXIF omitted")));
+    // XMP carrying dimensions.
+    let x = insert_after_soi(&jpeg(600, 300, 95), &segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x tiff:ImageWidth=\"600\"/>"));
+    let o = convert_native(&x, "x.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert!(o.info.skipped);
+    assert_eq!(audit(&o).reason_code, "metadata_not_transferable");
+    let o = convert_native(&x, "x.jpg", &Settings { photo_format: "jpg".into(), photo_max_edge: 256, ..auto() }).unwrap();
+    assert!(crate::photo::jpeg_xmp(&o.bytes).is_none());
+    assert!(o.info.notes.iter().any(|n| n.starts_with("XMP omitted")));
+    // Unresized explicit conversion keeps such XMP.
+    let o = convert_native(&x, "x.jpg", &Settings { photo_format: "jpg".into(), ..auto() }).unwrap();
+    assert!(crate::photo::jpeg_xmp(&o.bytes).is_some());
+}
+
+fn webp(w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut out).write_image(&photo(w, h), w, h, ExtendedColorType::Rgb8).unwrap();
+    out
+}
+fn add_riff_chunk(b: &[u8], k: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut o = b.to_vec();
+    o.extend_from_slice(k);
+    o.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    o.extend_from_slice(data);
+    if data.len() % 2 == 1 { o.push(0); }
+    let n = (o.len() - 8) as u32;
+    o[4..8].copy_from_slice(&n.to_le_bytes());
+    o
+}
+
+#[test]
+fn auto_resize_webp_uses_a_strict_chunk_allowlist() {
+    let s = Settings { photo_max_edge: 128, ..auto() };
+    let base = webp(300, 200);
+    let o = convert_native(&base, "a.webp", &s).unwrap();
+    assert!(!o.info.skipped, "{:?}", o.info.notes);
+    assert_eq!(o.info.extension, "webp");
+    // An application-specific chunk would be lost: retained.
+    let app = add_riff_chunk(&base, b"ABCD", b"app");
+    let o = convert_native(&app, "a.webp", &s).unwrap();
+    assert!(o.info.skipped && o.bytes.is_empty());
+    assert_eq!(audit(&o).reason_code, "metadata_not_transferable");
+    assert!(audit(&o).limitations.iter().any(|l| l == "ABCD"));
+    // XMP blocks only while preservation is on.
+    let xmp = add_riff_chunk(&base, b"XMP ", b"<x/>");
+    assert!(convert_native(&xmp, "a.webp", &s).unwrap().info.skipped);
+    assert!(!convert_native(&xmp, "a.webp", &Settings { preserve_metadata: false, ..s.clone() }).unwrap().info.skipped);
+    // Data after the container is retained; a chunk running past it is an error.
+    let mut tail = base.clone();
+    tail.extend_from_slice(b"trailer");
+    let o = convert_native(&tail, "a.webp", &s).unwrap();
+    assert!(o.info.skipped);
+    assert_eq!(audit(&o).reason_code, "unsupported_structure");
+    let mut bad = add_riff_chunk(&base, b"ABCD", b"app");
+    let at = base.len() + 4;
+    bad[at..at + 4].copy_from_slice(&1000u32.to_le_bytes());
+    assert!(convert_native(&bad, "a.webp", &s).is_err());
+}
+
+fn fix_png_crcs(m: &mut [u8]) {
+    let mut p = 8usize;
+    while p + 12 <= m.len() {
+        let n = u32::from_be_bytes([m[p], m[p + 1], m[p + 2], m[p + 3]]) as usize;
+        let Some(end) = (p + 8).checked_add(n).filter(|&e| e + 4 <= m.len()) else { break };
+        let c = png::chunks::crc32(&[&m[p + 4..end]]);
+        m[end..end + 4].copy_from_slice(&c.to_be_bytes());
+        p = end + 4;
+    }
+}
+
+/// Deterministic mutation testing of every in-house parser: corrupted,
+/// truncated and spliced inputs must produce Ok or Err, never a panic (a
+/// panic aborts the WASM worker). Not a substitute for coverage-guided
+/// fuzzing, which remains a follow-up.
+#[test]
+fn mutated_inputs_never_panic() {
+    use exif::tests::{build, long, rational, short};
+    let mut s = 0x9e3779b97f4a7c15u64;
+    let mut next = move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+    let le = true;
+    let tiff = build(le, &[(0x0112, 3, short(le, &[6])), (0x011a, 5, rational(le, 72, 1)), (0x011b, 5, rational(le, 72, 1))],
+        &[(0xa002, 4, long(le, 64)), (0xa003, 3, short(le, &[48])), (0x9214, 3, short(le, &[3, 4, 5, 6]))]);
+    let j = with_exif(&insert_after_soi(&jpeg(64, 48, 90), &segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x/>")), &tiff);
+    let p = png_with(40, 30, &[(b"pHYs", [2835u32.to_be_bytes(), 2835u32.to_be_bytes()].concat().into_iter().chain([1u8]).collect()), (b"tEXt", b"k\0v".to_vec())]);
+    let w = add_riff_chunk(&webp(40, 30), b"EXIF", &tiff);
+    let settings = [auto(), Settings { photo_max_edge: 24, ..auto() }, Settings { photo_max_edge: 24, preserve_metadata: false, ..auto() }];
+    for (name, base) in [("a.jpg", &j), ("a.png", &p), ("a.webp", &w)] {
+        let mut outcomes = [0u32; 3];
+        for round in 0..400 {
+            let mut m = base.clone();
+            match next() % 4 {
+                0 => for _ in 0..1 + next() % 8 { let i = (next() as usize) % m.len(); m[i] = next() as u8; },
+                1 => { let n = (next() as usize) % m.len(); m.truncate(n.max(1)); }
+                2 => { let i = (next() as usize) % m.len(); let n = 1 + (next() as usize) % 16; let ins: Vec<u8> = (0..n).map(|_| next() as u8).collect(); m.splice(i..i, ins); }
+                _ => { let i = (next() as usize) % m.len(); let n = 1 + (next() as usize) % 32; m.drain(i..(i + n).min(m.len())); }
+            }
+            // PNG: repair chunk CRCs half of the time so that corrupted
+            // payloads reach the inflater, filters and chunk policy.
+            if name == "a.png" && round % 2 == 0 { fix_png_crcs(&mut m); }
+            let _ = jpeg::container_check(&m);
+            let _ = jpeg::parse(&m);
+            let _ = png::chunks::parse(&m);
+            let _ = webp_chunks(&m);
+            let _ = strip::jpeg(&m, 6);
+            let _ = strip::png(&m, 6);
+            match convert_native(&m, name, &settings[round % settings.len()]) {
+                Ok(o) if o.info.skipped => outcomes[1] += 1,
+                Ok(_) => outcomes[0] += 1,
+                Err(_) => outcomes[2] += 1,
+            }
+        }
+        println!("{name}: encoded {} / retained {} / error {}", outcomes[0], outcomes[1], outcomes[2]);
+        // The mutations must reach the deeper paths, not only the front door.
+        assert!(outcomes[0] + outcomes[1] >= 25, "{name}: {outcomes:?}");
+    }
+    for _ in 0..5000 {
+        let mut t = tiff.clone();
+        for _ in 0..1 + next() % 6 { let i = (next() as usize) % t.len(); t[i] = next() as u8; }
+        if next() % 3 == 0 { let n = (next() as usize) % t.len(); t.truncate(n); }
+        let g = exif::Geometry { stored_w: 1 + (next() % 9000) as u32, stored_h: 1 + (next() % 9000) as u32, transform: if next() % 5 == 0 { None } else { Some((next() % 9) as u8) }, out_w: 1 + (next() % 3000) as u32, out_h: 1 + (next() % 3000) as u32 };
+        let _ = exif::update(&mut t, &g);
+    }
+}

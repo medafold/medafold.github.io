@@ -1,0 +1,628 @@
+//! Coefficient-preserving baseline JPEG optimizer.
+//!
+//! Supported: SOF0 (8-bit baseline sequential DCT, Huffman), one scan holding
+//! every component (1 or 3 components, any legal sampling factors), optional
+//! DRI/RST restart intervals. Only DHT segments and the entropy-coded data are
+//! rewritten; every other segment is copied byte-for-byte in order. The
+//! quantized DCT coefficients are re-encoded unchanged with per-image optimal
+//! Huffman tables (T.81 Annex K.2), then verified block-by-block.
+pub(crate) mod entropy;
+
+use crate::photo_opt::OptError;
+use entropy::{category, extend, Decoder, Encoder, Reader, Table, Writer};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Component { pub id: u8, pub h: u8, pub v: u8, pub tq: u8, pub td: u8, pub ta: u8 }
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Segment { pub marker: u8, pub start: usize, pub end: usize }
+
+pub(crate) struct Parsed {
+    pub width: u16,
+    pub height: u16,
+    pub comps: Vec<Component>,
+    /// Segments between SOI and SOS, in file order (DHT included).
+    pub segments: Vec<Segment>,
+    pub sos: Segment,
+    pub scan: (usize, usize),
+    pub dc: [Option<Table>; 4],
+    pub ac: [Option<Table>; 4],
+    pub restart: u16,
+}
+impl Parsed {
+    pub fn sampling(&self) -> String {
+        if self.comps.len() == 1 { return "grayscale".into(); }
+        let c = &self.comps;
+        if c.iter().all(|x| x.h == c[0].h && x.v == c[0].v) { return "4:4:4".into(); }
+        if c[0].h == 2 && c[0].v == 2 && c[1..].iter().all(|x| x.h == 1 && x.v == 1) { return "4:2:0".into(); }
+        if c[0].h == 2 && c[0].v == 1 && c[1..].iter().all(|x| x.h == 1 && x.v == 1) { return "4:2:2".into(); }
+        c.iter().map(|x| format!("{}x{}", x.h, x.v)).collect::<Vec<_>>().join(",")
+    }
+}
+
+fn bad(msg: impl Into<String>) -> OptError { OptError::Corrupt(format!("JPEG: {}", msg.into())) }
+fn unsupported(msg: impl Into<String>) -> OptError { OptError::Unsupported(msg.into()) }
+
+fn be16(b: &[u8], p: usize) -> Result<usize, OptError> {
+    Ok(usize::from(u16::from_be_bytes([*b.get(p).ok_or_else(|| bad("truncated"))?, *b.get(p + 1).ok_or_else(|| bad("truncated"))?])))
+}
+
+fn parse_dht(payload: &[u8], dc: &mut [Option<Table>; 4], ac: &mut [Option<Table>; 4]) -> Result<(), OptError> {
+    let mut p = 0;
+    while p < payload.len() {
+        let tc = payload[p] >> 4;
+        let th = usize::from(payload[p] & 15);
+        if tc > 1 || th > 3 { return Err(bad("invalid DHT class or id")); }
+        let counts: [u8; 16] = payload.get(p + 1..p + 17).ok_or_else(|| bad("truncated DHT"))?.try_into().map_err(|_| bad("DHT"))?;
+        let n: usize = counts.iter().map(|&c| usize::from(c)).sum();
+        let values = payload.get(p + 17..p + 17 + n).ok_or_else(|| bad("truncated DHT"))?.to_vec();
+        let t = Table { counts, values };
+        Decoder::new(&t)?;
+        if tc == 0 { dc[th] = Some(t); } else { ac[th] = Some(t); }
+        p += 17 + n;
+    }
+    Ok(())
+}
+
+/// Parse the container. Returns `Unsupported` for valid JPEG features outside
+/// the supported subset and `Corrupt` for malformed structure.
+pub(crate) fn parse(b: &[u8]) -> Result<Parsed, OptError> {
+    if b.get(..2) != Some(&[0xff, 0xd8][..]) { return Err(bad("missing SOI")); }
+    let mut p = 2usize;
+    let mut segments = Vec::new();
+    let (mut dc, mut ac): ([Option<Table>; 4], [Option<Table>; 4]) = Default::default();
+    let mut qt = [false; 4];
+    let mut frame: Option<(u16, u16, Vec<Component>)> = None;
+    let mut restart = 0u16;
+    loop {
+        if segments.len() > 4096 { return Err(unsupported("more than 4096 JPEG header segments")); }
+        if b.get(p) != Some(&0xff) { return Err(bad("expected a marker")); }
+        let marker = *b.get(p + 1).ok_or_else(|| bad("truncated marker"))?;
+        if marker == 0xff { return Err(unsupported("JPEG fill bytes between header segments")); }
+        match marker {
+            0xd8 | 0xd9 | 0x01 | 0xd0..=0xd7 | 0x00 => return Err(bad(format!("unexpected marker {marker:#04x} before the scan"))),
+            _ => {}
+        }
+        let len = be16(b, p + 2)?;
+        if len < 2 { return Err(bad("segment length below 2")); }
+        let end = p.checked_add(2 + len).ok_or_else(|| bad("segment overflow"))?;
+        let payload = b.get(p + 4..end).ok_or_else(|| bad("truncated segment"))?;
+        let seg = Segment { marker, start: p, end };
+        match marker {
+            0xc0 => {
+                if frame.is_some() { return Err(bad("multiple frames")); }
+                if payload.len() < 6 { return Err(bad("short SOF")); }
+                if payload[0] != 8 { return Err(unsupported("JPEG sample precision other than 8 bits")); }
+                let height = be16(payload, 1)? as u16;
+                let width = be16(payload, 3)? as u16;
+                let nf = usize::from(payload[5]);
+                if payload.len() != 6 + 3 * nf { return Err(bad("SOF length")); }
+                if height == 0 { return Err(unsupported("JPEG height defined by DNL")); }
+                if width == 0 { return Err(bad("zero width")); }
+                if nf != 1 && nf != 3 { return Err(unsupported(format!("JPEG with {nf} components (CMYK/YCCK or other layouts)"))); }
+                let mut comps = Vec::new();
+                for i in 0..nf {
+                    let c = &payload[6 + 3 * i..9 + 3 * i];
+                    let (h, v) = (c[1] >> 4, c[1] & 15);
+                    if !(1..=4).contains(&h) || !(1..=4).contains(&v) || c[2] > 3 { return Err(bad("invalid component sampling or table")); }
+                    if comps.iter().any(|x: &Component| x.id == c[0]) { return Err(bad("duplicate component id")); }
+                    comps.push(Component { id: c[0], h, v, tq: c[2], td: 0, ta: 0 });
+                }
+                if nf > 1 && comps.iter().map(|c| u32::from(c.h) * u32::from(c.v)).sum::<u32>() > 10 { return Err(bad("more than 10 blocks per MCU")); }
+                frame = Some((width, height, comps));
+            }
+            0xc1..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return Err(unsupported("progressive, extended, lossless, hierarchical or arithmetic JPEG")),
+            0xcc => return Err(unsupported("arithmetic-coded JPEG (DAC)")),
+            0xc8 | 0xf0..=0xfd | 0x02..=0xbf => return Err(unsupported(format!("reserved JPEG marker {marker:#04x}"))),
+            0xc4 => parse_dht(payload, &mut dc, &mut ac)?,
+            0xdb => {
+                let mut q = 0;
+                while q < payload.len() {
+                    let (pq, tq) = (payload[q] >> 4, usize::from(payload[q] & 15));
+                    if pq != 0 { return Err(unsupported("16-bit JPEG quantization tables")); }
+                    if tq > 3 || q + 65 > payload.len() { return Err(bad("invalid DQT")); }
+                    qt[tq] = true;
+                    q += 65;
+                }
+            }
+            0xdd => {
+                if payload.len() != 2 { return Err(bad("DRI length")); }
+                restart = be16(payload, 0)? as u16;
+            }
+            0xdc => return Err(unsupported("DNL marker")),
+            0xde | 0xdf => return Err(unsupported("hierarchical JPEG")),
+            0xda => {
+                let (width, height, mut comps) = frame.take().ok_or_else(|| bad("SOS before SOF"))?;
+                let ns = usize::from(*payload.first().ok_or_else(|| bad("short SOS"))?);
+                if payload.len() != 4 + 2 * ns { return Err(bad("SOS length")); }
+                if ns != comps.len() { return Err(unsupported("JPEG with several scans (non-interleaved components)")); }
+                for i in 0..ns {
+                    let (cs, t) = (payload[1 + 2 * i], payload[2 + 2 * i]);
+                    let c = comps.get_mut(i).ok_or_else(|| bad("SOS component"))?;
+                    if c.id != cs { return Err(bad("scan component order differs from frame")); }
+                    c.td = t >> 4;
+                    c.ta = t & 15;
+                    if c.td > 3 || c.ta > 3 { return Err(bad("invalid scan table selector")); }
+                    if dc[usize::from(c.td)].is_none() || ac[usize::from(c.ta)].is_none() { return Err(bad("scan uses an undefined Huffman table")); }
+                    if !qt[usize::from(c.tq)] { return Err(bad("frame uses an undefined quantization table")); }
+                }
+                let s = &payload[1 + 2 * ns..];
+                if s != [0, 63, 0] { return Err(bad("baseline scan must have Ss=0, Se=63, Ah=Al=0")); }
+                // Find the end of entropy data: the first marker that is not RSTn.
+                let start = end;
+                let mut q = start;
+                let scan_end = loop {
+                    let rel = b.get(q..).ok_or_else(|| bad("scan"))?.iter().position(|&x| x == 0xff).ok_or_else(|| bad("missing EOI"))?;
+                    q += rel;
+                    let mut m = q + 1;
+                    while b.get(m) == Some(&0xff) { m += 1; }
+                    match b.get(m) {
+                        None => return Err(bad("missing EOI")),
+                        Some(0x00) | Some(0xd0..=0xd7) => { q = m + 1; }
+                        Some(_) => break (q, m),
+                    }
+                };
+                let (data_end, marker_at) = scan_end;
+                if b[marker_at] != 0xd9 { return Err(unsupported("JPEG content after the first scan (multiple scans or DNL)")); }
+                if marker_at + 1 != b.len() { return Err(unsupported("data after the JPEG end-of-image marker")); }
+                return Ok(Parsed { width, height, comps, segments, sos: seg, scan: (start, data_end), dc, ac, restart });
+            }
+            _ => {} // APPn, COM, DHT/DQT handled above
+        }
+        segments.push(seg);
+        p = end;
+    }
+}
+
+struct Geometry { mcux: usize, mcuy: usize, blocks: Vec<(usize, usize, usize)> }
+fn geometry(p: &Parsed) -> Geometry {
+    let (w, h) = (usize::from(p.width), usize::from(p.height));
+    if p.comps.len() == 1 {
+        // Non-interleaved: one block per MCU regardless of sampling factors.
+        return Geometry { mcux: w.div_ceil(8), mcuy: h.div_ceil(8), blocks: vec![(0, 0, 0)] };
+    }
+    let hmax = usize::from(p.comps.iter().map(|c| c.h).max().unwrap_or(1));
+    let vmax = usize::from(p.comps.iter().map(|c| c.v).max().unwrap_or(1));
+    let mut blocks = Vec::new();
+    for (ci, c) in p.comps.iter().enumerate() {
+        for y in 0..usize::from(c.v) { for x in 0..usize::from(c.h) { blocks.push((ci, x, y)); } }
+    }
+    Geometry { mcux: w.div_ceil(8 * hmax), mcuy: h.div_ceil(8 * vmax), blocks }
+}
+
+/// Streaming block decoder: yields the component index and the 64 quantized
+/// coefficients (zigzag order) of each coded block, in coding order.
+pub(crate) struct Scan<'a> {
+    r: Reader<'a>, dc: Vec<Decoder>, ac: Vec<Decoder>, pred: Vec<i32>, blocks: Vec<usize>,
+    total: usize, interval: usize, rst: u8, m: usize, bi: usize, len: usize,
+}
+impl<'a> Scan<'a> {
+    pub fn new(b: &'a [u8], p: &Parsed) -> Result<Self, OptError> {
+        let g = geometry(p);
+        let dc = p.comps.iter().map(|c| Decoder::new(p.dc[usize::from(c.td)].as_ref().expect("checked in parse"))).collect::<Result<_, _>>()?;
+        let ac = p.comps.iter().map(|c| Decoder::new(p.ac[usize::from(c.ta)].as_ref().expect("checked in parse"))).collect::<Result<_, _>>()?;
+        let data = &b[p.scan.0..p.scan.1];
+        Ok(Self { r: Reader::new(data), dc, ac, pred: vec![0; p.comps.len()], blocks: g.blocks.iter().map(|x| x.0).collect(),
+            total: g.mcux * g.mcuy, interval: usize::from(p.restart), rst: 0, m: 0, bi: 0, len: data.len() })
+    }
+    /// Next block, or `None` after the last block (with end-of-scan checks done).
+    pub fn next_block(&mut self, coef: &mut [i16; 64]) -> Result<Option<usize>, OptError> {
+        if self.bi == self.blocks.len() { self.bi = 0; self.m += 1; }
+        if self.m == self.total {
+            if self.r.finish_interval()? != Some(0xd9) { return Err(bad("entropy data does not end at EOI")); }
+            if self.r.position() != self.len { return Err(OptError::Unsupported("JPEG bytes between the scan and EOI".into())); }
+            self.m += 1;
+            return Ok(None);
+        }
+        if self.m > self.total { return Ok(None); }
+        if self.bi == 0 && self.interval > 0 && self.m > 0 && self.m % self.interval == 0 {
+            match self.r.finish_interval()? {
+                Some(x) if x == 0xd0 + self.rst => { self.r.skip_marker(); self.rst = (self.rst + 1) & 7; self.pred.fill(0); }
+                _ => return Err(bad("missing or out-of-order restart marker")),
+            }
+        }
+        let ci = self.blocks[self.bi];
+        self.bi += 1;
+        let r = &mut self.r;
+        coef.fill(0);
+        let s = u32::from(self.dc[ci].decode(r)?);
+        if s > 11 { return Err(bad("DC category above 11")); }
+        let diff = extend(r.get(s)?, s);
+        let dcv = self.pred[ci] + diff;
+        if !(-2048..=2047).contains(&dcv) { return Err(bad("DC coefficient out of range")); }
+        self.pred[ci] = dcv;
+        coef[0] = dcv as i16;
+        let mut k = 1usize;
+        while k < 64 {
+            let rs = self.ac[ci].decode(r)?;
+            let (run, size) = (usize::from(rs >> 4), u32::from(rs & 15));
+            if size == 0 {
+                if run == 15 { k += 16; if k > 64 { return Err(bad("ZRL past the end of a block")); } continue; }
+                if run == 0 { break; }
+                return Err(bad("invalid AC symbol"));
+            }
+            if size > 10 { return Err(bad("AC category above 10")); }
+            k += run;
+            if k > 63 { return Err(bad("AC run past the end of a block")); }
+            coef[k] = extend(r.get(size)?, size) as i16;
+            k += 1;
+        }
+        Ok(Some(ci))
+    }
+}
+
+fn walk_scan(b: &[u8], p: &Parsed, mut visit: impl FnMut(usize, &[i16; 64]) -> Result<(), OptError>) -> Result<(), OptError> {
+    let mut s = Scan::new(b, p)?;
+    let mut coef = [0i16; 64];
+    while let Some(ci) = s.next_block(&mut coef)? { visit(ci, &coef)?; }
+    Ok(())
+}
+
+fn symbols(coef: &[i16; 64], pred: i32, mut emit: impl FnMut(bool, u8, u32, u32)) {
+    let diff = i32::from(coef[0]) - pred;
+    let s = category(diff);
+    let bits = if diff < 0 { (diff - 1) as u32 } else { diff as u32 };
+    emit(true, s as u8, bits, s);
+    let mut run = 0u8;
+    for &v in &coef[1..] {
+        if v == 0 { run += 1; continue; }
+        while run > 15 { emit(false, 0xf0, 0, 0); run -= 16; }
+        let v = i32::from(v);
+        let s = category(v);
+        let bits = if v < 0 { (v - 1) as u32 } else { v as u32 };
+        emit(false, (run << 4) | s as u8, bits, s);
+        run = 0;
+    }
+    if run > 0 { emit(false, 0x00, 0, 0); }
+}
+
+pub(crate) struct JpegOptimized { pub bytes: Vec<u8>, pub components: usize, pub sampling: String, pub restart: u16 }
+
+/// Re-encode with optimal Huffman tables. Returns `NoGain` when the result is
+/// not strictly smaller.
+pub(crate) fn optimize(b: &[u8]) -> Result<JpegOptimized, OptError> {
+    let p = parse(b)?;
+    let nc = p.comps.len();
+    // Pass 1: symbol frequencies per table id, honoring restart predictor resets.
+    let mut fdc = [[0u32; 256]; 4];
+    let mut fac = [[0u32; 256]; 4];
+    let mut pred = vec![0i32; nc];
+    let g = geometry(&p);
+    let per_mcu = g.blocks.len();
+    let interval = usize::from(p.restart) * per_mcu;
+    let mut n = 0usize;
+    walk_scan(b, &p, |ci, coef| {
+        if interval > 0 && n > 0 && n % interval == 0 { pred.fill(0); }
+        n += 1;
+        let c = p.comps[ci];
+        symbols(coef, pred[ci], |is_dc, sym, _, _| {
+            if is_dc { fdc[usize::from(c.td)][usize::from(sym)] += 1 } else { fac[usize::from(c.ta)][usize::from(sym)] += 1 }
+        });
+        pred[ci] = i32::from(coef[0]);
+        Ok(())
+    })?;
+    let used_dc: Vec<u8> = { let mut v: Vec<u8> = p.comps.iter().map(|c| c.td).collect(); v.sort_unstable(); v.dedup(); v };
+    let used_ac: Vec<u8> = { let mut v: Vec<u8> = p.comps.iter().map(|c| c.ta).collect(); v.sort_unstable(); v.dedup(); v };
+    let mut dht = Vec::new();
+    let mut tdc: [Option<Table>; 4] = Default::default();
+    let mut tac: [Option<Table>; 4] = Default::default();
+    for (class, used, freq, store) in [(0u8, &used_dc, &fdc, &mut tdc), (1u8, &used_ac, &fac, &mut tac)] {
+        for &id in used.iter() {
+            let t = entropy::optimal_table(&freq[usize::from(id)]);
+            dht.push((class << 4) | id);
+            dht.extend_from_slice(&t.counts);
+            dht.extend_from_slice(&t.values);
+            store[usize::from(id)] = Some(t);
+        }
+    }
+    let enc_dc: Vec<Encoder> = p.comps.iter().map(|c| Encoder::new(tdc[usize::from(c.td)].as_ref().expect("built"))).collect::<Result<_, _>>()?;
+    let enc_ac: Vec<Encoder> = p.comps.iter().map(|c| Encoder::new(tac[usize::from(c.ta)].as_ref().expect("built"))).collect::<Result<_, _>>()?;
+    // Pass 2: write the scan.
+    let mut w = Writer::new(p.scan.1 - p.scan.0);
+    pred.fill(0);
+    let (mut n, mut rst) = (0usize, 0u8);
+    let mut err = None;
+    walk_scan(b, &p, |ci, coef| {
+        if interval > 0 && n > 0 && n % interval == 0 { pred.fill(0); w.marker(0xd0 + rst); rst = (rst + 1) & 7; }
+        n += 1;
+        symbols(coef, pred[ci], |is_dc, sym, bits, size| {
+            let r = if is_dc { enc_dc[ci].put(&mut w, sym) } else { enc_ac[ci].put(&mut w, sym) };
+            if let Err(e) = r { err.get_or_insert(e); }
+            w.put(bits, size);
+        });
+        pred[ci] = i32::from(coef[0]);
+        Ok(())
+    })?;
+    if let Some(e) = err { return Err(e); }
+    w.pad();
+    let scan = w.out;
+    let mut out = Vec::with_capacity(b.len());
+    out.extend_from_slice(&[0xff, 0xd8]);
+    for s in &p.segments { if s.marker != 0xc4 { out.extend_from_slice(&b[s.start..s.end]); } }
+    let dht_len = dht.len() + 2;
+    if dht_len > 0xffff { return Err(OptError::Verify("DHT too large".into())); }
+    out.extend_from_slice(&[0xff, 0xc4]);
+    out.extend_from_slice(&(dht_len as u16).to_be_bytes());
+    out.extend_from_slice(&dht);
+    out.extend_from_slice(&b[p.sos.start..p.sos.end]);
+    out.extend_from_slice(&scan);
+    out.extend_from_slice(&[0xff, 0xd9]);
+    if out.len() >= b.len() { return Err(OptError::NoGain); }
+    verify_coefficients(b, &out)?;
+    Ok(JpegOptimized { bytes: out, components: nc, sampling: p.sampling(), restart: p.restart })
+}
+
+/// Re-parse both files and prove: same non-DHT segments in the same order,
+/// same SOS, and identical quantized coefficients for every coded block.
+pub(crate) fn verify_coefficients(a: &[u8], b: &[u8]) -> Result<(), OptError> {
+    let pa = parse(a).map_err(|e| OptError::Verify(format!("original: {e}")))?;
+    let pb = parse(b).map_err(|e| OptError::Verify(format!("candidate does not parse: {e}")))?;
+    let keep = |p: &Parsed, x: &[u8]| -> Vec<Vec<u8>> { p.segments.iter().filter(|s| s.marker != 0xc4).map(|s| x[s.start..s.end].to_vec()).collect() };
+    if keep(&pa, a) != keep(&pb, b) { return Err(OptError::Verify("JPEG segments differ".into())); }
+    if a[pa.sos.start..pa.sos.end] != b[pb.sos.start..pb.sos.end] || pa.comps != pb.comps || pa.restart != pb.restart {
+        return Err(OptError::Verify("JPEG frame or scan header differs".into()));
+    }
+    // Lockstep: O(1) memory regardless of image size.
+    let mut sa = Scan::new(a, &pa)?;
+    let mut sb = Scan::new(b, &pb).map_err(|e| OptError::Verify(format!("candidate scan: {e}")))?;
+    let (mut ca, mut cb) = ([0i16; 64], [0i16; 64]);
+    loop {
+        let x = sa.next_block(&mut ca)?;
+        let y = sb.next_block(&mut cb).map_err(|e| OptError::Verify(format!("candidate scan: {e}")))?;
+        match (x, y) {
+            (None, None) => return Ok(()),
+            (Some(i), Some(j)) if i == j && ca == cb => {}
+            _ => return Err(OptError::Verify("quantized coefficients differ".into())),
+        }
+    }
+}
+
+/// Classify an APPn/COM segment. `Ok(kind)` for known semantics that do not
+/// depend on scan byte offsets; `Err(description)` otherwise.
+pub(crate) fn classify(marker: u8, payload: &[u8]) -> Result<&'static str, String> {
+    Ok(match marker {
+        0xe0 if payload.starts_with(b"JFIF\0") || payload.starts_with(b"JFXX\0") => "JFIF",
+        0xe1 if payload.starts_with(b"Exif\0\0") => "EXIF",
+        0xe1 if payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0") => "XMP",
+        0xe1 if payload.starts_with(b"http://ns.adobe.com/xmp/extension/\0") => "Extended XMP",
+        0xe2 if payload.starts_with(b"ICC_PROFILE\0") => "ICC",
+        0xe2 if payload.starts_with(b"MPF\0") => return Err("multi-picture JPEG (MPF) with offset-dependent auxiliary images".into()),
+        0xe2 if payload.starts_with(b"urn:iso:std:iso:ts:21496:-1\0") => return Err("ISO 21496-1 gain-map JPEG".into()),
+        0xeb => return Err("JUMBF/content-credential data (APP11) whose signatures cover the image bytes".into()),
+        0xed if payload.starts_with(b"Photoshop 3.0\0") => "IPTC/Photoshop",
+        0xee if payload.starts_with(b"Adobe") => "Adobe",
+        0xfe => "COM",
+        m => return Err(format!("unrecognized JPEG application segment APP{} ({})", m.wrapping_sub(0xe0), String::from_utf8_lossy(&payload[..payload.len().min(12)]).trim_matches('\0'))),
+    })
+}
+
+/// Container-level walk of a JPEG of any coding process (baseline,
+/// progressive, multi-scan): every segment and entropy-coded segment must be
+/// complete and the file must end exactly at EOI. Used before any automatic
+/// re-encode, so that appended content (motion photos, trailers) is never
+/// silently discarded. Returns every APPn/COM segment in the file (marker,
+/// payload, found after the first scan), including segments between the
+/// scans of progressive JPEGs.
+pub(crate) fn container_check(b: &[u8]) -> Result<Vec<(u8, &[u8], bool)>, OptError> {
+    if b.get(..2) != Some(&[0xff, 0xd8][..]) { return Err(bad("missing SOI")); }
+    let mut p = 2usize;
+    let mut segments = Vec::new();
+    let mut after_scan = false;
+    loop {
+        if b.get(p) != Some(&0xff) { return Err(bad("expected a marker")); }
+        while b.get(p + 1) == Some(&0xff) { p += 1; }
+        let m = *b.get(p + 1).ok_or_else(|| bad("truncated marker"))?;
+        match m {
+            0xd9 => {
+                if p + 2 != b.len() { return Err(unsupported("data after the JPEG end-of-image marker (for example motion-photo or appended content)")); }
+                return Ok(segments);
+            }
+            0xd8 => return Err(bad("nested SOI")),
+            0x00 => return Err(bad("stuffed byte outside entropy data")),
+            0x01 | 0xd0..=0xd7 => { p += 2; }
+            _ => {
+                let len = usize::from(u16::from_be_bytes([*b.get(p + 2).ok_or_else(|| bad("truncated segment"))?, *b.get(p + 3).ok_or_else(|| bad("truncated segment"))?]));
+                if len < 2 { return Err(bad("segment length")); }
+                let end = p + 2 + len;
+                if end > b.len() { return Err(bad("truncated segment")); }
+                if (0xe0..=0xef).contains(&m) || m == 0xfe { segments.push((m, &b[p + 4..end], after_scan)); }
+                p = end;
+                if m == 0xda {
+                    after_scan = true;
+                    // Skip entropy-coded data up to the next non-RST marker.
+                    loop {
+                        let rel = b.get(p..).unwrap_or(&[]).iter().position(|&x| x == 0xff).ok_or_else(|| bad("missing EOI"))?;
+                        let mut n = p + rel + 1;
+                        while b.get(n) == Some(&0xff) { n += 1; }
+                        match b.get(n) {
+                            None => return Err(bad("missing EOI")),
+                            Some(0x00) | Some(0xd0..=0xd7) => p = n + 1,
+                            Some(_) => { p = n - 1; break; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// APPn/COM segments before the first scan, found by walking real marker
+/// boundaries; works for any SOF type. `None` if the header is malformed.
+pub(crate) fn header_metadata(b: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    if b.get(..2)? != [0xff, 0xd8] { return None; }
+    let mut p = 2usize;
+    let mut out = Vec::new();
+    for _ in 0..4096 {
+        if *b.get(p)? != 0xff { return None; }
+        while b.get(p + 1) == Some(&0xff) { p += 1; }
+        let m = *b.get(p + 1)?;
+        if m == 0xda || m == 0xd9 { return Some(out); }
+        let len = usize::from(u16::from_be_bytes([*b.get(p + 2)?, *b.get(p + 3)?]));
+        if len < 2 { return None; }
+        let payload = b.get(p + 4..p + 2 + len)?;
+        if (0xe0..=0xef).contains(&m) || m == 0xfe { out.push((m, payload)); }
+        p += 2 + len;
+    }
+    None
+}
+
+/// Strict exact route: every segment must have known semantics that do not
+/// depend on scan byte offsets, and no auxiliary images may be present.
+pub(crate) fn check_exact_metadata(b: &[u8], p: &Parsed) -> Result<Vec<String>, OptError> {
+    let mut kinds: Vec<String> = Vec::new();
+    for s in &p.segments {
+        if !((0xe0..=0xef).contains(&s.marker) || s.marker == 0xfe) { continue; }
+        let kind = classify(s.marker, &b[s.start + 4..s.end]).map_err(OptError::Unsupported)?;
+        if kinds.last().map(String::as_str) != Some(kind) { kinds.push(kind.to_string()); }
+    }
+    let aux = crate::gainmap::jpeg_aux(b);
+    if aux.gain_map || aux.multi_picture || aux.iso_gain_map {
+        return Err(unsupported("JPEG gain map or auxiliary images"));
+    }
+    Ok(kinds)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use image::codecs::jpeg::JpegEncoder;
+    use image::ExtendedColorType;
+
+    pub(crate) fn sample_rgb(w: u32, h: u32) -> Vec<u8> {
+        (0..w * h).flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            [((x * 7 + y * 3) % 256) as u8, ((x * x / 5 + y) % 256) as u8, (((x ^ y) * 5) % 256) as u8]
+        }).collect()
+    }
+    pub(crate) fn encode(w: u32, h: u32, q: u8, gray: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let px = sample_rgb(w, h);
+        if gray {
+            let g: Vec<u8> = px.chunks(3).map(|c| c[1]).collect();
+            JpegEncoder::new_with_quality(&mut out, q).encode(&g, w, h, ExtendedColorType::L8).unwrap();
+        } else {
+            JpegEncoder::new_with_quality(&mut out, q).encode(&px, w, h, ExtendedColorType::Rgb8).unwrap();
+        }
+        out
+    }
+    fn pixels(b: &[u8]) -> Vec<u8> { image::load_from_memory(b).unwrap().into_bytes() }
+
+    #[test]
+    fn standard_table_jpegs_shrink_with_identical_coefficients_and_pixels() {
+        for &(w, h, q, gray) in &[(64u32, 48u32, 90u8, false), (33, 17, 75, false), (1, 1, 50, false), (57, 41, 95, true), (8, 8, 100, false)] {
+            let src = encode(w, h, q, gray);
+            match optimize(&src) {
+                Ok(o) => {
+                    assert!(o.bytes.len() < src.len());
+                    verify_coefficients(&src, &o.bytes).unwrap();
+                    assert_eq!(pixels(&src), pixels(&o.bytes), "{w}x{h} q{q}");
+                }
+                Err(OptError::NoGain) => assert!(w * h <= 64, "tiny images may not gain"),
+                Err(e) => panic!("{w}x{h}: {e:?}"),
+            }
+        }
+    }
+
+    /// Rebuild `src` with a different sampling layout by splicing: decode with
+    /// our walker and write a new frame. Used to exercise 4:2:0 and restarts.
+    pub(crate) fn rewrite_with_restart(src: &[u8], interval: u16) -> Vec<u8> {
+        let p = parse(src).unwrap();
+        let g = geometry(&p);
+        let mut out = vec![0xff, 0xd8];
+        for s in &p.segments { out.extend_from_slice(&src[s.start..s.end]); }
+        out.extend_from_slice(&[0xff, 0xdd, 0, 4]);
+        out.extend_from_slice(&interval.to_be_bytes());
+        out.extend_from_slice(&src[p.sos.start..p.sos.end]);
+        let enc_dc: Vec<Encoder> = p.comps.iter().map(|c| Encoder::new(p.dc[usize::from(c.td)].as_ref().unwrap()).unwrap()).collect();
+        let enc_ac: Vec<Encoder> = p.comps.iter().map(|c| Encoder::new(p.ac[usize::from(c.ta)].as_ref().unwrap()).unwrap()).collect();
+        let mut w = Writer::new(1024);
+        let mut pred = vec![0i32; p.comps.len()];
+        let per = g.blocks.len() * usize::from(interval);
+        let (mut n, mut rst) = (0usize, 0u8);
+        walk_scan(src, &p, |ci, c| {
+            if n > 0 && n % per == 0 { pred.fill(0); w.marker(0xd0 + rst); rst = (rst + 1) & 7; }
+            n += 1;
+            symbols(c, pred[ci], |dc, sym, bits, size| { if dc { enc_dc[ci].put(&mut w, sym).unwrap() } else { enc_ac[ci].put(&mut w, sym).unwrap() }; w.put(bits, size); });
+            pred[ci] = i32::from(c[0]);
+            Ok(())
+        }).unwrap();
+        w.pad();
+        out.extend_from_slice(&w.out);
+        out.extend_from_slice(&[0xff, 0xd9]);
+        out
+    }
+
+    #[test]
+    fn restart_intervals_are_supported_and_preserved() {
+        let src = encode(80, 56, 85, false);
+        let with_rst = rewrite_with_restart(&src, 3);
+        assert_eq!(pixels(&src), pixels(&with_rst), "independent decoder accepts our restart stream");
+        let o = optimize(&with_rst).unwrap();
+        assert_eq!(o.restart, 3);
+        assert_eq!(pixels(&with_rst), pixels(&o.bytes));
+        // Damaged restart sequence: swap RST0 for RST5.
+        let mut bad = with_rst.clone();
+        let pos = bad.windows(2).position(|x| x == [0xff, 0xd0]).unwrap();
+        bad[pos + 1] = 0xd5;
+        assert!(matches!(optimize(&bad), Err(OptError::Corrupt(_))));
+    }
+
+    #[test]
+    fn refuses_unsupported_and_malformed() {
+        let src = encode(32, 32, 80, false);
+        // Progressive marker.
+        let mut prog = src.clone();
+        let sof = prog.windows(2).position(|x| x == [0xff, 0xc0]).unwrap();
+        prog[sof + 1] = 0xc2;
+        assert!(matches!(parse(&prog), Err(OptError::Unsupported(_))));
+        // Trailing data after EOI.
+        let mut trailing = src.clone(); trailing.extend_from_slice(b"MOTION");
+        assert!(matches!(parse(&trailing), Err(OptError::Unsupported(_))));
+        // Truncated scan.
+        assert!(optimize(&src[..src.len() - 40]).is_err());
+        // Garbage.
+        assert!(parse(b"\xff\xd8\xff").is_err());
+        // Unknown APP segment is refused for the strict route.
+        let mut app = src[..2].to_vec();
+        app.extend_from_slice(&[0xff, 0xe9, 0, 6, b'a', b'b', b'c', b'd']);
+        app.extend_from_slice(&src[2..]);
+        let p = parse(&app).unwrap();
+        assert!(matches!(check_exact_metadata(&app, &p), Err(OptError::Unsupported(_))));
+        // MPF refused.
+        let mut mpf = src[..2].to_vec();
+        mpf.extend_from_slice(&[0xff, 0xe2, 0, 6, b'M', b'P', b'F', 0]);
+        mpf.extend_from_slice(&src[2..]);
+        let p = parse(&mpf).unwrap();
+        assert!(check_exact_metadata(&mpf, &p).is_err());
+    }
+
+    #[test]
+    fn verifier_detects_coefficient_tampering() {
+        let src = encode(48, 48, 85, false);
+        let o = optimize(&src).unwrap().bytes;
+        let p = parse(&o).unwrap();
+        // Flip a bit early in the entropy data; either the scan fails to decode
+        // or coefficients change -> both must be rejected.
+        let mut t = o.clone();
+        let at = p.scan.0 + 3;
+        t[at] = if t[at] == 0x00 { 0x01 } else { t[at] ^ 0x10 };
+        if t[at] == 0xff { t[at] = 0xfe; }
+        assert!(verify_coefficients(&src, &t).is_err());
+    }
+
+    #[test]
+    fn exif_and_comment_segments_are_copied_verbatim() {
+        let src = encode(40, 40, 90, false);
+        let mut with = src[..2].to_vec();
+        let exif = b"Exif\0\0II*\0\x08\0\0\0\0\0\0\0\0\0";
+        with.extend_from_slice(&[0xff, 0xe1]); with.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes()); with.extend_from_slice(exif);
+        with.extend_from_slice(&[0xff, 0xfe, 0, 7, b'h', b'e', b'l', b'l', b'o']);
+        with.extend_from_slice(&src[2..]);
+        let p = parse(&with).unwrap();
+        assert_eq!(check_exact_metadata(&with, &p).unwrap(), ["EXIF", "COM", "JFIF"]);
+        let o = optimize(&with).unwrap();
+        let q = parse(&o.bytes).unwrap();
+        let segs = |p: &Parsed, b: &[u8]| -> Vec<Vec<u8>> { p.segments.iter().filter(|s| s.marker != 0xc4).map(|s| b[s.start..s.end].to_vec()).collect() };
+        assert_eq!(segs(&p, &with), segs(&q, &o.bytes));
+    }
+}
