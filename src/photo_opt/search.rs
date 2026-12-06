@@ -1,5 +1,20 @@
-//! Deterministic, bounded JPEG quality search. The selected quality is a
-//! floor; the search only moves upward when a fidelity guard fails.
+//! Deterministic, bounded JPEG quality search for the smallest candidate that
+//! passes every fidelity guard.
+//!
+//! Two modes, chosen by the `jpegSearch` setting:
+//! * `floor` — the selected quality is a minimum. It is tried first; only if
+//!   it fails a guard does the search move up (and then bisects back down
+//!   towards the lowest passing quality instead of jumping straight to 100).
+//! * `adaptive` — the selected quality is only the starting estimate. The
+//!   search moves down when it passes and up when it fails, bisecting towards
+//!   the lowest passing quality, never below the fidelity policy's floor.
+//!
+//! Both modes share one planner (`next`): `floor` is simply `adaptive` with
+//! the search floor equal to the selected quality. Among all passing
+//! candidates the smallest file is kept. Guard pass/fail is assumed to be
+//! roughly monotonic in quality for efficiency only: every accepted candidate
+//! has itself passed every guard, so a non-monotonic image can cost trials but
+//! never fidelity.
 //!
 //! The existing pure-Rust pixel encoder (`image::codecs::jpeg::JpegEncoder`)
 //! is used as a compatibility primitive. Each candidate is decoded by the
@@ -22,19 +37,57 @@ pub(crate) struct SearchOutcome {
     pub thresholds: quality::Thresholds,
     pub trials: Vec<QualityTrial>,
     pub entropy_optimized: bool,
+    pub policy_version: &'static str,
+    pub mode: Mode,
 }
 
-/// Search values for the selected quality `q`, which is a floor: the search
-/// never goes below it. Higher values (ascending) are tried only when `q`
-/// fails a guard; the first passing value is used. q=100 tries only 100.
-pub(crate) fn schedule(q: u8) -> Vec<u8> {
-    let q = q.clamp(1, 100);
-    let mut upper: Vec<u8> = Vec::new();
-    for v in [q.saturating_add(3), q.saturating_add(7), 100] {
-        let v = v.min(100);
-        if v > q && !upper.contains(&v) { upper.push(v); }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode { Floor, Adaptive }
+impl Mode {
+    pub fn parse(s: &str) -> Option<Mode> { match s { "floor" => Some(Mode::Floor), "adaptive" => Some(Mode::Adaptive), _ => None } }
+    pub fn code(self) -> &'static str { match self { Mode::Floor => "floor", Mode::Adaptive => "adaptive" } }
+}
+
+/// Search bounds: never below `floor`, first trial `start`, at most `cap` trials.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Plan { pub floor: u8, pub start: u8, pub cap: usize }
+impl Plan {
+    pub fn new(mode: Mode, selected: u8, fidelity: quality::Fidelity, cap: usize) -> Plan {
+        let selected = selected.clamp(1, 100);
+        match mode {
+            Mode::Floor => Plan { floor: selected, start: selected, cap },
+            Mode::Adaptive => {
+                let floor = fidelity.search_floor().min(selected);
+                Plan { floor, start: selected, cap }
+            }
+        }
     }
-    upper
+}
+
+/// Next quality to try after `tried` (quality, passed), or `None` when the
+/// lowest passing quality is pinned down or the trial cap is reached.
+/// Pure and deterministic; never proposes a quality twice or one below the floor.
+pub(crate) fn next(plan: &Plan, tried: &[(u8, bool)]) -> Option<u8> {
+    if tried.len() >= plan.cap { return None; }
+    if tried.is_empty() { return Some(plan.start.clamp(plan.floor.max(1), 100)); }
+    let pass = tried.iter().filter(|t| t.1).map(|t| t.0).min();
+    let fail = tried.iter().filter(|t| !t.1 && pass.is_none_or(|p| t.0 < p)).map(|t| t.0).max();
+    match pass {
+        Some(p) => {
+            // Bisect between the highest failure below p (or the floor) and p.
+            let below = fail.map_or(i32::from(plan.floor) - 1, i32::from);
+            if i32::from(p) - below <= 1 { None } else { Some(((below + i32::from(p)) / 2) as u8) }
+        }
+        None => {
+            // Only failures so far: move up, halving the distance to 100; the
+            // last remaining trial always goes to 100.
+            let f = fail.expect("non-empty, none passed");
+            if f >= 100 { return None; }
+            let gap = 100 - u16::from(f);
+            let step = if plan.cap - tried.len() == 1 { gap } else { gap.div_ceil(2).max(3) };
+            Some((u16::from(f) + step).min(100) as u8)
+        }
+    }
 }
 
 struct Accepted { bytes: Vec<u8>, quality: u8, metrics: quality::Metrics }
@@ -53,12 +106,15 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
     if estimate > budget::ADAPTIVE_LIMIT {
         return Err(format!("Adaptive JPEG working memory estimate {} MiB exceeds the {} MiB limit. Reduce output resolution.", estimate >> 20, budget::ADAPTIVE_LIMIT >> 20));
     }
-    let thresholds = quality::Thresholds { min_psnr: s.min_psnr, ..quality::DEFAULT };
-    let cap = budget::adaptive_trials(w, h);
+    let fidelity = quality::Fidelity::parse(&s.photo_fidelity).ok_or("Invalid fidelity policy.")?;
+    let mode = Mode::parse(&s.jpeg_search).ok_or("Invalid JPEG search mode.")?;
+    let thresholds = fidelity.thresholds(s.min_psnr);
+    let plan = Plan::new(mode, s.jpeg_quality, fidelity, budget::adaptive_trials(w, h));
     let mut trials: Vec<QualityTrial> = Vec::new();
+    let mut tried: Vec<(u8, bool)> = Vec::new();
     let mut best: Option<Accepted> = None;
     let mut last_failure = String::new();
-    let mut run = |q: u8, trials: &mut Vec<QualityTrial>, best: &mut Option<Accepted>, last_failure: &mut String| -> Result<bool, String> {
+    while let Some(q) = next(&plan, &tried) {
         progress(&format!("Encoding JPG · quality {q}"));
         let bytes = encode(im, "jpg", q, src, s, CompressionType::Default)?;
         progress(&format!("Decoding JPEG candidate · quality {q}"));
@@ -72,24 +128,18 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
         let metrics = quality::evaluate(&a, &b)?;
         let verdict = quality::check(&metrics, &thresholds);
         let passed = verdict.is_ok();
+        tried.push((q, passed));
         trials.push(QualityTrial { quality: q, bytes: bytes.len() as u64, passed, detail: verdict.clone().err().unwrap_or_else(|| "all guards passed".into()) });
-        if let Err(e) = verdict { *last_failure = format!("{e} at JPEG quality {q}"); return Ok(false); }
-        let better = match best { None => true, Some(b) => bytes.len() < b.bytes.len() || (bytes.len() == b.bytes.len() && q > b.quality) };
-        if better { *best = Some(Accepted { bytes, quality: q, metrics }); }
-        Ok(true)
-    };
-    let q = s.jpeg_quality.clamp(1, 100);
-    if !run(q, &mut trials, &mut best, &mut last_failure)? {
-        for v in schedule(q) {
-            if trials.len() >= cap { break; }
-            if run(v, &mut trials, &mut best, &mut last_failure)? { break; }
-        }
+        if let Err(e) = verdict { last_failure = format!("{e} at JPEG quality {q}"); continue; }
+        // Smallest passing file wins; on equal size the higher quality.
+        let better = match &best { None => true, Some(b) => bytes.len() < b.bytes.len() || (bytes.len() == b.bytes.len() && q > b.quality) };
+        if better { best = Some(Accepted { bytes, quality: q, metrics }); }
     }
     match best {
         Some(a) => {
             progress(&format!("Optimizing Huffman coding · quality {}", a.quality));
             let (bytes, entropy_optimized) = match jpeg::optimize(&a.bytes) { Ok(o) if o.bytes.len() < a.bytes.len() => (o.bytes, true), _ => (a.bytes, false) };
-            Ok(SearchOutcome { bytes, quality: a.quality, metrics: a.metrics, thresholds, trials, entropy_optimized })
+            Ok(SearchOutcome { bytes, quality: a.quality, metrics: a.metrics, thresholds, trials, entropy_optimized, policy_version: fidelity.policy_version(), mode })
         }
         None => Err(format!("Quality guard: {last_failure}; no tried JPEG quality passed every fidelity check. Original retained.")),
     }
@@ -98,16 +148,60 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn schedule_never_goes_below_selected_quality() {
-        assert_eq!(schedule(94), vec![97, 100]);
-        assert_eq!(schedule(100), Vec::<u8>::new());
-        assert_eq!(schedule(1), vec![4, 8, 100]);
-        assert_eq!(schedule(98), vec![100]);
-        for q in 1..=100u8 {
-            let u = schedule(q);
-            assert!(u.iter().all(|&v| v > q && v <= 100));
-            assert!(1 + u.len() <= 4);
+    use quality::Fidelity;
+    /// Model oracle: quality q passes iff q >= t.
+    fn run(plan: &Plan, t: u8) -> Vec<(u8, bool)> {
+        let mut tried = Vec::new();
+        while let Some(q) = next(plan, &tried) {
+            assert!(!tried.iter().any(|x: &(u8, bool)| x.0 == q), "{q} proposed twice: {tried:?}");
+            tried.push((q, q >= t));
         }
+        tried
+    }
+    #[test]
+    fn floor_mode_never_goes_below_selected_quality() {
+        for q in 1..=100u8 {
+            for t in 1..=101u8 {
+                let plan = Plan::new(Mode::Floor, q, Fidelity::Balanced, 6);
+                let tried = run(&plan, t);
+                assert_eq!(tried[0].0, q, "selected quality first");
+                assert!(tried.iter().all(|x| x.0 >= q && x.0 <= 100));
+                assert!(tried.len() <= 6);
+                if t <= q { assert_eq!(tried.len(), 1, "a passing selected quality is used as is"); }
+                // Whenever anything at or above the floor passes, a pass is found.
+                if t <= 100 { assert!(tried.iter().any(|x| x.1), "q={q} t={t} {tried:?}"); }
+            }
+        }
+        // q=100 tries only 100.
+        assert_eq!(run(&Plan::new(Mode::Floor, 100, Fidelity::Strict, 6), 101), vec![(100, false)]);
+        // A failure at 84 no longer jumps 91 -> 100: it bisects to the lowest passing value.
+        let tried = run(&Plan::new(Mode::Floor, 84, Fidelity::Compact, 6), 93);
+        assert_eq!(tried.iter().filter(|x| x.1).map(|x| x.0).min(), Some(93), "{tried:?}");
+    }
+    #[test]
+    fn adaptive_mode_searches_both_directions_within_bounds() {
+        for f in [Fidelity::Strict, Fidelity::Balanced, Fidelity::Compact] {
+            for start in [50u8, 75, 85, 90, 100] {
+                for t in 1..=101u8 {
+                    let plan = Plan::new(Mode::Adaptive, start, f, 6);
+                    let tried = run(&plan, t);
+                    let floor = f.search_floor().min(start);
+                    assert!(tried.iter().all(|x| x.0 >= floor && x.0 <= 100), "{tried:?}");
+                    assert!(tried.len() <= 6);
+                    let best = tried.iter().filter(|x| x.1).map(|x| x.0).min();
+                    if t <= 100 { assert!(best.is_some(), "start={start} t={t} {tried:?}"); }
+                    // A passing start is never beaten by a worse result.
+                    if t <= start { assert!(best.unwrap() <= start, "start={start} t={t} {tried:?}"); }
+                    // Within the cap, the exact lowest passing quality is found from a passing start.
+                    if t <= start && t >= floor && start - floor <= 31 { assert_eq!(best, Some(t), "start={start} t={t} {tried:?}"); }
+                }
+            }
+        }
+    }
+    #[test]
+    fn plans_are_deterministic() {
+        let plan = Plan::new(Mode::Adaptive, 85, Fidelity::Balanced, 6);
+        assert_eq!(run(&plan, 80), run(&plan, 80));
+        assert_eq!(run(&plan, 80), vec![(85, true), (72, false), (78, false), (81, true), (79, false), (80, true)]);
     }
 }

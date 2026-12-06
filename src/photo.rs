@@ -421,10 +421,14 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
             audit.candidate_count=r.trials.len() as u32;
             audit.trials=r.trials;
             audit.thresholds=Some(r.thresholds);
-            audit.policy_version=Some(crate::photo_opt::quality::POLICY_VERSION.into());
+            audit.policy_version=Some(r.policy_version.into());
+            audit.jpeg_search=Some(r.mode.code().into());
             let psnr=Some(r.metrics.psnr.unwrap_or(99.0));
             audit.metrics=Some(r.metrics);
-            if r.quality!=s.jpeg_quality {src.notes.push(format!("Adaptive search selected JPEG quality {} (nominal {}); all fidelity guards passed on the final decoded file.",r.quality,s.jpeg_quality));}
+            if r.quality!=s.jpeg_quality {src.notes.push(match r.mode {
+                search::Mode::Floor=>format!("JPEG quality raised to {} (selected minimum {}) because a fidelity guard failed below it; all guards passed on the final decoded file.",r.quality,s.jpeg_quality),
+                search::Mode::Adaptive=>format!("Adaptive search selected JPEG quality {} (starting estimate {}): the smallest tried candidate that passed every {} guard on the final decoded file.",r.quality,s.jpeg_quality,r.policy_version),
+            });}
             (r.bytes,psnr)
         }
         "png"=>{

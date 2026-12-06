@@ -17,7 +17,7 @@ with sync_playwright() as p:
     page.locator('#files').set_input_files({'name':'sample.png','mimeType':'image/png','buffer':b'1234567890'})
     assert page.locator('#count').inner_text()=='1'
     page.locator('#preset').select_option('compact')
-    assert page.locator('#jpegQuality').input_value()=='84'
+    assert page.locator('#jpegQuality').input_value()=='75' and page.locator('#jpegReencode').is_checked()
     page.locator('#start').click()
     page.get_by_text('Ready to save',exact=True).wait_for()
     assert page.locator('#output-total').inner_text()=='4 B'

@@ -27,6 +27,7 @@ will not work.
 | Batch of 4–6 large photos in one selection | All finish; the tab is not reloaded or killed; outputs download |
 | 16-bit PNG with transparency | Detail: exact or Original retained; Balanced with a resize: lossless PNG, alpha intact |
 | HEIC from the phone (explicit JPEG output) | Converts; EXIF dimensions match; subject-area tags removed, as documented |
+| 12 MP camera JPEG within no resize limit, Balanced with re-encoding (Custom: Original size) | Completes within the time limit; Info shows the adaptive trials; output kept only if ≥ 5 % smaller, otherwise the exact result with the reason |
 | Cancellation during a 48 MP Balanced conversion | Cancel works; the next file processes normally |
 | Memory pressure: open several other heavy tabs, then convert a 48 MP photo | If the tab is killed, reload recovers; originals untouched; nothing partial is saved |
 

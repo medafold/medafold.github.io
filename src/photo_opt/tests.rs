@@ -517,7 +517,8 @@ fn mutated_inputs_never_panic() {
     let j = with_exif(&insert_after_soi(&jpeg(64, 48, 90), &segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x/>")), &tiff);
     let p = png_with(40, 30, &[(b"pHYs", [2835u32.to_be_bytes(), 2835u32.to_be_bytes()].concat().into_iter().chain([1u8]).collect()), (b"tEXt", b"k\0v".to_vec())]);
     let w = add_riff_chunk(&webp(40, 30), b"EXIF", &tiff);
-    let settings = [auto(), Settings { photo_max_edge: 24, ..auto() }, Settings { photo_max_edge: 24, preserve_metadata: false, ..auto() }];
+    let settings = [auto(), Settings { photo_max_edge: 24, ..auto() }, Settings { photo_max_edge: 24, preserve_metadata: false, ..auto() },
+        Settings { preserve_metadata: false, ..compact() }];
     for (name, base) in [("a.jpg", &j), ("a.png", &p), ("a.webp", &w)] {
         let mut outcomes = [0u32; 3];
         for round in 0..400 {
@@ -603,4 +604,95 @@ fn resize_then_orient_matches_orient_then_resize_within_one_code_value() {
         }
     }
     println!("resize-then-orient: {differing} of {total} samples differ by one code value");
+}
+
+fn balanced() -> Settings { Settings { jpeg_quality: 85, photo_max_edge: 2560, min_psnr: 35.0, photo_fidelity: "balanced".into(), jpeg_search: "adaptive".into(), jpeg_reencode: true, ..auto() } }
+fn compact() -> Settings { Settings { jpeg_quality: 75, photo_max_edge: 1920, min_psnr: 30.0, photo_fidelity: "compact".into(), jpeg_search: "adaptive".into(), jpeg_reencode: true, ..auto() } }
+
+#[test]
+fn guarded_reencode_compresses_a_jpeg_that_needs_no_resize() {
+    let j = jpeg(320, 200, 97);
+    let exact_len = convert_native(&j, "a.jpg", &auto()).unwrap().bytes.len();
+    for (s, version) in [(balanced(), "medafold-guard-2-balanced"), (compact(), "medafold-guard-2-compact")] {
+        let o = convert_native(&j, "a.jpg", &s).unwrap();
+        let a = audit(&o);
+        assert!(!o.info.skipped, "{:?}", o.info.notes);
+        assert_eq!((o.info.width, o.info.height, o.info.extension.as_str()), (320, 200, "jpg"));
+        assert_eq!((a.intent.as_str(), a.quality_kind.as_str(), a.reason_code.as_str()), ("optimize_adaptive", "perceptual_checked", "guarded_reencode_smaller"));
+        assert_eq!((a.policy_version.as_deref(), a.jpeg_search.as_deref(), a.resized), (Some(version), Some("adaptive"), false));
+        assert!(o.bytes.len() as f64 <= exact_len as f64 * (1.0 - policy::MIN_LOSSY_GAIN), "{} vs exact {exact_len}", o.bytes.len());
+        // The accepted quality passed, every tried quality is in bounds, and
+        // the metrics meet the requested PSNR.
+        let q = a.actual_jpeg_quality.unwrap();
+        assert!(a.trials.iter().any(|t| t.passed && t.quality == q));
+        assert!(a.metrics.as_ref().unwrap().psnr.unwrap() >= s.min_psnr);
+        assert!(a.trials.iter().all(|t| t.quality >= quality::Fidelity::parse(&s.photo_fidelity).unwrap().search_floor()));
+        // Smallest passing candidate (trial bytes are before Huffman optimization).
+        let min_pass = a.trials.iter().filter(|t| t.passed).map(|t| t.bytes).min().unwrap();
+        assert_eq!(a.trials.iter().find(|t| t.quality == q).unwrap().bytes, min_pass);
+        assert!(image::load_from_memory(&o.bytes).is_ok());
+        // Deterministic.
+        assert_eq!(convert_native(&j, "a.jpg", &s).unwrap().bytes, o.bytes);
+    }
+}
+
+#[test]
+fn adaptive_search_goes_below_the_starting_estimate() {
+    let j = jpeg(320, 200, 97);
+    let o = convert_native(&j, "a.jpg", &Settings { jpeg_quality: 95, ..compact() }).unwrap();
+    let a = audit(&o);
+    assert!(a.actual_jpeg_quality.unwrap() < 95, "{:?}", a.trials);
+    assert!(a.trials.iter().any(|t| t.quality < 95));
+    // Explicit JPEG output uses the same modes.
+    let src = png_bytes(&DynamicImage::ImageRgb8(image::RgbImage::from_raw(96, 64, photo(96, 64)).unwrap()), CompressionType::Default, FilterType::Adaptive);
+    let o = convert_native(&src, "a.png", &Settings { photo_format: "jpg".into(), jpeg_quality: 95, min_psnr: 30.0, photo_fidelity: "compact".into(), jpeg_search: "adaptive".into(), ..auto() }).unwrap();
+    assert!(audit(&o).actual_jpeg_quality.unwrap() < 95);
+    assert_eq!(audit(&o).intent, "explicit_transform");
+}
+
+#[test]
+fn guarded_reencode_keeps_the_exact_result_without_a_meaningful_gain() {
+    // A heavily compressed JPEG: a re-encode that passes the guards is not
+    // 5 % smaller than the exact (Huffman-optimized) result.
+    let j = jpeg(320, 200, 20);
+    let exact = convert_native(&j, "a.jpg", &auto()).unwrap();
+    let o = convert_native(&j, "a.jpg", &balanced()).unwrap();
+    assert_eq!(o.bytes, exact.bytes, "{:?}", o.info.notes);
+    assert_eq!(audit(&o).quality_kind, exact_kind(&exact));
+    assert!(o.info.notes.iter().any(|n| n.starts_with("Guarded re-encode")), "{:?}", o.info.notes);
+}
+fn exact_kind(o: &Output) -> String { audit(o).quality_kind.clone() }
+
+#[test]
+fn guarded_reencode_respects_the_container_gate_and_other_formats() {
+    // IPTC cannot be carried while metadata preservation is on: the exact
+    // result stands and the reason is reported.
+    let j = insert_after_soi(&jpeg(320, 200, 97), &segment(0xed, b"Photoshop 3.0\0IPTC"));
+    let o = convert_native(&j, "a.jpg", &balanced()).unwrap();
+    assert_eq!(audit(&o).quality_kind, "exact_coefficients");
+    jpeg::verify_coefficients(&j, &o.bytes).unwrap();
+    assert!(o.info.notes.iter().any(|n| n.starts_with("Guarded re-encode not attempted") && n.contains("metadata")), "{:?}", o.info.notes);
+    // With preservation off the same file may be re-encoded.
+    let o = convert_native(&j, "a.jpg", &Settings { preserve_metadata: false, ..balanced() }).unwrap();
+    assert_eq!(audit(&o).reason_code, "guarded_reencode_smaller");
+    // Appended data (motion photo) is never discarded.
+    let mut motion = jpeg(320, 200, 97); motion.extend_from_slice(b"\0\0\0\x18ftypmp42 appended video");
+    let o = convert_native(&motion, "m.jpg", &Settings { preserve_metadata: false, ..balanced() }).unwrap();
+    assert_ne!(audit(&o).quality_kind, "perceptual_checked");
+    // PNG within the limit stays exact (no lossy path for PNG).
+    let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(200, 120, photo(200, 120)).unwrap());
+    let p = png_bytes(&im, CompressionType::Fast, FilterType::NoFilter);
+    let o = convert_native(&p, "p.png", &compact()).unwrap();
+    assert_eq!(audit(&o).quality_kind, "exact_samples");
+    // Orientation is applied physically, as for a resize.
+    let r = insert_after_soi(&jpeg(320, 200, 97), &segment(0xe1, &exif_orientation6()));
+    let o = convert_native(&r, "r.jpg", &balanced()).unwrap();
+    assert_eq!((o.info.width, o.info.height), (200, 320));
+}
+
+#[test]
+fn invalid_policy_settings_are_rejected() {
+    let j = jpeg(64, 48, 90);
+    assert!(convert_native(&j, "a.jpg", &Settings { photo_fidelity: "lossless".into(), ..auto() }).is_err());
+    assert!(convert_native(&j, "a.jpg", &Settings { jpeg_search: "fast".into(), ..auto() }).is_err());
 }

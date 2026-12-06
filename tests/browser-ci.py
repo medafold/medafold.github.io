@@ -85,14 +85,19 @@ with sync_playwright() as p:
     ap.goto(url)
     ap.locator('#engine.ready').wait_for(timeout=60000)
     expect(ap.locator('#photoFormat option[value=auto]')).to_have_text('Auto · preserve format')
-    expect(ap.locator('#profile-hint')).to_have_text('Full resolution; lossless optimization in Auto.')
+    expect(ap.locator('#profile-hint')).to_have_text('Full resolution; lossless optimization in Auto. JPEGs are never re-encoded.')
     ap.locator('button[data-profile=balanced]').click()
-    assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr')] == ['90','2560','35'], 'Preset values unchanged'
+    assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr','photoFidelity','jpegSearch')] == ['85','2560','35','balanced','adaptive'], 'Balanced preset values'
+    assert ap.locator('#jpegReencode').is_checked()
+    expect(ap.locator('#jpegRole')).to_have_text('starting estimate')
     expect(ap.locator('#profile-hint')).to_contain_text('2560 px')
     ap.locator('button[data-profile=compact]').click()
-    assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr')] == ['84','1920','30']
+    assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr','photoFidelity','jpegSearch')] == ['75','1920','30','compact','adaptive']
+    assert ap.locator('#jpegReencode').is_checked()
     ap.locator('button[data-profile=quality]').click()
-    assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr')] == ['94','0','38']
+    assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr','photoFidelity','jpegSearch')] == ['94','0','38','strict','floor']
+    assert not ap.locator('#jpegReencode').is_checked()
+    expect(ap.locator('#jpegRole')).to_have_text('minimum')
     ap.locator('#quality-tab details').nth(1).locator('summary').click()
     ap.locator('#sidecar').uncheck()
     stored = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 48,48,8,2,0,0,0)) + chunk(b'IDAT', zlib.compress(pixels, 0)) + chunk(b'IEND', b'')
