@@ -491,3 +491,67 @@ fn auto_resize_webp_uses_a_strict_chunk_allowlist() {
     assert!(convert_native(&bad, "a.webp", &s).is_err());
 }
 
+fn fix_png_crcs(m: &mut [u8]) {
+    let mut p = 8usize;
+    while p + 12 <= m.len() {
+        let n = u32::from_be_bytes([m[p], m[p + 1], m[p + 2], m[p + 3]]) as usize;
+        let Some(end) = (p + 8).checked_add(n).filter(|&e| e + 4 <= m.len()) else { break };
+        let c = png::chunks::crc32(&[&m[p + 4..end]]);
+        m[end..end + 4].copy_from_slice(&c.to_be_bytes());
+        p = end + 4;
+    }
+}
+
+/// Deterministic mutation testing of every in-house parser: corrupted,
+/// truncated and spliced inputs must produce Ok or Err, never a panic (a
+/// panic aborts the WASM worker). Not a substitute for coverage-guided
+/// fuzzing, which remains a follow-up.
+#[test]
+fn mutated_inputs_never_panic() {
+    use exif::tests::{build, long, rational, short};
+    let mut s = 0x9e3779b97f4a7c15u64;
+    let mut next = move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+    let le = true;
+    let tiff = build(le, &[(0x0112, 3, short(le, &[6])), (0x011a, 5, rational(le, 72, 1)), (0x011b, 5, rational(le, 72, 1))],
+        &[(0xa002, 4, long(le, 64)), (0xa003, 3, short(le, &[48])), (0x9214, 3, short(le, &[3, 4, 5, 6]))]);
+    let j = with_exif(&insert_after_soi(&jpeg(64, 48, 90), &segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x/>")), &tiff);
+    let p = png_with(40, 30, &[(b"pHYs", [2835u32.to_be_bytes(), 2835u32.to_be_bytes()].concat().into_iter().chain([1u8]).collect()), (b"tEXt", b"k\0v".to_vec())]);
+    let w = add_riff_chunk(&webp(40, 30), b"EXIF", &tiff);
+    let settings = [auto(), Settings { photo_max_edge: 24, ..auto() }, Settings { photo_max_edge: 24, preserve_metadata: false, ..auto() }];
+    for (name, base) in [("a.jpg", &j), ("a.png", &p), ("a.webp", &w)] {
+        let mut outcomes = [0u32; 3];
+        for round in 0..400 {
+            let mut m = base.clone();
+            match next() % 4 {
+                0 => for _ in 0..1 + next() % 8 { let i = (next() as usize) % m.len(); m[i] = next() as u8; },
+                1 => { let n = (next() as usize) % m.len(); m.truncate(n.max(1)); }
+                2 => { let i = (next() as usize) % m.len(); let n = 1 + (next() as usize) % 16; let ins: Vec<u8> = (0..n).map(|_| next() as u8).collect(); m.splice(i..i, ins); }
+                _ => { let i = (next() as usize) % m.len(); let n = 1 + (next() as usize) % 32; m.drain(i..(i + n).min(m.len())); }
+            }
+            // PNG: repair chunk CRCs half of the time so that corrupted
+            // payloads reach the inflater, filters and chunk policy.
+            if name == "a.png" && round % 2 == 0 { fix_png_crcs(&mut m); }
+            let _ = jpeg::container_check(&m);
+            let _ = jpeg::parse(&m);
+            let _ = png::chunks::parse(&m);
+            let _ = webp_chunks(&m);
+            let _ = strip::jpeg(&m, 6);
+            let _ = strip::png(&m, 6);
+            match convert_native(&m, name, &settings[round % settings.len()]) {
+                Ok(o) if o.info.skipped => outcomes[1] += 1,
+                Ok(_) => outcomes[0] += 1,
+                Err(_) => outcomes[2] += 1,
+            }
+        }
+        println!("{name}: encoded {} / retained {} / error {}", outcomes[0], outcomes[1], outcomes[2]);
+        // The mutations must reach the deeper paths, not only the front door.
+        assert!(outcomes[0] + outcomes[1] >= 25, "{name}: {outcomes:?}");
+    }
+    for _ in 0..5000 {
+        let mut t = tiff.clone();
+        for _ in 0..1 + next() % 6 { let i = (next() as usize) % t.len(); t[i] = next() as u8; }
+        if next() % 3 == 0 { let n = (next() as usize) % t.len(); t.truncate(n); }
+        let g = exif::Geometry { stored_w: 1 + (next() % 9000) as u32, stored_h: 1 + (next() % 9000) as u32, transform: if next() % 5 == 0 { None } else { Some((next() % 9) as u8) }, out_w: 1 + (next() % 3000) as u32, out_h: 1 + (next() % 3000) as u32 };
+        let _ = exif::update(&mut t, &g);
+    }
+}

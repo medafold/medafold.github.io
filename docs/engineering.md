@@ -79,7 +79,7 @@ Known gaps that are not hidden by these rules: maker notes are opaque vendor dat
 - [ ] Source video: real H.264 and HEVC MOV/MP4 clips with rotation, audio, B-frames and variable frame rates. Run full independent decoder and audio byte comparison, verify frame count, duration, sync, color, and metadata. Refused HDR, high bit depth, unusual tracks, invalid/truncated inputs must not produce a file. Compare subjective quality and VMAF/SSIM externally.
 - [ ] Browser coverage: Windows 11 Chrome/Edge, macOS Safari, Firefox, Android Chrome, iOS Safari. Offline refresh once installed, storage evictions, file picker fallback, directory access permission, cancellation, unexpected reload, slow CPU, long jobs and mobile memory limits.
 - [ ] 4K workload profiling. Confirm performance limits appropriate to target devices. Lower limits if needed; do not silently downscale original dimensions.
-- [ ] Dependency security/license review with Cargo audit, pin lockfile and review updates; fuzz codec front door and ISO-BMFF parser.
+- [ ] Dependency security/license review with Cargo audit, pin lockfile and review updates; fuzz codec front door and ISO-BMFF parser. (A deterministic mutation test, `mutated_inputs_never_panic`, covers the in-house JPEG/PNG/WebP/EXIF photo parsers and the Auto path; coverage-guided fuzzing is still outstanding.)
 - [ ] Reassess commercial HEVC/AVC patent licensing and privacy implications of preserving GPS and device-identifying tags.
 
 ## Known engineering compromises
