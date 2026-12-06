@@ -3,97 +3,129 @@ name: Compile and publish Medafold
 on:
   push:
     branches: [deployment]
+  pull_request:
+    branches: [deployment]
   workflow_dispatch:
 
+# Least privilege by default; only the publishing jobs are granted write access.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE: "3 days"
   CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: "deny"
+  CARGO_TERM_COLOR: always
+  # This repository uses SHA-256 object IDs; git clients must match.
+  GIT_DEFAULT_HASH: sha256
 
 concurrency:
-  group: medafold-web
-  cancel-in-progress: true
+  group: medafold-${{ github.ref }}
+  # Superseded pull-request runs are cancelled; an in-flight Pages deploy is never interrupted.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
+    name: Build and test
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v6.0.3
-        env:
-          GIT_DEFAULT_HASH: sha256
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: deployment
+          persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version && cargo --version
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint (native and wasm32)
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --target wasm32-unknown-unknown --lib -- -D warnings
 
       - name: Build Rust, run tests, assemble static web files
         run: bash scripts/build.sh
 
       - name: Install independent media verification tools (CI only)
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
-      - name: Verify video and metadata smoke fixtures
+      - name: Verify video and metadata fixtures
         run: bash scripts/verify-media.sh
 
       - name: Verify browser conversion and offline reload
         run: |
-          python -m pip install playwright
+          python -m pip install "playwright==1.63.0"
           python -m playwright install --with-deps chromium
           python tests/browser-ci.py
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: medafold-static
           path: |
             dist/
             Cargo.lock
           include-hidden-files: true
+          retention-days: 30
 
-      - name: Publish generated files to web branch
-        uses: peaceiris/actions-gh-pages@v4
-        env:
-          GIT_DEFAULT_HASH: sha256
+  publish-web-branch:
+    name: Publish generated files to web branch
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/deployment'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: medafold-static
+
+      - uses: peaceiris/actions-gh-pages@1ef5a1b1df4c63fe21a2242edbee6cac921ece01 # v4.1.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_branch: web
           publish_dir: ./dist
-          force_orphan: false
+          force_orphan: true
           enable_jekyll: false
 
   pages:
+    name: Deploy to GitHub Pages
     needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/deployment'
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/deployment'
+    timeout-minutes: 15
 
     permissions:
       pages: write
       id-token: write
-      contents: read
 
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Deploy Pages
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -72,10 +72,29 @@ with sync_playwright() as p:
     assert page.evaluate('() => document.documentElement.scrollWidth <= innerWidth')
     page.locator('#settings-toggle').click()
     assert page.locator('#inspector').is_visible()
+    # The mobile drawer is modal: dialog semantics and an inert background.
+    assert page.locator('#inspector').get_attribute('role') == 'dialog'
+    assert page.evaluate("document.querySelector('.workbench').inert && document.querySelector('.bottom-bar').inert")
     page.locator('button[data-tab=file]').click()
     assert page.locator('#file-info').is_visible()
     page.locator('#close-settings').click()
     assert not page.locator('#inspector').is_visible()
+    assert not page.evaluate("document.querySelector('.workbench').inert")
+    expect(page.locator('#settings-toggle')).to_be_focused()
+    page.set_viewport_size({'width':1280,'height':800})
+    # Profile buttons drive the underlying controls.
+    page.locator('button[data-tab=quality]').click()
+    page.locator('button[data-profile=compact]').click()
+    expect(page.locator('#jpegQuality')).to_have_value('84')
+    expect(page.locator('button[data-profile=compact]')).to_have_attribute('aria-pressed', 'true')
+    page.locator('button[data-profile=quality]').click()
+    # Removing a file keeps keyboard focus in the app instead of dropping it on <body>.
+    page.locator('#queue .remove').first.click()
+    expect(page.locator('#count')).to_have_text('0')
+    assert page.evaluate('document.activeElement && document.activeElement !== document.body')
+    # Install icons referenced by the manifest are served and precached.
+    for icon in page.evaluate("async () => (await (await fetch('./manifest.webmanifest')).json()).icons.map(i => i.src)"):
+        assert page.evaluate('async src => (await fetch(src)).ok', icon), icon
     assert not errors, errors
     # A deliberately stalled worker must time out without relaxing CSP or
     # blocking the UI. Virtual clock keeps this test fast.
@@ -113,5 +132,15 @@ with sync_playwright() as p:
     expect(stalled_page.locator('#preview-elapsed')).to_be_hidden()
     stalled.close()
     browser.close()
+    # A non-localhost http origin is not a secure context: the app must say so
+    # and never start the engine, instead of failing later with a TypeError.
+    insecure_browser = p.chromium.launch(args=['--host-resolver-rules=MAP medafold.test 127.0.0.1'])
+    insecure = insecure_browser.new_page()
+    insecure.goto(f'http://medafold.test:{server.server_port}/')
+    expect(insecure.locator('#engine')).to_contain_text('Secure context required')
+    insecure.locator('#files').set_input_files({'name':'insecure.png','mimeType':'image/png','buffer':png})
+    expect(insecure.locator('#preview-note')).to_contain_text('HTTPS', timeout=10000)
+    expect(insecure.locator('#engine')).to_contain_text('Secure context required')
+    insecure_browser.close()
 server.shutdown()
 print('Actual WASM preview, matching download, metadata inspector, offline reload and mobile controls passed')

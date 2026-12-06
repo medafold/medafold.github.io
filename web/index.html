@@ -4,10 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#f5f6f3">
-<meta name="description" content="Private, precision media conversion.">
+<meta name="description" content="Private, local-first photo and video compression in your browser. Nothing is uploaded.">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Medafold · Media workspace</title>
-<link rel="icon" href="./icon.svg">
+<link rel="icon" href="./icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="./icon-180.png">
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="stylesheet" href="./style.css">
 </head>
@@ -15,12 +16,12 @@
 <header class="toolbar">
  <a href="./" class="brand" aria-label="Medafold home"><img src="./icon.svg" width="32" height="32" alt=""><span>medafold<span class="brand-dot">.</span><small>MEDIA WORKSPACE</small></span></a>
  <div class="toolbar-tools"><button id="add" class="button primary"><svg class="ico" aria-hidden="true"><use href="#ic-add"/></svg> Add files</button><button id="folder" class="button outline"><svg class="ico" aria-hidden="true"><use href="#ic-folder"/></svg> Open folder</button><input type="file" id="files" multiple accept=".heic,.heif,.hif,.jpg,.jpeg,.png,.webp,.tif,.tiff,.mp4,.mov,.m4v" hidden></div>
- <div class="toolbar-end"><span id="engine" class="status"><span class="dot"></span><span> Starting engine</span></span><a class="help-link" href="./guide.html" aria-label="Help and compatibility">Help ↗</a></div>
+ <div class="toolbar-end"><span id="engine" class="status" role="status"><span class="dot"></span><span> Starting engine</span></span><a class="help-link" href="./guide.html" aria-label="Help and compatibility">Help ↗</a></div>
 </header>
 <main class="desk" id="drop">
  <aside class="library" aria-label="File queue">
   <div class="panel-heading"><div><span class="eyebrow">01 / SOURCE</span><h2>Files <span id="count" class="counter">0</span></h2></div><button id="clear" class="quiet" type="button">Clear</button></div>
-  <div id="queue" class="queue" aria-label="Select a file to preview"></div>
+  <ul id="queue" class="queue" aria-label="Files"></ul>
   <div id="empty" class="queue-empty">No media selected.<br><span>Drop files anywhere in the workspace.</span></div>
   <div class="library-foot"><span class="eyebrow">OUTPUT LOCATION</span><strong id="dest-label">Downloads</strong><small id="dest-detail">Select the source folder to save alongside originals.</small><button id="destination" class="button outline small">Choose folder</button></div>
  </aside>
@@ -28,14 +29,14 @@
   <div class="workbench-head"><div class="selection"><span class="eyebrow">02 / REVIEW</span><h1 id="selected-name">Your media, in focus.</h1><p id="selected-subtitle">Compare the original with a real encoded result.</p></div><button id="settings-toggle" class="button outline settings-toggle" aria-expanded="false" aria-controls="inspector"><svg class="ico" aria-hidden="true"><use href="#ic-settings"/></svg> Settings</button></div>
   <div class="preview-toolbar">
    <div class="segments" role="group" aria-label="Comparison layout"><button data-view="split" aria-pressed="true"><svg class="ico" aria-hidden="true"><use href="#ic-compare"/></svg> Split</button><button data-view="original" aria-pressed="false">Original</button><button data-view="output" aria-pressed="false">Output</button></div>
-   <div class="preview-actions"><button id="sync" class="quiet" aria-pressed="true" title="Synchronize video playback">Sync on</button><button id="zoom" class="quiet" aria-pressed="false" title="Inspect displayed preview pixels at native scale. HEIF/TIFF references are capped at 1800 px.">Fit</button><button id="preview" class="button outline small" disabled>Preview</button></div>
+   <div class="preview-actions"><button id="sync" class="quiet" aria-pressed="true" title="Link play, pause and seeking of both videos">Sync playback</button><button id="zoom" class="quiet" aria-pressed="false" title="Show preview pixels at native scale. Photo source references are capped at 1800 px.">100%</button><button id="preview" class="button outline small" disabled>Preview</button></div>
   </div>
   <div id="stage" class="stage" data-view="split">
    <div id="welcome" class="welcome">
     <div class="welcome-mark" aria-hidden="true"><svg viewBox="0 0 110 90" fill="none"><rect x="9" y="12" width="66" height="65" rx="8" stroke="currentColor" stroke-width="1.4"/><path d="M16 61 33 43l13 13 13-19 13 14" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><circle cx="28" cy="30" r="5" stroke="currentColor" stroke-width="1.4"/><rect x="50" y="25" width="50" height="50" rx="8" fill="#e0e9df" stroke="#87a18a" stroke-width="1.4"/><path d="M62 50h26m-13-13v26" stroke="#325943" stroke-width="2" stroke-linecap="round"/></svg></div>
     <h2>Drop photos or videos</h2><p>Choose a file to see what compression actually changes. Nothing leaves this device.</p>
     <button id="welcome-add" class="button primary">Choose files</button>
-    <span class="format-list">HEIC · JPEG · PNG · WEBP · TIFF · MOV · MP4</span>
+    <span class="format-list">HEIC · HEIF · JPEG · PNG · WEBP · TIFF · MOV · MP4 · M4V</span>
    </div>
    <div id="comparison" class="comparison" hidden>
     <article class="pane original"><header><span><i></i> <span id="source-label">SOURCE · SDR</span></span><strong id="source-size">—</strong></header><div class="media" id="source-media"></div><footer id="source-caption">Source file</footer></article>
@@ -44,6 +45,7 @@
   </div>
   <div class="review-bar"><div><span class="eyebrow">SIZE REDUCTION</span><strong id="file-savings">—</strong></div><div><span class="eyebrow">PIXEL QUALITY</span><strong id="file-quality">—</strong></div><div class="review-note"><span id="preview-note" role="status">Select a supported media file.</span><span id="preview-elapsed" class="elapsed" hidden></span></div><button class="button outline small" id="download-selected" disabled><svg class="ico" aria-hidden="true"><use href="#ic-download"/></svg> Download</button></div>
  </section>
+ <div id="scrim" class="scrim" hidden></div>
  <aside id="inspector" class="inspector" aria-label="Output inspector">
   <div class="panel-heading"><div><span class="eyebrow">03 / OUTPUT</span><h2>Inspector</h2></div><button id="close-settings" class="quiet close-settings">Close</button><button id="reset" class="quiet" title="Reset defaults" aria-label="Reset defaults"><svg class="ico" aria-hidden="true"><use href="#ic-reset"/></svg></button></div>
   <div class="segments inspector-tabs" role="group" aria-label="Inspector tabs"><button data-tab="quality" aria-pressed="true"><svg class="ico" aria-hidden="true"><use href="#ic-settings"/></svg> Quality</button><button data-tab="file" aria-pressed="false"><svg class="ico" aria-hidden="true"><use href="#ic-info"/></svg> Info</button></div>
@@ -82,6 +84,6 @@
  <div id="notice" role="status" class="notice">Ready when you are.</div>
  <div class="bottom-actions"><button id="report" class="quiet" disabled>Report</button><button id="cancel" class="button outline" hidden>Cancel</button><button id="start" class="button primary" disabled>Compress all <span aria-hidden="true">→</span></button></div>
 </footer>
-<div class="micro-footer"><span id="offline">Offline status: checking</span><span>WASM / LOCAL ONLY</span><span>Originals are never replaced.</span></div>
+<aside class="micro-footer" aria-label="Privacy and offline status"><span id="offline">Offline status: checking</span><span>WASM / LOCAL ONLY</span><span>Originals are never replaced.</span></aside>
 <script type="module" src="./app.js"></script>
 </body></html>
