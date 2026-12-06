@@ -86,7 +86,10 @@ fn webp_is_animated(bytes: &[u8]) -> bool {
             return true;
         }
         let n = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        match p.checked_add(8).and_then(|v| v.checked_add(n + (n & 1))) {
+        match p
+            .checked_add(8)
+            .and_then(|v| v.checked_add(n.saturating_add(n & 1)))
+        {
             Some(next) => p = next,
             None => return false,
         }
@@ -1315,6 +1318,37 @@ mod hardening_tests {
     }
 
     #[test]
+    fn still_webp_with_anim_text_in_metadata_converts() {
+        let im = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([40, 90, 140, 255]),
+        ));
+        let mut webp = Vec::new();
+        let mut enc = WebPEncoder::new_lossless(&mut webp);
+        enc.set_exif_metadata(b"MM\0*\0\0\0\x08\0\0ANIMATOR".to_vec())
+            .unwrap();
+        enc.write_image(im.as_bytes(), 8, 8, ExtendedColorType::Rgba8)
+            .unwrap();
+        assert!(
+            webp.windows(4).any(|w| w == b"ANIM"),
+            "fixture contains the substring"
+        );
+        assert!(convert(&webp, "webp", &auto()).is_ok());
+    }
+
+    #[test]
+    fn stray_bytes_between_segments_cannot_hide_cmyk() {
+        let mut jpeg = include_bytes!("../tests/fixtures/cmyk-16x16.jpg").to_vec();
+        // Insert padding right after the first segment following SOI.
+        let first = 4 + usize::from(u16::from_be_bytes([jpeg[4], jpeg[5]]));
+        jpeg.insert(first, 0x00);
+        assert_eq!(crate::gainmap::jpeg_components(&jpeg), Some(4));
+        let e = convert(&jpeg, "jpg", &auto()).unwrap_err();
+        assert!(e.starts_with("CMYK JPEG"), "{e}");
+    }
+
+    #[test]
     fn default_auto_keeps_16_bit_png_lossless() {
         let im = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(
             8,
@@ -1497,48 +1531,59 @@ mod hardening_tests {
             jpeg_quality: 10,
             ..Default::default()
         };
-        let target = 36.0;
-        let out = convert(
-            &png,
-            "png",
-            &Settings {
-                min_psnr: target,
-                ..base.clone()
-            },
-        )
-        .unwrap();
-        assert!(out.info.psnr.unwrap() >= target);
-        // Brute force: no lower quality in the searched range meets the target
-        // when PSNR is monotonic for this image.
-        let found = (10..=100u8)
-            .find(|&q| {
-                convert(
-                    &png,
-                    "png",
-                    &Settings {
-                        jpeg_quality: q,
-                        min_psnr: 0.0,
-                        ..base.clone()
-                    },
-                )
-                .unwrap()
-                .info
-                .psnr
-                .unwrap()
-                    >= target
+        let scores: Vec<(u8, f64)> = (10..=100u8)
+            .map(|q| {
+                let s = Settings {
+                    jpeg_quality: q,
+                    min_psnr: 0.0,
+                    ..base.clone()
+                };
+                (q, convert(&png, "png", &s).unwrap().info.psnr.unwrap())
             })
+            .collect();
+        // Every reachable target, including ones whose answer is an odd quality
+        // (which a step-by-2 search would overshoot).
+        let mut odd_answers = 0;
+        for target in [20.0, 25.0, 28.0, 30.0, 32.0, 34.0, 36.0, 38.0, 40.0] {
+            let Some(&(lowest, _)) = scores.iter().find(|(_, score)| *score >= target) else {
+                continue;
+            };
+            // The bisection assumes monotonic PSNR; only compare where it holds.
+            if scores
+                .iter()
+                .any(|&(q, score)| q > lowest && score < target)
+            {
+                continue;
+            }
+            odd_answers += usize::from(lowest % 2 == 1);
+            let out = convert(
+                &png,
+                "png",
+                &Settings {
+                    min_psnr: target,
+                    ..base.clone()
+                },
+            )
             .unwrap();
-        let chosen = convert(
-            &png,
-            "png",
-            &Settings {
-                jpeg_quality: found,
-                min_psnr: 0.0,
-                ..base
-            },
-        )
-        .unwrap();
-        assert_eq!(chosen.bytes, out.bytes);
+            let expected = convert(
+                &png,
+                "png",
+                &Settings {
+                    jpeg_quality: lowest,
+                    min_psnr: 0.0,
+                    ..base.clone()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                out.bytes, expected.bytes,
+                "target {target} dB should select quality {lowest}"
+            );
+        }
+        assert!(
+            odd_answers > 0,
+            "fixture must exercise an odd-quality answer"
+        );
     }
 
     #[test]

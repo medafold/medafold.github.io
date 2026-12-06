@@ -133,14 +133,14 @@ fn walk_jpeg(
     let mut p = start + 2;
     let mut scan = false;
     while p < bytes.len() {
-        if scan {
-            while p < bytes.len() && bytes[p] != 0xff {
-                p += 1;
-            }
+        // Entropy-coded data, and stray bytes between segments (which decoders
+        // such as libjpeg tolerate), are skipped up to the next marker prefix.
+        // Stopping there instead would let padding hide the frame header,
+        // gain-map or MPF records from inspection.
+        while p < bytes.len() && bytes[p] != 0xff {
+            p += 1;
         }
-        if *bytes.get(p)? != 0xff {
-            return None;
-        }
+        bytes.get(p)?;
         while bytes.get(p) == Some(&0xff) {
             p += 1;
         }
@@ -188,7 +188,8 @@ pub(crate) fn jpeg_components(bytes: &[u8]) -> Option<u8> {
 
 // MPF uses a TIFF index: auxiliary offsets are relative to the TIFF header
 // immediately after the MPF identifier. Validate sizes and offsets before use.
-fn mpf_offsets(tiff: &[u8], origin: usize, file_len: usize) -> Option<Vec<usize>> {
+fn mpf_offsets(tiff: &[u8], origin: usize, bytes: &[u8]) -> Option<Vec<usize>> {
+    let file_len = bytes.len();
     let le = match tiff.get(..2)? {
         b"II" => true,
         b"MM" => false,
@@ -238,7 +239,13 @@ fn mpf_offsets(tiff: &[u8], origin: usize, file_len: usize) -> Option<Vec<usize>
         let len = get32(p + 4)? as usize;
         let relative = get32(p + 8)? as usize;
         let start = origin.checked_add(relative)?;
-        if relative != 0 && len >= 4 && start.checked_add(len)? <= file_len {
+        // Count only entries that point at a real JPEG (SOI followed by a marker).
+        if relative != 0
+            && len >= 4
+            && start.checked_add(len)? <= file_len
+            && bytes.get(start..start + 3) == Some(&[0xff, 0xd8, 0xff][..])
+            && walk_jpeg(bytes, start, false, |_, _, _| {}).is_some()
+        {
             result.push(start);
         }
     }
@@ -271,7 +278,7 @@ pub(crate) fn jpeg_aux(bytes: &[u8]) -> JpegAux {
         if marker == 0xe2 {
             if let Some(tiff) = payload.strip_prefix(b"MPF\0") {
                 has_mpf = true;
-                if let Some(v) = mpf_offsets(tiff, pos + 4, bytes.len()) {
+                if let Some(v) = mpf_offsets(tiff, pos + 4, bytes) {
                     let remaining = MAX_AUX_IMAGES.saturating_sub(offsets.len());
                     offsets.extend(v.into_iter().take(remaining));
                 }
@@ -424,8 +431,12 @@ mod tests {
         index.extend(80u32.to_be_bytes());
         index.extend(100u32.to_be_bytes());
         index.extend(0u32.to_be_bytes());
-        assert_eq!(mpf_offsets(&index, 10, 200), Some(vec![110]));
-        assert_eq!(mpf_offsets(&index, 10, 150), Some(vec![]));
+        let mut file = vec![0u8; 200];
+        // Entry pointing at zero bytes is not an image.
+        assert_eq!(mpf_offsets(&index, 10, &file), Some(vec![]));
+        file[110..114].copy_from_slice(&[0xff, 0xd8, 0xff, 0xd9]);
+        assert_eq!(mpf_offsets(&index, 10, &file), Some(vec![110]));
+        assert_eq!(mpf_offsets(&index, 10, &file[..150]), Some(vec![]));
     }
     #[test]
     fn malformed_rationals_are_not_classified() {
