@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# Use the lock file after the first successful resolution. CI archives it.
-if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
+# Dependency resolution is pinned by the committed lock file.
+if [[ ! -f Cargo.lock ]]; then
+  echo "Cargo.lock is missing. It must be committed so builds are reproducible." >&2
+  exit 1
+fi
 # Include source, dependency lock and CI run identity in the compiled revision.
 export MEDAFOLD_BUILD_ID="$(python3 scripts/release.py revision)"
 # Preflight: check both compilation targets
@@ -31,4 +34,6 @@ node --check "$release/app.js"
 node --check "$release/worker.js"
 node --check dist/sw.js
 node tests/wasm-smoke.mjs
+node tests/timeout-unit.mjs
 node tests/release-unit.mjs
+python3 tests/release-assemble.py

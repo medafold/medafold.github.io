@@ -1,4 +1,6 @@
 [toolchain]
-channel = "stable"
+# Pinned for reproducible builds; the compiler version is part of the release identity.
+channel = "1.100.1"
 targets = ["wasm32-unknown-unknown"]
+components = ["clippy", "rustfmt"]
 profile = "minimal"

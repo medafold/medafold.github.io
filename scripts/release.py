@@ -11,6 +11,13 @@ import sys
 TOKEN = '__MEDAFOLD_ENGINE_BUILD__'
 ROOT = Path(__file__).resolve().parents[1]
 
+
+def replace_once(text, old, new, where):
+    """Replace exactly one occurrence; a silent no-op would ship a broken release."""
+    if text.count(old) != 1:
+        raise ValueError(f'Expected exactly one {old!r} in {where}, found {text.count(old)}')
+    return text.replace(old, new)
+
 def revision():
     h = hashlib.sha256()
     paths = [ROOT/'Cargo.toml', ROOT/'Cargo.lock']
@@ -33,30 +40,29 @@ def assemble():
     release.mkdir(parents=True, exist_ok=False)
     for name in ('app.js','worker.js'):
         src = dist/name
-        text = src.read_text()
-        if text.count(TOKEN) != 1:
-            raise ValueError('Missing or ambiguous build token in '+name)
-        (release/name).write_text(text.replace(TOKEN,rid))
+        text = src.read_text(encoding='utf-8')
+        (release/name).write_text(replace_once(text, TOKEN, rid, name), encoding='utf-8')
         src.unlink()
     shutil.move(str(dist/'pkg'), str(release/'pkg'))
     rel = 'releases/'+rid
     for name in ('index.html','guide.html'):
         p=dist/name
-        txt=p.read_text()
-        txt=txt.replace('src="./app.js"',f'src="./{rel}/app.js"')
-        txt=txt.replace('href="./style.css"',f'href="./{rel}/style.css"')
-        p.write_text(txt)
+        txt=p.read_text(encoding='utf-8')
+        if name == 'index.html':
+            txt=replace_once(txt,'src="./app.js"',f'src="./{rel}/app.js"',name)
+        txt=replace_once(txt,'href="./style.css"',f'href="./{rel}/style.css"',name)
+        p.write_text(txt, encoding='utf-8')
     shutil.move(str(dist/'style.css'),str(release/'style.css'))
-    (dist/'release.json').write_text(json.dumps({'id':rid,'path':rel})+'\n')
+    (dist/'release.json').write_text(json.dumps({'id':rid,'path':rel})+'\n', encoding='utf-8')
     assets={}
     for p in sorted(dist.rglob('*')):
         if not p.is_file() or p.name in ('.nojekyll','sw.js') or p.suffix=='.ts':
             continue
         assets['./'+p.relative_to(dist).as_posix()]=hashlib.sha256(p.read_bytes()).hexdigest()
     sw=dist/'sw.js'
-    body=sw.read_text()
+    body=sw.read_text(encoding='utf-8')
     # Embed manifest in the service worker itself. Never import a mutable manifest.
-    sw.write_text('const RELEASE_ID='+json.dumps(rid)+';\nconst ASSET_HASHES='+json.dumps(assets,separators=(',',':'))+';\n'+body)
+    sw.write_text('const RELEASE_ID='+json.dumps(rid)+';\nconst ASSET_HASHES='+json.dumps(assets,separators=(',',':'))+';\n'+body, encoding='utf-8')
     print('Assembled release',rid,len(assets),'verified assets')
 
 if __name__=='__main__':
