@@ -35,6 +35,16 @@ pub(crate) fn adaptive_estimate(w: u32, h: u32, channels: u64) -> u64 {
     px * channels * 2 + px * channels
 }
 
+/// Auto's same-size JPEG re-encode is optional, so it is skipped (the exact
+/// result is kept) when its measured working set would be large: in WASM the
+/// source, a decoded candidate and the decoder's component planes peak at
+/// about 4 bytes per sample (286 MiB at 24 MP, 566 MiB at 48 MP RGB).
+pub(crate) const REENCODE_LIMIT: u64 = 320 << 20;
+
+pub(crate) fn reencode_estimate(w: u32, h: u32, channels: u64) -> u64 {
+    u64::from(w) * u64::from(h) * channels * 4
+}
+
 /// Deterministic trial cap for the JPEG quality search: enough to bisect a
 /// 30-step quality range from a passing start (6), fewer above 24 MP.
 pub(crate) fn adaptive_trials(w: u32, h: u32) -> usize {
@@ -54,5 +64,8 @@ mod tests {
         assert!(matches!(check_png_raw(PNG_RAW_LIMIT + 1), Err(OptError::Budget(_))));
         assert_eq!(adaptive_trials(100, 100), 6);
         assert_eq!(adaptive_trials(6000, 5000), 4);
+        assert!(reencode_estimate(6000, 4000, 3) <= REENCODE_LIMIT);
+        assert!(reencode_estimate(8000, 6000, 3) > REENCODE_LIMIT);
+        assert!(reencode_estimate(8000, 6000, 1) <= REENCODE_LIMIT);
     }
 }

@@ -492,6 +492,13 @@ fn reencode(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
     let intent = Intent::OptimizeAdaptive;
     let base = exact(bytes, id, intent, s.preserve_metadata, progress)?;
     let (base_len, base_name) = if base.info.skipped { (bytes.len(), "original") } else { (base.bytes.len(), "exact result") };
+    // Baseline grey JPEGs need one channel; anything else is assumed RGB.
+    let channels = if jpeg::parse(bytes).is_ok_and(|p| p.comps.len() == 1) { 1 } else { 3 };
+    let estimate = budget::reencode_estimate(id.width, id.height, channels);
+    if estimate > budget::REENCODE_LIMIT {
+        return Ok(with_note(base, format!("Guarded re-encode not attempted: re-encoding {:.1} MP at its original size needs about {} MiB of working memory (limit {} MiB). Choose a size limit to compress it.",
+            f64::from(id.width) * f64::from(id.height) / 1e6, estimate >> 20, budget::REENCODE_LIMIT >> 20)));
+    }
     progress("Checking container before re-encoding");
     if let Some(r) = container_gate(bytes, id, s, false)? {
         let why = r.info.notes.first().map(|n| n.trim_start_matches("Original retained: ").to_string()).unwrap_or_default();
@@ -517,8 +524,9 @@ fn reencode(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
     let q = out.info.photo_audit.as_ref().and_then(|a| a.actual_jpeg_quality).unwrap_or(0);
     let gain = 1.0 - out.bytes.len() as f64 / base_len as f64;
     if gain < policy::MIN_LOSSY_GAIN {
-        let mut b = with_note(base, format!("Guarded re-encode at JPEG quality {q} passed every fidelity guard but saved only {:.1} % against the {base_name} ({} vs {} bytes); at least {:.0} % is required to accept generation loss, so the {base_name} is kept.",
-            gain * 100.0, out.bytes.len(), base_len, policy::MIN_LOSSY_GAIN * 100.0));
+        let effect = if gain > 0.0 { format!("was only {:.1} % smaller", gain * 100.0) } else { format!("was {:.1} % larger", -gain * 100.0) };
+        let mut b = with_note(base, format!("Guarded re-encode at JPEG quality {q} passed every fidelity guard but {effect} than the {base_name} ({} vs {} bytes); at least {:.0} % smaller is required to accept generation loss, so the {base_name} is kept.",
+            out.bytes.len(), base_len, policy::MIN_LOSSY_GAIN * 100.0));
         // Keep the evidence of what was tried.
         if let (Some(to), Some(from)) = (b.info.photo_audit.as_mut(), out.info.photo_audit.take()) { to.trials = from.trials; }
         return Ok(b);
