@@ -31,4 +31,5 @@ node --check "$release/app.js"
 node --check "$release/worker.js"
 node --check dist/sw.js
 node tests/wasm-smoke.mjs
+python3 tests/photo-fixtures.py
 node tests/release-unit.mjs
