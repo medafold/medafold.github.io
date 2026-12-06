@@ -4,7 +4,7 @@ use image::codecs::{jpeg::JpegEncoder,png::{PngEncoder,CompressionType,FilterTyp
 use std::io::Cursor;
 const MAX_PIXELS:u64=48_000_000;
 fn err(e:impl std::fmt::Display)->String{e.to_string()}
-struct Source { image:DynamicImage, exif:Option<Vec<u8>>, icc:Option<Vec<u8>>, xmp:Option<Vec<u8>>, notes:Vec<String>, heic:bool }
+pub(crate) struct Source { pub image:DynamicImage, pub exif:Option<Vec<u8>>, pub icc:Option<Vec<u8>>, pub xmp:Option<Vec<u8>>, pub notes:Vec<String>, pub heic:bool }
 use crate::gainmap::{jpeg_aux,gain_map_metadata,Direction};
 // ICC v4 cicp tag encodes transfer characteristics; PQ/HLG are not SDR.
 fn icc_hdr(profile: &[u8]) -> bool {
@@ -68,7 +68,9 @@ fn png_nonstandard_color(bytes: &[u8]) -> bool {
     }
     nonstandard
 }
-fn decode(bytes:&[u8],ext:&str,s:&Settings)->Result<Source>{
+/// `target` is the resolved output format; `orient` normalizes EXIF orientation
+/// physically (explicit conversions) or keeps it as metadata (format-preserving Auto).
+pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool)->Result<Source>{
     let is_heic=matches!(ext,"heic"|"heif"|"hif");
     if is_heic {
         let info=heic_rs::probe(bytes).map_err(err)?;
@@ -155,19 +157,21 @@ fn decode(bytes:&[u8],ext:&str,s:&Settings)->Result<Source>{
         notes.push("Nonstandard PNG gamma/chromaticities approximated as default SDR with permission.".into());
     }
     let mut image=DynamicImage::from_decoder(d).map_err(err)?;
-    if orientation!=image::metadata::Orientation::NoTransforms {
+    if orientation!=image::metadata::Orientation::NoTransforms && !orient {
+        notes.push("EXIF orientation kept as metadata; stored pixels are not rotated.".into());
+    } else if orientation!=image::metadata::Orientation::NoTransforms {
         image.apply_orientation(orientation);
         if let Some(e)=&mut exif {normalize_exif(e,true);}
         // XMP may duplicate stale orientation/dimensions; avoid contradicting the pixels.
         if xmp.is_some(){xmp=None;notes.push("XMP omitted after orientation normalization to avoid conflicting orientation tags.".into());}
         notes.push("EXIF orientation normalized to match physically upright pixels.".into());
     }
-    if image.color().bits_per_pixel()/u16::from(image.color().channel_count())>8 && !s.allow_color_loss && s.photo_format!="png" {return Err("High-bit-depth image: choose PNG or explicitly permit 8-bit conversion.".into());}
+    if image.color().bits_per_pixel()/u16::from(image.color().channel_count())>8 && !s.allow_color_loss && target!="png" {return Err("High-bit-depth image: choose PNG or explicitly permit 8-bit conversion.".into());}
     if format==image::ImageFormat::Tiff {notes.push("TIFF first image only; specialized TIFF tags are not copied.".into());}
     if icc.is_none(){notes.push("No embedded ICC profile; reference and output use the default SDR color interpretation. Untagged non-sRGB color cannot be inferred reliably.".into());}
     Ok(Source{image,exif,icc,xmp,notes,heic:false})
 }
-fn jpeg_xmp(b:&[u8])->Option<Vec<u8>>{
+pub(crate) fn jpeg_xmp(b:&[u8])->Option<Vec<u8>>{
     const HEADER:&[u8]=b"http://ns.adobe.com/xap/1.0/\0";
     let mut p=2;
     while p+4<=b.len() && b[p]==255 {
@@ -190,7 +194,7 @@ fn normalize_exif(e:&mut [u8],orient:bool){
     for i in 0..n{let a=p+2+12*i;if orient&&read16(&e[a..a+2])==0x112&&read16(&e[a+2..a+4])==3{e[a+8..a+10].copy_from_slice(if le{&[1,0]}else{&[0,1]});}}
     e[end..end+4].fill(0);
 }
-fn encode(im:&DynamicImage,fmt:&str,q:u8,src:&Source,s:&Settings,png_compression:CompressionType)->Result<Vec<u8>>{
+pub(crate) fn encode(im:&DynamicImage,fmt:&str,q:u8,src:&Source,s:&Settings,png_compression:CompressionType)->Result<Vec<u8>>{
     let (w,h)=im.dimensions();let mut out=Vec::new();
     macro_rules! metadata {($enc:expr)=>{{ if s.preserve_metadata {if let Some(e)=&src.exif{$enc.set_exif_metadata(e.clone()).map_err(err)?;}} if let Some(c)=&src.icc{$enc.set_icc_profile(c.clone()).map_err(err)?;} }};}
     match fmt {
@@ -223,12 +227,12 @@ fn source_reference(src: &Source) -> Result<Vec<u8>> {
 pub(crate) fn reference_preview(bytes: &[u8], ext: &str, settings: &Settings) -> Result<Vec<u8>> {
     let mut cfg=settings.clone();
     cfg.photo_format="png".into();
-    source_reference(&decode(bytes,ext,&cfg)?)
+    source_reference(&decode(bytes,ext,&cfg,"png",true)?)
 }
 
 /// Bounded TIFF/EXIF IFD reader for common provenance attributes.
 /// Does not follow maker notes or untrusted recursive links.
-fn exif_facts(bytes: &[u8]) -> (Option<String>, Option<String>, bool) {
+pub(crate) fn exif_facts(bytes: &[u8]) -> (Option<String>, Option<String>, bool) {
     let b = bytes.strip_prefix(b"Exif\0\0").unwrap_or(bytes);
     let le = match b.get(..2) {
         Some(x) if x == b"II" => true,
@@ -274,7 +278,7 @@ fn exif_facts(bytes: &[u8]) -> (Option<String>, Option<String>, bool) {
     (capture, camera, find(root, 0x8825).is_some())
 }
 
-fn photo_metadata(src: &Source, encoded: &[u8], fmt: &str, preserve: bool) -> MetadataSummary {
+pub(crate) fn photo_metadata(src: &Source, encoded: &[u8], fmt: &str, preserve: bool) -> MetadataSummary {
     let (capture_time, camera, gps) = src.exif.as_deref().map(exif_facts).unwrap_or((None, None, false));
     let verified = |source: &Option<Vec<u8>>, output: Option<Vec<u8>>, enabled: bool| -> String {
         match (source, output, enabled) {
@@ -312,26 +316,25 @@ fn photo_metadata(src: &Source, encoded: &[u8], fmt: &str, preserve: bool) -> Me
     if src.xmp.is_some() && preserve && fmt != "jpg" { meta.xmp = Some("Not transferred to this format".into()); }
     meta
 }
-fn psnr(a:&DynamicImage,b:&DynamicImage)->f64{
-    let a=match a.as_rgb8(){Some(p)=>std::borrow::Cow::Borrowed(p),None=>std::borrow::Cow::Owned(a.to_rgb8())};
-    let b=match b.as_rgb8(){Some(p)=>std::borrow::Cow::Borrowed(p),None=>std::borrow::Cow::Owned(b.to_rgb8())};
-    if a.dimensions()!=b.dimensions(){return 0.0;}
-    let squared_error=a.as_raw().iter().zip(b.as_raw()).map(|(&x,&y)|{let d=i32::from(x)-i32::from(y);(d*d) as u64}).sum::<u64>();
-    let mse=squared_error as f64/a.as_raw().len() as f64;
-    if mse==0.0 {99.0}else{10.0*(65025.0/mse).log10()}
-}
 #[cfg(test)]
 pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     convert_with_progress(bytes, ext, s, &mut |_| {}, None)
 }
 pub(crate) fn convert_with_progress(bytes:&[u8],ext:&str,s:&Settings,progress:&mut dyn FnMut(&str),reference:Option<&mut dyn FnMut(&[u8])>)->Result<Output>{
+    crate::photo_opt::convert(bytes,ext,s,progress,reference)
+}
+/// Conversion through decoded pixels: explicit format selection, or a
+/// format-preserving Auto resize. `target` is the resolved output format.
+pub(crate) struct Plan<'a> { pub target:&'a str, pub orient:bool, pub intent:&'static str }
+pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mut dyn FnMut(&str),reference:Option<&mut dyn FnMut(&[u8])>)->Result<Output>{
+    use crate::photo_opt::{png as own_png, search, verify, policy};
     progress("Decoding source image");
-    let mut src=decode(bytes,ext,s)?;
+    let mut src=decode(bytes,ext,s,plan.target,plan.orient)?;
     progress("Checking source dimensions and color profile");
     if let Some(profile)=&src.icc{
         let expected=if src.image.color().has_color(){&b"RGB "[..]}else{&b"GRAY"[..]};
         if profile.get(16..20)!=Some(expected){return Err("ICC profile does not match the decoded pixel layout; original retained.".into());}
-        if s.photo_format=="webp"&&!src.image.color().has_color(){return Err("Grayscale ICC cannot be attached to RGB WebP safely.".into());}
+        if plan.target=="webp"&&!src.image.color().has_color(){return Err("Grayscale ICC cannot be attached to RGB WebP safely.".into());}
     }
     if let Some(observer)=reference {
         progress("Building color-profiled source reference");
@@ -341,13 +344,15 @@ pub(crate) fn convert_with_progress(bytes:&[u8],ext:&str,s:&Settings,progress:&m
         }
     }
     let (w,h)=src.image.dimensions();let (nw,nh)=dimensions(w,h,s.photo_max_edge);
+    let native_depth=(src.image.color().bits_per_pixel()/u16::from(src.image.color().channel_count())) as u8;
     let alpha=src.image.color().has_alpha() && match src.image.as_rgba8(){
         Some(rgba)=>rgba.pixels().any(|p|p[3]!=255),
         None=>src.image.to_rgba8().pixels().any(|p|p[3]!=255),
     };
-    let fmt=match s.photo_format.as_str(){"auto"=>if alpha||matches!(ext,"png"|"tif"|"tiff"){"png"}else{"jpg"},x=>x};
+    let fmt=plan.target;
     if alpha&&fmt=="jpg"{return Err("JPEG has no transparency. Choose PNG or WebP.".into());}
-    if (nw,nh)!=(w,h){progress("Resizing image");src.image=src.image.resize_exact(nw,nh,image::imageops::FilterType::Lanczos3);
+    let resized=(nw,nh)!=(w,h);
+    if resized{progress("Resizing image");src.image=src.image.resize_exact(nw,nh,image::imageops::FilterType::Lanczos3);
         if let Some(e)=&mut src.exif{normalize_exif(e,false);}src.notes.push("Resized; some embedded EXIF dimensions may describe original.".into());}
     if src.heic && src.icc.is_none(){src.notes.push("No embedded ICC profile; compatible SDR color is assumed.".into());}
     if s.preserve_metadata && src.xmp.is_some() && fmt!="jpg"{src.notes.push("XMP not transferred to this output format.".into());}
@@ -355,23 +360,55 @@ pub(crate) fn convert_with_progress(bytes:&[u8],ext:&str,s:&Settings,progress:&m
         progress("Preparing RGB pixels");
         src.image=DynamicImage::ImageRgb8(src.image.into_rgb8());
     }
-    let mut q=s.jpeg_quality;let (out,score)=loop{
-        progress(&format!("Encoding {}{}", fmt.to_uppercase(), if fmt=="jpg" { format!(" · quality {q}") } else { String::new() }));
-        // Balanced PNG compression is still lossless and avoids expensive best-level searches.
-        let out=encode(&src.image,fmt,q,&src,s,CompressionType::Default)?;
-        if fmt!="jpg"{break(out,None);}
-        progress(&format!("Decoding JPEG candidate · quality {q}"));
-        let decoded=image::load_from_memory(&out).map_err(err)?;
-        progress(&format!("Comparing pixels · quality {q}"));
-        let score=psnr(&src.image,&decoded);
-        if score>=s.min_psnr || s.min_psnr==0.0{break(out,Some(score));}
-        if q>=100{return Err(format!("Quality guard: {:.1} dB below {:.1} dB target even at maximum quality. Original retained.",score,s.min_psnr));}
-        q=(q+2).min(100);
+    let mut audit=crate::PhotoAudit{decision:"encoded".into(),intent:plan.intent.into(),source_format:policy::detect(bytes).name().into(),
+        source_width:Some(w),source_height:Some(h),native_bit_depth:Some(native_depth),resized,source_bytes:bytes.len() as u64,..Default::default()};
+    let (out,score)=match fmt {
+        "jpg"=>{
+            let r=search::adaptive_jpeg(&src,s,progress)?;
+            if !policy::icc_is_srgb(src.icc.as_deref()) {audit.limitations.push("Luminance metrics assume sRGB primaries; the embedded profile is not sRGB, so metric values are code-value safeguards, not calibrated color differences.".into());}
+            audit.method=if r.entropy_optimized {"jpeg_adaptive_search+in_house_huffman".into()} else {"jpeg_adaptive_search".into()};
+            audit.reason_code="quality_guards_passed".into();
+            audit.quality_kind="perceptual_checked".into();
+            audit.actual_jpeg_quality=Some(r.quality);
+            audit.candidate_count=r.trials.len() as u32;
+            audit.trials=r.trials;
+            audit.thresholds=Some(r.thresholds);
+            audit.policy_version=Some(crate::photo_opt::quality::POLICY_VERSION.into());
+            let psnr=Some(r.metrics.psnr.unwrap_or(99.0));
+            audit.metrics=Some(r.metrics);
+            if r.quality!=s.jpeg_quality {src.notes.push(format!("Adaptive search selected JPEG quality {} (nominal {}); all fidelity guards passed on the final decoded file.",r.quality,s.jpeg_quality));}
+            (r.bytes,psnr)
+        }
+        "png"=>{
+            progress("Encoding PNG");
+            // Balanced PNG compression is still lossless and avoids expensive best-level searches.
+            let base=encode(&src.image,fmt,0,&src,s,CompressionType::Default)?;
+            audit.quality_kind="lossless_prepared".into();
+            audit.reason_code="lossless_encoding".into();
+            audit.candidate_count=1;
+            let mut out=base;
+            audit.method="png_encoder".into();
+            match own_png::optimize(&out,progress) {
+                Ok(o)=>{
+                    progress("Independently decoding optimized PNG");
+                    if verify::independent_equal(&out,&o.bytes).is_ok(){audit.method=format!("png_encoder+in_house_deflate ({})",o.strategy);audit.candidate_count+=o.candidates;out=o.bytes;}
+                    else {audit.limitations.push("In-house PNG recompression was discarded because independent verification disagreed.".into());}
+                }
+                Err(_)=>{}
+            }
+            (out,None)
+        }
+        "webp"=>{progress("Encoding WEBP");audit.method="webp_lossless_encoder".into();audit.quality_kind="lossless_prepared".into();audit.reason_code="lossless_encoding".into();audit.candidate_count=1;
+            if src.image.color().bits_per_pixel()/u16::from(src.image.color().channel_count())>8 {audit.limitations.push("WebP stores 8 bits per channel; higher source precision was reduced.".into());}
+            (encode(&src.image,fmt,0,&src,s,CompressionType::Default)?,None)}
+        _=>return Err("Invalid photo format.".into())
     };
     if out.len()>=bytes.len(){src.notes.push("Encoded output is not smaller than the source. Retained for review; file size does not cancel processing.".into());}
     progress("Verifying embedded metadata");
     let metadata=Some(photo_metadata(&src,&out,fmt,s.preserve_metadata));
-    Ok(Output{bytes:out,info:Info{extension:fmt.into(),width:nw,height:nh,notes:src.notes,psnr:score,skipped:false,metadata}})
+    audit.accepted_bytes=Some(out.len() as u64);
+    audit.metadata_status=if s.preserve_metadata {"transferred_supported_blocks".into()} else {"optional_metadata_omitted".into()};
+    Ok(Output{bytes:out,info:Info{extension:fmt.into(),width:nw,height:nh,notes:src.notes,psnr:score,skipped:false,metadata,photo_audit:Some(audit)}})
 }
 
 // ICC v2 matrix/TRC profile from published D50-adapted RGB primaries. Keeps
