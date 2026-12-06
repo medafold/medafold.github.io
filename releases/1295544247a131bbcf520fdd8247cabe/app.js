@@ -1,7 +1,7 @@
 // Browser boundary: workspace state, file permissions and presentation only.
 // All decoding, encoding, pixel comparison and embedded metadata inspection are Rust/WASM.
 const $=id=>document.getElementById(id);
-const ENGINE_BUILD='1e9762b950d5869e7358919d48634be2';
+const ENGINE_BUILD='1295544247a131bbcf520fdd8247cabe';
 const WORKER_URL=new URL('./worker.js',import.meta.url);
 const controls=['photoFormat','jpegQuality','photoMaxEdge','minPsnr','preserveMetadata','timeBudget','allowColorLoss','videoQp','videoMaxEdge','videoPreset','videoBitrate','sidecar','autoSave','suffix'];
 const profiles={quality:[94,0,38,20,0,'balanced'],balanced:[90,2560,35,24,1920,'balanced'],compact:[84,1920,30,29,1280,'fast']};
