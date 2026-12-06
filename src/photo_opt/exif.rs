@@ -132,7 +132,9 @@ impl Tiff<'_> {
             for e in es {
                 let (typ, count, at) = self.layout(e)?;
                 let size = count as usize * unit(typ).unwrap_or(1);
-                self.data.push((at, at + size, at == e + 8));
+                // TIFF stores a value inline exactly when it fits in 4 bytes;
+                // the offset's numeric value never decides this.
+                self.data.push((at, at + size, size <= 4));
                 if SUB_IFDS.contains(&self.r16(e)?) {
                     if !matches!(typ, 4 | 13) || count != 1 { return Err("EXIF: unexpected sub-directory pointer".into()); }
                     todo.push(usize::try_from(self.r32(e + 8)?).map_err(|_| "EXIF")?);
@@ -518,6 +520,25 @@ pub(crate) mod tests {
                 // The dry run never touches the caller's block.
                 let _ = check(&bad, &G);
             }
+        }
+    }
+
+    /// An out-of-line value (a rational, 8 bytes) whose offset points at its
+    /// own entry's value slot would otherwise look inline and spill into the
+    /// next directory entry.
+    #[test]
+    fn out_of_line_value_pointing_at_its_own_slot_is_rejected() {
+        for le in [true, false] {
+            let src = build(le,
+                &[(X_RESOLUTION, 5, rational(le, 18, 131_377)), (0x0131, 2, b"Software v1\0".to_vec()), (Y_RESOLUTION, 5, rational(le, 18, 131_377))],
+                &[]);
+            assert!(check(&src, &G).is_ok());
+            let xr = entry_of(&src, X_RESOLUTION);
+            let mut bad = src.clone();
+            set32(&mut bad, xr + 8, (xr + 8) as u32);
+            let mut t = bad.clone();
+            assert!(update(&mut t, &Geometry { out_w: 120, out_h: 80, ..G }).is_err(), "le={le}");
+            assert_eq!(t[xr + 12..xr + 24], bad[xr + 12..xr + 24], "the following entry is never overwritten");
         }
     }
 
