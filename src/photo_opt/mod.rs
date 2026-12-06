@@ -303,7 +303,7 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Option<Ou
         SourceFormat::Jpeg => {
             // Every APPn/COM segment in the file, including any between the
             // scans of a progressive JPEG.
-            let segments = match jpeg::container_check(bytes) { Ok(v) => v, Err(e) => return structural(e) };
+            let segments = match jpeg::container_check(bytes).and_then(|(v, t)| jpeg::appended(t).map(|()| v)) { Ok(v) => v, Err(e) => return structural(e) };
             let aux = crate::gainmap::jpeg_aux(bytes);
             if aux.gain_map || aux.multi_picture {
                 return keep("auxiliary_images", "this JPEG carries a gain map or auxiliary images that Auto will not discard. Choose explicit JPEG output to convert the primary image with the documented limitations.".into(), vec!["Gain-map / multi-picture JPEG".into()]);
