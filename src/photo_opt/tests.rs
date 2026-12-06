@@ -696,3 +696,22 @@ fn invalid_policy_settings_are_rejected() {
     assert!(convert_native(&j, "a.jpg", &Settings { photo_fidelity: "lossless".into(), ..auto() }).is_err());
     assert!(convert_native(&j, "a.jpg", &Settings { jpeg_search: "fast".into(), ..auto() }).is_err());
 }
+
+#[test]
+fn a_failing_candidate_that_is_already_too_large_stops_the_search() {
+    // Unreachable PSNR, and a q95 re-encode of a q8 JPEG is larger than the source.
+    let j = jpeg(600, 300, 8);
+    let s = Settings { photo_max_edge: 590, jpeg_quality: 95, min_psnr: 60.0, ..auto() };
+    let o = convert_native(&j, "s.jpg", &s).unwrap();
+    assert!(o.info.skipped && o.bytes.is_empty(), "retained, not an error");
+    let a = audit(&o);
+    assert_eq!(a.reason_code, "no_size_benefit");
+    assert_eq!(a.trials.len(), 1, "no higher quality is tried: {:?}", a.trials);
+    assert!(o.info.notes.iter().any(|n| n.contains("too large to be useful")), "{:?}", o.info.notes);
+    // Same-size re-encode: the exact result stands, with the trial recorded.
+    let o = convert_native(&j, "s.jpg", &Settings { min_psnr: 60.0, ..balanced() }).unwrap();
+    assert_eq!(audit(&o).quality_kind, "exact_coefficients");
+    assert!(!audit(&o).trials.is_empty());
+    // Explicit conversions have no size limit: their error semantics are
+    // covered by v04_failed_guards_at_every_quality_return_an_error.
+}

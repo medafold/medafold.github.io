@@ -30,6 +30,17 @@ use crate::{QualityTrial, Settings};
 use image::codecs::png::CompressionType;
 use image::GenericImageView;
 
+/// Why no candidate was accepted.
+pub(crate) enum SearchError {
+    /// An encode/decode failure or a guard failure at every tried quality.
+    Failed(String),
+    /// Every tried candidate failed a guard and the last one was already at
+    /// least `size_limit`: no higher quality could be useful.
+    TooLarge { message: String, trials: Vec<QualityTrial> },
+}
+impl From<String> for SearchError { fn from(e: String) -> Self { SearchError::Failed(e) } }
+impl From<&str> for SearchError { fn from(e: &str) -> Self { SearchError::Failed(e.into()) } }
+
 pub(crate) struct SearchOutcome {
     pub bytes: Vec<u8>,
     pub quality: u8,
@@ -92,7 +103,10 @@ pub(crate) fn next(plan: &Plan, tried: &[(u8, bool)]) -> Option<u8> {
 
 struct Accepted { bytes: Vec<u8>, quality: u8, metrics: quality::Metrics }
 
-pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut(&str)) -> Result<SearchOutcome, String> {
+/// `size_limit`: when a candidate that fails a guard is already at least this
+/// large, no higher quality can be useful (file size grows with quality), so
+/// the search ends there; passing candidates are still bisected downward.
+pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, size_limit: Option<u64>, progress: &mut dyn FnMut(&str)) -> Result<SearchOutcome, SearchError> {
     let im = &src.image;
     let (w, h) = im.dimensions();
     let color = im.color().has_color();
@@ -104,7 +118,7 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
     let channels = if color { 3 } else { 1 };
     let estimate = budget::adaptive_estimate(w, h, channels as u64);
     if estimate > budget::ADAPTIVE_LIMIT {
-        return Err(format!("Adaptive JPEG working memory estimate {} MiB exceeds the {} MiB limit. Reduce output resolution.", estimate >> 20, budget::ADAPTIVE_LIMIT >> 20));
+        return Err(SearchError::Failed(format!("Adaptive JPEG working memory estimate {} MiB exceeds the {} MiB limit. Reduce output resolution.", estimate >> 20, budget::ADAPTIVE_LIMIT >> 20)));
     }
     let fidelity = quality::Fidelity::parse(&s.photo_fidelity).ok_or("Invalid fidelity policy.")?;
     let mode = Mode::parse(&s.jpeg_search).ok_or("Invalid JPEG search mode.")?;
@@ -114,14 +128,15 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
     let mut tried: Vec<(u8, bool)> = Vec::new();
     let mut best: Option<Accepted> = None;
     let mut last_failure = String::new();
+    let mut too_large = false;
     while let Some(q) = next(&plan, &tried) {
         progress(&format!("Encoding JPG · quality {q}"));
         let bytes = encode(im, "jpg", q, src, s, CompressionType::Default)?;
         progress(&format!("Decoding JPEG candidate · quality {q}"));
         let decoded = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
         if decoded.dimensions() != (w, h) { return Err("Decoded JPEG candidate has unexpected dimensions.".into()); }
-        let cand = if color { decoded.to_rgb8().into_raw() } else { decoded.to_luma8().into_raw() };
-        drop(decoded);
+        // Moves the buffer when the decoder already produced this layout.
+        let cand = if color { decoded.into_rgb8().into_raw() } else { decoded.into_luma8().into_raw() };
         progress(&format!("Comparing pixels · quality {q}"));
         let a = quality::Image { width: w as usize, height: h as usize, channels, data: &reference };
         let b = quality::Image { width: w as usize, height: h as usize, channels, data: &cand };
@@ -130,7 +145,15 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
         let passed = verdict.is_ok();
         tried.push((q, passed));
         trials.push(QualityTrial { quality: q, bytes: bytes.len() as u64, passed, detail: verdict.clone().err().unwrap_or_else(|| "all guards passed".into()) });
-        if let Err(e) = verdict { last_failure = format!("{e} at JPEG quality {q}"); continue; }
+        if let Err(e) = verdict {
+            last_failure = format!("{e} at JPEG quality {q}");
+            if size_limit.is_some_and(|l| bytes.len() as u64 >= l) && best.is_none() {
+                last_failure.push_str(&format!("; that candidate ({} bytes) is already too large to be useful, so higher qualities were not tried", bytes.len()));
+                too_large = true;
+                break;
+            }
+            continue;
+        }
         // Smallest passing file wins; on equal size the higher quality.
         let better = match &best { None => true, Some(b) => bytes.len() < b.bytes.len() || (bytes.len() == b.bytes.len() && q > b.quality) };
         if better { best = Some(Accepted { bytes, quality: q, metrics }); }
@@ -141,7 +164,8 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
             let (bytes, entropy_optimized) = match jpeg::optimize(&a.bytes) { Ok(o) if o.bytes.len() < a.bytes.len() => (o.bytes, true), _ => (a.bytes, false) };
             Ok(SearchOutcome { bytes, quality: a.quality, metrics: a.metrics, thresholds, trials, entropy_optimized, policy_version: fidelity.policy_version(), mode })
         }
-        None => Err(format!("Quality guard: {last_failure}; no tried JPEG quality passed every fidelity check. Original retained.")),
+        None if too_large => Err(SearchError::TooLarge { message: format!("Quality guard: {last_failure}."), trials }),
+        None => Err(SearchError::Failed(format!("Quality guard: {last_failure}; no tried JPEG quality passed every fidelity check. Original retained."))),
     }
 }
 

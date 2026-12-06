@@ -343,7 +343,9 @@ pub(crate) fn convert_with_progress(bytes:&[u8],ext:&str,s:&Settings,progress:&m
 }
 /// Conversion through decoded pixels: explicit format selection, or a
 /// format-preserving Auto resize. `target` is the resolved output format.
-pub(crate) struct Plan<'a> { pub target:&'a str, pub orient:bool, pub intent:&'static str }
+/// `size_limit`: Auto only; a JPEG candidate at least this large is useless, so
+/// the quality search does not climb past a failing candidate of that size.
+pub(crate) struct Plan<'a> { pub target:&'a str, pub orient:bool, pub intent:&'static str, pub size_limit:Option<u64> }
 pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mut dyn FnMut(&str),reference:Option<&mut dyn FnMut(&[u8])>)->Result<Output>{
     use crate::photo_opt::{search, policy};
     progress("Decoding source image");
@@ -412,7 +414,18 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
         source_width:Some(w),source_height:Some(h),native_bit_depth:Some(native_depth),resized,source_bytes:bytes.len() as u64,..Default::default()};
     let (out,score)=match fmt {
         "jpg"=>{
-            let r=search::adaptive_jpeg(&src,s,progress)?;
+            let r=match search::adaptive_jpeg(&src,s,plan.size_limit,progress) {
+                Ok(r)=>r,
+                Err(search::SearchError::Failed(e))=>return Err(e),
+                // Auto only (a size limit was given): nothing useful exists.
+                // Report it as a skipped result with the trials; the caller
+                // keeps the original or the exact result.
+                Err(search::SearchError::TooLarge{message,trials})=>{
+                    audit.decision="retained_original".into();audit.reason_code="no_size_benefit".into();audit.method="jpeg_adaptive_search".into();
+                    audit.quality_kind="not_verified".into();audit.candidate_count=trials.len() as u32;audit.trials=trials;
+                    return Ok(Output{bytes:Vec::new(),info:Info{extension:fmt.into(),width:nw,height:nh,notes:vec![message],psnr:None,skipped:true,metadata:None,photo_audit:Some(audit)}});
+                }
+            };
             if !policy::icc_is_srgb(src.icc.as_deref()) {audit.limitations.push("Luminance metrics assume sRGB primaries; the embedded profile is not sRGB, so metric values are code-value safeguards, not calibrated color differences.".into());}
             audit.method=if r.entropy_optimized {"jpeg_adaptive_search+in_house_huffman".into()} else {"jpeg_adaptive_search".into()};
             audit.reason_code="quality_guards_passed".into();
