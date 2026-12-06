@@ -82,15 +82,11 @@ fn u04_unsupported_formats_are_retained_not_converted() {
     let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(40, 30, photo(40, 30)).unwrap());
     let mut webp = Vec::new();
     im.write_to(&mut Cursor::new(&mut webp), image::ImageFormat::WebP).unwrap();
-    let mut tiff = Vec::new();
-    im.write_to(&mut Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
-    for (b, name, ext) in [(&webp, "a.webp", "webp"), (&tiff, "a.tif", "tiff")] {
-        for edge in [0u32, 1920] {
-            let o = convert_native(b, name, &Settings { photo_max_edge: edge, ..auto() }).unwrap();
-            assert!(o.info.skipped && o.bytes.is_empty(), "{name}");
-            assert_eq!(o.info.extension, ext);
-            assert_eq!(audit(&o).reason_code, "unsupported_format");
-        }
+    for edge in [0u32, 1920] {
+        let o = convert_native(&webp, "a.webp", &Settings { photo_max_edge: edge, ..auto() }).unwrap();
+        assert!(o.info.skipped && o.bytes.is_empty());
+        assert_eq!(o.info.extension, "webp");
+        assert_eq!(audit(&o).reason_code, "unsupported_format");
     }
     // Extension lies: detected format wins.
     let src = jpeg(32, 32, 80);
@@ -268,6 +264,33 @@ fn exact_route_carries_position_independent_data_after_eoi() {
     let mpf = [insert_after_soi(&base, &segment(0xe2, b"MPF\0MM\0*\0\0\0\x08\0\0")), base.clone()].concat();
     let o = convert_native(&mpf, "t.jpg", &auto()).unwrap();
     assert!(o.info.skipped && o.info.notes[0].contains("MPF"), "{:?}", o.info.notes);
+}
+
+#[test]
+fn auto_converts_formats_without_a_format_preserving_path() {
+    // TIFF (like HEIF) is converted, not retained: lossless PNG, at original
+    // size and with a cap, even when the result is larger.
+    let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(300, 200, photo(300, 200)).unwrap());
+    let mut tiff = Vec::new();
+    im.write_to(&mut Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
+    for (edge, size) in [(0u32, (300, 200)), (1920, (300, 200)), (150, (150, 100))] {
+        let o = convert_native(&tiff, "a.tif", &Settings { photo_max_edge: edge, ..auto() }).unwrap();
+        assert!(!o.info.skipped && !o.bytes.is_empty(), "{:?}", o.info.notes);
+        assert_eq!((o.info.extension.as_str(), o.info.width, o.info.height), ("png", size.0, size.1));
+        assert!(o.info.notes[0].starts_with("Auto converts TIFF to lossless PNG"));
+        assert_eq!(audit(&o).source_format, "TIFF");
+        if edge != 150 { assert_eq!(image::load_from_memory(&o.bytes).unwrap().to_rgb8().as_raw(), im.as_bytes()); }
+    }
+    // The HEIF target: JPEG through the guarded search, PNG when transparent.
+    let plan = crate::photo::Plan { target: "auto", orient: true, intent: "optimize_exact" };
+    let opaque = png_bytes(&im, CompressionType::Default, FilterType::Adaptive);
+    let o = crate::photo::transform(&opaque, "png", &auto(), &plan, &mut |_| {}, None).unwrap();
+    assert_eq!((o.info.extension.as_str(), audit(&o).quality_kind.as_str()), ("jpg", "perceptual_checked"));
+    let mut rgba = im.to_rgba8();
+    for (i, p) in rgba.pixels_mut().enumerate() { p[3] = (i % 256) as u8; }
+    let alpha = png_bytes(&DynamicImage::ImageRgba8(rgba), CompressionType::Default, FilterType::Adaptive);
+    let o = crate::photo::transform(&alpha, "png", &auto(), &plan, &mut |_| {}, None).unwrap();
+    assert_eq!(o.info.extension, "png");
 }
 
 #[test]

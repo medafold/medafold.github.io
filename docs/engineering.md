@@ -22,13 +22,14 @@
 For non-fragmented MP4, the muxer reconstructs media samples and chunk offsets and copies original AAC samples. It retains the movie and track headers (including times/rotation), simple edit lists, audio timing, ordinary user metadata and safe sample-entry color/aspect tags. Video is coded with I/P frames in display order and reconstructed timing. The output moov is at the end; it is not optimized for progressive streaming. No unsupported track is silently removed. Unknown format/codec details must be checked against representative files.
 
 ## Quality-first photo engine (`src/photo_opt`)
+HEIF and TIFF have no format-preserving optimizer and are not broadly viewable, so Auto converts them for compatibility (the pre-optimizer Auto mapping): HEIF to JPEG through the guarded quality search (PNG when the image has transparency), TIFF to lossless PNG, resized to the selected maximum edge. These conversions are kept even when larger than the source, with a note; the never-larger rule applies to format-preserving results.
 Pure Rust, no `unsafe`, no new runtime dependencies. The intent is derived from the actual settings (never from the preset label):
 
 | Settings | Intent | JPEG source | PNG source | Other sources |
 |---|---|---|---|---|
-| Auto, original size | `optimize_exact` | Huffman-only optimization; coefficients verified | IDAT re-compression; samples verified | Original retained |
-| Auto, max edge, image within limit | `optimize_adaptive` | Same as Auto, original size | same | Original retained |
-| Auto, max edge, image above limit | `optimize_adaptive` | Container gate, resize, guarded JPEG search (quality floor) | Container gate, resize, existing PNG encoder | WebP: container gate, resize, lossless; others retained |
+| Auto, original size | `optimize_exact` | Huffman-only optimization; coefficients verified | IDAT re-compression; samples verified | HEIF → JPEG (guarded search; PNG if transparent), TIFF → lossless PNG; WebP retained |
+| Auto, max edge, image within limit | `optimize_adaptive` | Same as Auto, original size | same | Same as Auto, original size |
+| Auto, max edge, image above limit | `optimize_adaptive` | Container gate, resize, guarded JPEG search (quality floor) | Container gate, resize, existing PNG encoder | WebP: container gate, resize, lossless; HEIF/TIFF: resized compatibility conversion as above |
 | JPEG / PNG / WebP | `explicit_transform` | Existing conversion semantics (larger output kept for review) | same | same |
 
 Modules:
