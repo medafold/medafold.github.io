@@ -73,7 +73,7 @@ fn p05_p06_strict_auto_png_smaller_exact_then_retained() {
     let again = convert_native(&o.bytes, "b.png", &auto()).unwrap();
     assert!(again.info.skipped && again.bytes.is_empty());
     assert_eq!(audit(&again).decision, "retained_original");
-    assert_eq!(audit(&again).reason_code, "already_efficient");
+    assert_eq!(audit(&again).reason_code, "no_gain_found");
     assert_eq!((again.info.width, again.info.height, again.info.extension.as_str()), (70, 50, "png"));
 }
 
@@ -253,6 +253,12 @@ fn metadata_off_removes_optional_metadata_in_exact_mode() {
     assert_eq!(image::load_from_memory(&j).unwrap().as_bytes(), image::load_from_memory(&off.bytes).unwrap().as_bytes());
     let mut d = image::ImageReader::new(std::io::Cursor::new(&off.bytes)).with_guessed_format().unwrap().into_decoder().unwrap();
     assert_eq!(d.orientation().unwrap().to_exif(), 6, "display orientation kept");
+    // Metadata after the scan is never left in a file reported as reduced:
+    // the untouched original is retained instead.
+    let late = insert_before_eoi(&j, &segment(0xfe, b"late serial 456"));
+    let off = convert_native(&late, "a.jpg", &Settings { preserve_metadata: false, ..auto() }).unwrap();
+    assert!(off.info.skipped && off.bytes.is_empty(), "{:?}", off.info.notes);
+    assert!(off.info.notes.iter().any(|n| n.contains("original, with its metadata, is unchanged")));
     // PNG text chunks are removed; samples stay identical. Works even when
     // the image data itself cannot be compressed further.
     let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(40, 30, photo(40, 30)).unwrap());
@@ -316,4 +322,67 @@ fn independent_verifier_rejects_tampered_candidates() {
     // Same pixels but an EXIF payload added: metadata mismatch is detected.
     let with_exif = insert_after_soi(&opt, &segment(0xe1, &exif_orientation6()));
     assert!(verify::independent_equal(&src, &with_exif).is_err());
+}
+
+fn with_jfif_density(mut j: Vec<u8>, units: u8, x: u16, y: u16) -> Vec<u8> {
+    assert_eq!(&j[6..11], b"JFIF\0");
+    j[13] = units; j[14..16].copy_from_slice(&x.to_be_bytes()); j[16..18].copy_from_slice(&y.to_be_bytes());
+    j
+}
+fn insert_before_eoi(j: &[u8], seg: &[u8]) -> Vec<u8> { let mut o = j[..j.len() - 2].to_vec(); o.extend_from_slice(seg); o.extend_from_slice(&[0xff, 0xd9]); o }
+fn png_with(w: u32, h: u32, extra: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    png::tests::make_png(w, h, 8, 2, &photo(w, h), extra)
+}
+
+#[test]
+fn auto_resize_inspects_metadata_after_the_first_scan() {
+    let base = jpeg(600, 300, 95);
+    let xmp_late = insert_before_eoi(&base, &segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x/>"));
+    let o = convert_native(&xmp_late, "l.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "metadata_not_transferable"));
+    assert!(audit(&o).limitations.iter().any(|l| l.contains("after the first scan")));
+    // Unknown segments between/after scans block even with preservation off.
+    let unknown_late = insert_before_eoi(&base, &segment(0xe9, b"VENDOR\0x"));
+    let o = convert_native(&unknown_late, "u.jpg", &Settings { photo_max_edge: 256, preserve_metadata: false, ..auto() }).unwrap();
+    assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "unsupported_structure"));
+}
+
+#[test]
+fn auto_resize_png_uses_a_conservative_chunk_allowlist() {
+    for (k, v) in [(b"sCAL", b"\x010.5\x000.5".to_vec()), (b"oFFs", vec![0; 9]), (b"bKGD", vec![0, 1, 0, 2, 0, 3]), (b"sBIT", vec![8, 8, 8]), (b"pHYs", [0, 0, 11, 196, 0, 0, 5, 226, 1].to_vec())] {
+        let p = png_with(600, 300, &[(k, v)]);
+        for preserve in [true, false] {
+            let o = convert_native(&p, "c.png", &Settings { photo_max_edge: 256, preserve_metadata: preserve, ..auto() }).unwrap();
+            assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "metadata_not_transferable"), "{}", String::from_utf8_lossy(k));
+            assert!(audit(&o).limitations.iter().any(|l| l.as_bytes() == k), "{:?}", audit(&o).limitations);
+        }
+    }
+    // Square pHYs (3780 px/m = 96 dpi) is rescaled so the physical size is
+    // unchanged. (The fixture also has a tEXt chunk, so preservation is off.)
+    let p = png_with(600, 300, &[(b"pHYs", [0, 0, 14, 196, 0, 0, 14, 196, 1].to_vec())]);
+    let o = convert_native(&p, "d.png", &Settings { photo_max_edge: 256, preserve_metadata: false, ..auto() }).unwrap();
+    assert_eq!((o.info.width, o.info.skipped), (256, false), "{:?}", o.info.notes);
+    let parsed = png::chunks::parse(&o.bytes).unwrap();
+    let c = parsed.chunks.iter().find(|c| &c.kind == b"pHYs").expect("pHYs carried");
+    let d = &o.bytes[c.data.0..c.data.1];
+    assert_eq!((u32::from_be_bytes([d[0], d[1], d[2], d[3]]), u32::from_be_bytes([d[4], d[5], d[6], d[7]]), d[8]), (1613, 1613, 1));
+}
+
+#[test]
+fn auto_resize_jpeg_keeps_physical_density_and_refuses_lossy_metadata_cases() {
+    let j = with_jfif_density(jpeg(600, 300, 95), 1, 300, 300);
+    let o = convert_native(&j, "d.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert!(!o.info.skipped);
+    let f = jfif(&o.bytes).unwrap();
+    assert_eq!((f.units, f.x, f.y), (1, 128, 128));
+    for (u, x, y) in [(0u8, 1u16, 2u16), (1, 300, 200)] {
+        let o = convert_native(&with_jfif_density(jpeg(600, 300, 95), u, x, y), "n.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+        assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "metadata_not_transferable"));
+    }
+    // XMP cannot be updated when pixels are rotated upright: retained while preservation is on.
+    let j = insert_after_soi(&insert_after_soi(&jpeg(600, 300, 95), &segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x/>")), &segment(0xe1, &exif_orientation6()));
+    let o = convert_native(&j, "x.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "metadata_not_transferable"));
+    let o = convert_native(&j, "x.jpg", &Settings { photo_max_edge: 256, preserve_metadata: false, ..auto() }).unwrap();
+    assert_eq!((o.info.width, o.info.height, o.info.skipped), (128, 256, false));
 }

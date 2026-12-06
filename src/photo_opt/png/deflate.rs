@@ -277,17 +277,12 @@ fn emit_block(w: &mut BitWriter, input: &[u8], syms: &[Sym], h: &Hist, plan: Pla
     }
 }
 
-/// Deterministic effort derived only from input size.
+/// Deterministic match-search effort.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Effort { pub max_chain: u32, pub nice: u32, pub lazy: u32 }
 impl Effort {
-    /// Cheap pass used only to rank filter strategies.
-    pub const PROBE: Effort = Effort { max_chain: 8, nice: 32, lazy: 8 };
-    pub fn for_len(n: usize) -> Self {
-        if n <= 1 << 20 { Effort { max_chain: 256, nice: 258, lazy: 128 } }
-        else if n <= 8 << 20 { Effort { max_chain: 128, nice: 258, lazy: 64 } }
-        else { Effort { max_chain: 32, nice: 64, lazy: 16 } }
-    }
+    /// Effort used by the bounded palette / low-bit fallback.
+    pub const FALLBACK: Effort = Effort { max_chain: 64, nice: 258, lazy: 32 };
 }
 
 const WSIZE: usize = 32768;
@@ -437,7 +432,7 @@ mod tests {
     use super::super::inflate::{inflate_raw, inflate_zlib};
     fn rng(seed: u64) -> impl FnMut() -> u64 { let mut s = seed; move || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s } }
     fn roundtrip(data: &[u8]) {
-        for e in [Effort::for_len(0), Effort::for_len(10 << 20), Effort { max_chain: 1, nice: 3, lazy: 3 }] {
+        for e in [Effort::FALLBACK, Effort { max_chain: 1024, nice: 258, lazy: 258 }, Effort { max_chain: 1, nice: 3, lazy: 3 }] {
             let z = zlib_compress(data, e);
             assert_eq!(inflate_zlib(&z, data.len()).unwrap(), data);
             // Independent decoder (miniz_oxide via the image crate's png stack is
@@ -469,8 +464,8 @@ mod tests {
     #[test]
     fn compresses_and_is_deterministic() {
         let data: Vec<u8> = (0..200_000).map(|i| ((i * 7) % 61) as u8).collect();
-        let a = zlib_compress(&data, Effort::for_len(data.len()));
-        let b = zlib_compress(&data, Effort::for_len(data.len()));
+        let a = zlib_compress(&data, Effort::FALLBACK);
+        let b = zlib_compress(&data, Effort::FALLBACK);
         assert_eq!(a, b);
         assert!(a.len() < data.len() / 20);
         assert!(inflate_raw(&a[2..a.len() - 4], data.len()).is_ok());

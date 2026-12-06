@@ -1,14 +1,17 @@
 //! Exact (lossless, sample-preserving) PNG optimizer.
 //!
-//! Only the IDAT encoding changes: rows are re-filtered with bounded
-//! deterministic strategies and recompressed with the in-house DEFLATE
-//! encoder. Every other chunk is copied byte-for-byte in its original order.
+//! Only the IDAT encoding changes; every other chunk is copied byte-for-byte
+//! in its original order. The default path re-encodes the image data with
+//! the existing `image` PNG encoder (single pass) and splices the resulting
+//! zlib stream into the original chunk layout. Layouts that encoder cannot
+//! reproduce exactly (palette, bit depth below 8, tRNS expansion) use the
+//! in-house DEFLATE encoder on the original filters, within a small budget.
 pub(crate) mod chunks;
 pub(crate) mod deflate;
 pub(crate) mod filters;
 pub(crate) mod inflate;
 
-use crate::photo_opt::{budget, OptError};
+use crate::photo_opt::{budget, verify, OptError};
 use chunks::{Header, Parsed};
 use filters::Strategy;
 
@@ -77,88 +80,113 @@ fn assemble(bytes: &[u8], parsed: &Parsed, zlib: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn strategies(h: &Header, raw_len: usize, original: &[u8]) -> Vec<Strategy> {
-    let mut list = if raw_len > 16 << 20 {
-        vec![Strategy::Original, Strategy::MinSum]
-    } else if h.color_type == 3 || h.bit_depth < 8 {
-        vec![Strategy::Original, Strategy::Fixed(0), Strategy::MinSum]
-    } else {
-        vec![Strategy::Original, Strategy::Fixed(0), Strategy::MinSum, Strategy::Entropy]
-    };
-    if original.iter().all(|&t| t == 0) { list.retain(|s| *s != Strategy::Fixed(0)); }
-    list
-}
+/// Filtered-data budget for the in-house fallback encoder (palette and
+/// low-bit-depth layouts). Larger files are retained.
+pub(crate) const OWN_ENCODER_LIMIT: usize = 1 << 20;
 
 /// Produce a strictly smaller, exactly equivalent PNG or explain why not.
 pub(crate) fn optimize(bytes: &[u8], progress: &mut dyn FnMut(&str)) -> Result<PngOptimized, OptError> {
     progress("Inspecting PNG structure");
-    let (parsed, raw, types) = decode_raw(bytes)?;
+    let parsed = chunks::parse(bytes)?;
+    let h = parsed.header;
+    if h.interlace != 0 { return Err(OptError::Unsupported("interlaced (Adam7) PNG".into())); }
+    budget::check_dimensions(h.width, h.height)?;
+    let stride = h.stride().ok_or_else(|| OptError::Corrupt("PNG row size overflow".into()))?;
+    let filtered_len = stride.checked_add(1).and_then(|s| s.checked_mul(h.height as usize)).ok_or_else(|| OptError::Corrupt("PNG image size overflow".into()))?;
+    budget::check_png_raw(filtered_len)?;
+    let idat_len: usize = parsed.chunks[parsed.first_idat..=parsed.last_idat].iter().map(|c| c.data.1 - c.data.0).sum();
+    if h.color_type != 3 && h.bit_depth >= 8 {
+        match existing_encoder(bytes, &parsed, filtered_len, idat_len, progress) {
+            Err(OptError::Unsupported(_)) => {} // layout not reproducible: fall through
+            r => return r,
+        }
+    }
+    own_encoder(bytes, &parsed, filtered_len, idat_len, progress)
+}
+
+/// Default path: decode with the established decoder, re-encode once with the
+/// existing encoder, splice the zlib stream, then verify.
+fn existing_encoder(bytes: &[u8], parsed: &Parsed, filtered_len: usize, idat_len: usize, progress: &mut dyn FnMut(&str)) -> Result<PngOptimized, OptError> {
+    use image::{codecs::png::{CompressionType, FilterType, PngEncoder}, ImageDecoder, ImageEncoder};
+    progress("Decoding PNG samples");
+    let mut d = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| OptError::Corrupt(format!("PNG: {e}")))?;
+    let icc = d.icc_profile().ok().flatten().map(|v| verify::sha256(&v));
+    let exif = d.exif_metadata().ok().flatten().map(|v| verify::sha256(&v));
+    let (w, hgt) = d.dimensions();
+    let color = d.color_type();
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(d.total_bytes() as usize).map_err(|_| OptError::Budget("decode allocation failed".into()))?;
+    buf.resize(d.total_bytes() as usize, 0);
+    d.read_image(&mut buf).map_err(|e| OptError::Corrupt(format!("PNG: {e}")))?;
+    progress("Re-encoding PNG image data (single pass)");
+    let mut enc_out = Vec::new();
+    PngEncoder::new_with_quality(&mut enc_out, CompressionType::Default, FilterType::Adaptive)
+        .write_image(&buf, w, hgt, color.into()).map_err(|e| OptError::Unsupported(format!("encoder: {e}")))?;
+    let enc = chunks::parse(&enc_out).map_err(|e| OptError::Verify(format!("encoder output: {e}")))?;
+    let ihdr = |p: &Parsed, b: &[u8]| { let c = &p.chunks[0]; b[c.data.0..c.data.1].to_vec() };
+    if ihdr(&enc, &enc_out) != ihdr(parsed, bytes) { return Err(OptError::Unsupported("decoder expands this sample layout".into())); }
+    let mut zlib = Vec::new();
+    for c in &enc.chunks[enc.first_idat..=enc.last_idat] { zlib.extend_from_slice(&enc_out[c.data.0..c.data.1]); }
+    drop(enc_out);
+    if zlib.len() >= idat_len { return Err(OptError::NoGain); }
+    // Strict structural check of the new stream (exact length, Adler-32).
+    inflate::inflate_zlib(&zlib, filtered_len).map_err(|e| OptError::Verify(format!("new zlib stream: {e}")))?;
+    let out = assemble(bytes, parsed, &zlib);
+    progress("Independently decoding optimized PNG");
+    let cand = verify::independent_digest(&out)?;
+    let orig = verify::DecodedDigest { width: w, height: hgt, color: format!("{color:?}"), digest: verify::sha256(&buf), icc, exif };
+    if cand != orig { return Err(OptError::Verify("independent decoder disagrees on samples or metadata".into())); }
+    verify_chunks(parsed, bytes, &out)?;
+    Ok(PngOptimized { bytes: out, header: parsed.header, strategy: "existing encoder, adaptive filters".into(), candidates: 1, chunk_names: parsed.chunks.iter().map(|c| c.name()).collect() })
+}
+
+/// Fallback for palette / low-bit layouts: in-house DEFLATE on the original
+/// filters and on filter None, bounded by `OWN_ENCODER_LIMIT`.
+fn own_encoder(bytes: &[u8], parsed: &Parsed, filtered_len: usize, idat_len: usize, progress: &mut dyn FnMut(&str)) -> Result<PngOptimized, OptError> {
+    if filtered_len > OWN_ENCODER_LIMIT {
+        return Err(OptError::Budget(format!("no improvement attempted: palette / low-bit-depth PNG data above the {} KiB fast-path budget", OWN_ENCODER_LIMIT >> 10)));
+    }
+    let (_, raw, types) = decode_raw(bytes)?;
     let h = parsed.header;
     let stride = h.stride().unwrap_or(0);
     let rows = h.height as usize;
-    let list = strategies(&h, raw.len(), &types);
-    let effort = deflate::Effort::for_len(raw.len() + rows);
-    // Rank filter strategies with a cheap probe, then spend the full effort
-    // once, on the best-ranked strategy only. Work depends only on input size.
-    let idat_len: usize = parsed.chunks[parsed.first_idat..=parsed.last_idat].iter().map(|c| c.data.1 - c.data.0).sum();
-    // Probe on evenly spaced 32-row bands totalling at most ~2 MiB.
-    let band = 32usize.min(rows.max(1));
-    let bands = rows.div_ceil(band);
-    let take = ((2usize << 20) / (band * (stride + 1)).max(1)).clamp(1, bands);
-    let (mut sample, mut sample_types) = (Vec::new(), Vec::new());
-    for k in 0..take {
-        let b0 = k * bands / take * band;
-        let b1 = (b0 + band).min(rows);
-        sample.extend_from_slice(&raw[b0 * stride..b1 * stride]);
-        sample_types.extend_from_slice(&types[b0..b1]);
-    }
-    let sample_rows = sample_types.len();
-    let scale = rows as f64 / sample_rows.max(1) as f64;
-    let mut ranked: Option<(usize, Strategy)> = None;
+    let mut list = vec![Strategy::Original];
+    if types.iter().any(|&t| t != 0) { list.push(Strategy::Fixed(0)); }
+    let effort = deflate::Effort::FALLBACK;
+    let mut best: Option<(Vec<u8>, Strategy)> = None;
     let mut stream = Vec::new();
     for (i, s) in list.iter().enumerate() {
-        progress(&format!("Exact optimizer pass · PNG filter probe {}/{} ({})", i + 1, list.len(), s.name()));
-        filters::build_stream(&sample, sample_rows, stride, h.bpp(), *s, &sample_types, &mut stream);
-        let n = (deflate::zlib_compress(&stream, deflate::Effort::PROBE).len() as f64 * scale) as usize;
-        if ranked.is_none_or(|(b, _)| n < b) { ranked = Some((n, *s)); }
+        progress(&format!("Exact optimizer pass · PNG candidate {}/{} ({})", i + 1, list.len(), s.name()));
+        filters::build_stream(&raw, rows, stride, h.bpp(), *s, &types, &mut stream);
+        let z = deflate::zlib_compress(&stream, effort);
+        if best.as_ref().is_none_or(|(b, _)| z.len() < b.len()) { best = Some((z, *s)); }
     }
-    drop(sample);
-    let (probe_len, chosen) = ranked.ok_or(OptError::NoGain)?;
-    // The full pass rarely gains more than ~12% over the probe; if even that
-    // cannot beat the existing image data, stop early.
-    if probe_len as u64 * 88 / 100 >= idat_len as u64 { return Err(OptError::NoGain); }
-    progress(&format!("Exact optimizer pass · PNG deflate ({})", chosen.name()));
-    filters::build_stream(&raw, rows, stride, h.bpp(), chosen, &types, &mut stream);
-    let best = Some((deflate::zlib_compress(&stream, effort), chosen));
-    drop(stream);
     let (zlib, strategy) = best.ok_or(OptError::NoGain)?;
-    let out = assemble(bytes, &parsed, &zlib);
-    drop(zlib);
-    if out.len() >= bytes.len() { return Err(OptError::NoGain); }
+    if zlib.len() >= idat_len { return Err(OptError::NoGain); }
+    let out = assemble(bytes, parsed, &zlib);
     progress("Verifying exact PNG samples and chunks");
-    verify_exact(&parsed, bytes, &raw, &out)?;
-    Ok(PngOptimized {
-        bytes: out,
-        header: h,
-        strategy: strategy.name(),
-        candidates: list.len() as u32,
-        chunk_names: parsed.chunks.iter().map(|c| c.name()).collect(),
-    })
+    verify_exact(parsed, bytes, &raw, &out)?;
+    verify::independent_equal(bytes, &out)?;
+    Ok(PngOptimized { bytes: out, header: h, strategy: format!("in-house deflate, {}", strategy.name()), candidates: list.len() as u32, chunk_names: parsed.chunks.iter().map(|c| c.name()).collect() })
+}
+
+fn verify_chunks(orig: &Parsed, orig_bytes: &[u8], cand: &[u8]) -> Result<(), OptError> {
+    let p = chunks::parse(cand).map_err(|e| OptError::Verify(format!("candidate does not parse: {e}")))?;
+    if p.header != orig.header { return Err(OptError::Verify("IHDR differs".into())); }
+    let keep = |ps: &Parsed, b: &[u8]| -> Vec<Vec<u8>> {
+        ps.chunks.iter().enumerate().filter(|(i, _)| *i < ps.first_idat || *i > ps.last_idat).map(|(_, c)| b[c.start..c.end].to_vec()).collect()
+    };
+    if keep(orig, orig_bytes) != keep(&p, cand) || orig.first_idat != p.first_idat {
+        return Err(OptError::Verify("non-IDAT chunks or their order differ".into()));
+    }
+    Ok(())
 }
 
 /// Re-parse the candidate from scratch and prove: identical header, identical
 /// non-IDAT chunks in identical order, identical unfiltered native samples.
 pub(crate) fn verify_exact(orig: &Parsed, orig_bytes: &[u8], raw: &[u8], cand: &[u8]) -> Result<(), OptError> {
-    let (p, craw, _) = decode_raw(cand).map_err(|e| OptError::Verify(format!("candidate does not parse: {e}")))?;
-    if p.header != orig.header { return Err(OptError::Verify("IHDR differs".into())); }
-    let keep = |ps: &Parsed, b: &[u8]| -> Vec<Vec<u8>> {
-        ps.chunks.iter().enumerate().filter(|(i, _)| *i < ps.first_idat || *i > ps.last_idat).map(|(_, c)| b[c.start..c.end].to_vec()).collect()
-    };
-    let before_a = orig.first_idat;
-    let before_b = p.first_idat;
-    if keep(orig, orig_bytes) != keep(&p, cand) || before_a != before_b {
-        return Err(OptError::Verify("non-IDAT chunks or their order differ".into()));
-    }
+    verify_chunks(orig, orig_bytes, cand)?;
+    let (_, craw, _) = decode_raw(cand).map_err(|e| OptError::Verify(format!("candidate does not parse: {e}")))?;
     if craw != raw { return Err(OptError::Verify("unfiltered samples differ".into())); }
     Ok(())
 }
@@ -276,7 +304,10 @@ pub(crate) mod tests {
         let png = make_png(64, 64, 8, 2, &raw, &[]);
         // Random data: only container overhead can be saved once; a second
         // pass over our own output must find nothing and report NoGain.
-        let once = optimize(&png, &mut |_| {}).unwrap().bytes;
+        let once = match optimize(&png, &mut |_| {}) {
+            Ok(o) => o.bytes,
+            Err(e) => { assert!(matches!(e, OptError::NoGain), "{e:?}"); return; }
+        };
         let second = optimize(&once, &mut |_| {});
         assert!(matches!(second, Err(OptError::NoGain)), "{:?}", second.err());
     }

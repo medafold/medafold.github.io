@@ -50,29 +50,17 @@ pub(crate) fn filter(kind: u8, row: &[u8], prev: &[u8], bpp: usize, out: &mut [u
     }
 }
 
-/// Deterministic per-row strategies. Every strategy produces a legal
+/// Deterministic per-row filter choices. Every strategy produces a legal
 /// filtered stream; the caller chooses by actual compressed size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Strategy { Original, Fixed(u8), MinSum, Entropy }
+pub(crate) enum Strategy { Original, Fixed(u8) }
 impl Strategy {
     pub fn name(self) -> String {
         match self {
             Strategy::Original => "original filters".into(),
             Strategy::Fixed(k) => format!("filter {}", ["None", "Sub", "Up", "Average", "Paeth"][usize::from(k.min(4))]),
-            Strategy::MinSum => "minimum sum of absolute residuals".into(),
-            Strategy::Entropy => "minimum row byte entropy".into(),
         }
     }
-}
-
-fn row_cost_minsum(f: &[u8]) -> u64 { f.iter().map(|&v| u64::from((v as i8).unsigned_abs())).sum() }
-fn row_cost_entropy(f: &[u8], counts: &mut [u32; 256]) -> f64 {
-    counts.fill(0);
-    for &v in f { counts[usize::from(v)] += 1; }
-    let n = f.len() as f64;
-    let mut h = 0.0;
-    for &c in counts.iter() { if c > 0 { let p = f64::from(c) / n; h -= f64::from(c) * p.log2(); } }
-    h
 }
 
 /// Build the complete filtered stream (filter byte + row) for all rows.
@@ -81,28 +69,10 @@ pub(crate) fn build_stream(raw: &[u8], height: usize, stride: usize, bpp: usize,
     out.reserve(height * (stride + 1));
     let zero = vec![0u8; stride];
     let mut tmp = vec![0u8; stride];
-    let mut best = vec![0u8; stride];
-    let mut counts = [0u32; 256];
     for y in 0..height {
         let row = &raw[y * stride..(y + 1) * stride];
         let prev = if y == 0 { &zero[..] } else { &raw[(y - 1) * stride..y * stride] };
-        let kind = match strategy {
-            Strategy::Original => original[y],
-            Strategy::Fixed(k) => k,
-            Strategy::MinSum | Strategy::Entropy => {
-                let mut chosen = 0u8;
-                let mut best_cost = f64::INFINITY;
-                for k in 0..5u8 {
-                    filter(k, row, prev, bpp, &mut tmp);
-                    let c = if strategy == Strategy::MinSum { row_cost_minsum(&tmp) as f64 } else { row_cost_entropy(&tmp, &mut counts) };
-                    // Strictly-less keeps the lowest filter index on ties.
-                    if c < best_cost { best_cost = c; chosen = k; best.copy_from_slice(&tmp); }
-                }
-                out.push(chosen);
-                out.extend_from_slice(&best);
-                continue;
-            }
-        };
+        let kind = match strategy { Strategy::Original => original[y], Strategy::Fixed(k) => k };
         filter(kind, row, prev, bpp, &mut tmp);
         out.push(kind);
         out.extend_from_slice(&tmp);
@@ -160,7 +130,7 @@ mod tests {
         let raw: Vec<u8> = (0..h * stride).map(|i| if i % 5 == 0 { r() } else { (i % 17) as u8 }).collect();
         let original = vec![4u8; h];
         let mut s = Vec::new();
-        for st in [Strategy::Original, Strategy::Fixed(0), Strategy::Fixed(4), Strategy::MinSum, Strategy::Entropy] {
+        for st in [Strategy::Original, Strategy::Fixed(0), Strategy::Fixed(1), Strategy::Fixed(2), Strategy::Fixed(3), Strategy::Fixed(4)] {
             build_stream(&raw, h, stride, bpp, st, &original, &mut s);
             let mut rec = vec![0u8; h * stride];
             for y in 0..h {

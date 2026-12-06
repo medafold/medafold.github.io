@@ -22,6 +22,14 @@ fn note(removed: &mut Vec<String>, k: &str) { if !removed.iter().any(|r| r == k)
 pub(crate) fn jpeg(b: &[u8], orientation: u8) -> Result<Stripped, OptError> {
     let bad = |m: &str| OptError::Corrupt(format!("JPEG: {m}"));
     if b.get(..2) != Some(&[0xff, 0xd8][..]) { return Err(bad("missing SOI")); }
+    // Metadata can also sit after the first scan (between progressive scans or
+    // before EOI). It is never silently left in a file reported as reduced:
+    // such files are refused, and the caller retains the untouched original.
+    for (m, payload, after_scan) in jpeg::container_check(b)? {
+        if after_scan && !matches!(jpeg::classify(m, payload), Ok("JFIF" | "ICC" | "Adobe")) {
+            return Err(OptError::Unsupported(format!("optional metadata (APP{}/COM) found after the first scan cannot be removed safely", m.wrapping_sub(0xe0))));
+        }
+    }
     let mut out = b[..2].to_vec();
     let mut removed = Vec::new();
     let mut orientation_written = false;

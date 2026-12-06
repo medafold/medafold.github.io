@@ -400,10 +400,14 @@ pub(crate) fn classify(marker: u8, payload: &[u8]) -> Result<&'static str, Strin
 /// progressive, multi-scan): every segment and entropy-coded segment must be
 /// complete and the file must end exactly at EOI. Used before any automatic
 /// re-encode, so that appended content (motion photos, trailers) is never
-/// silently discarded.
-pub(crate) fn container_check(b: &[u8]) -> Result<(), OptError> {
+/// silently discarded. Returns every APPn/COM segment in the file (marker,
+/// payload, found after the first scan), including segments between the
+/// scans of progressive JPEGs.
+pub(crate) fn container_check(b: &[u8]) -> Result<Vec<(u8, &[u8], bool)>, OptError> {
     if b.get(..2) != Some(&[0xff, 0xd8][..]) { return Err(bad("missing SOI")); }
     let mut p = 2usize;
+    let mut segments = Vec::new();
+    let mut after_scan = false;
     loop {
         if b.get(p) != Some(&0xff) { return Err(bad("expected a marker")); }
         while b.get(p + 1) == Some(&0xff) { p += 1; }
@@ -411,7 +415,7 @@ pub(crate) fn container_check(b: &[u8]) -> Result<(), OptError> {
         match m {
             0xd9 => {
                 if p + 2 != b.len() { return Err(unsupported("data after the JPEG end-of-image marker (for example motion-photo or appended content)")); }
-                return Ok(());
+                return Ok(segments);
             }
             0xd8 => return Err(bad("nested SOI")),
             0x00 => return Err(bad("stuffed byte outside entropy data")),
@@ -421,8 +425,10 @@ pub(crate) fn container_check(b: &[u8]) -> Result<(), OptError> {
                 if len < 2 { return Err(bad("segment length")); }
                 let end = p + 2 + len;
                 if end > b.len() { return Err(bad("truncated segment")); }
+                if (0xe0..=0xef).contains(&m) || m == 0xfe { segments.push((m, &b[p + 4..end], after_scan)); }
                 p = end;
                 if m == 0xda {
+                    after_scan = true;
                     // Skip entropy-coded data up to the next non-RST marker.
                     loop {
                         let rel = b.get(p..).unwrap_or(&[]).iter().position(|&x| x == 0xff).ok_or_else(|| bad("missing EOI"))?;

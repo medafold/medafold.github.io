@@ -124,7 +124,7 @@ fn retained(bytes: &[u8], id: &Identity, intent: Intent, code: &str, message: St
 fn decide_failure(bytes: &[u8], id: &Identity, intent: Intent, e: OptError) -> Result<Output> {
     let unsupported_tail = "Choose an explicit output format (JPEG, PNG or WebP) to convert it.";
     match e {
-        OptError::NoGain => Ok(retained(bytes, id, intent, "already_efficient", "no smaller exactly-equivalent encoding was found; the file is already efficiently coded.".into(), vec![])),
+        OptError::NoGain => Ok(retained(bytes, id, intent, "no_gain_found", "no smaller exactly-equivalent encoding was found by the bounded lossless methods (optimal Huffman tables for JPEG; one re-encoding pass for PNG). This is not proof that no smaller lossless encoding exists.".into(), vec![])),
         OptError::Unsupported(m) => Ok(retained(bytes, id, intent, "unsupported_feature", format!("exact optimization does not support this file ({m}). {unsupported_tail}"), vec![m])),
         OptError::Budget(m) => Ok(retained(bytes, id, intent, "resource_budget", format!("{m}."), vec![m])),
         OptError::Verify(m) => Ok(retained(bytes, id, intent, "verification_failed", format!("an optimized candidate failed independent verification ({m})."), vec![m])),
@@ -266,7 +266,7 @@ fn exact(bytes: &[u8], id: &Identity, intent: Intent, preserve: bool, progress: 
                 return Ok(out);
             }
             Ok(_) => {}
-            Err(err) => return decide_failure(bytes, id, intent, err),
+            Err(err) => return decide_failure(bytes, id, intent, err).map(|o| metadata_off_note(o, preserve)),
         }
     }
     match optimized {
@@ -298,22 +298,33 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Option<Ou
     };
     match id.format {
         SourceFormat::Jpeg => {
-            if let Err(e) = jpeg::container_check(bytes) { return structural(e); }
+            // Every APPn/COM segment in the file, including any between the
+            // scans of a progressive JPEG.
+            let segments = match jpeg::container_check(bytes) { Ok(v) => v, Err(e) => return structural(e) };
             let aux = crate::gainmap::jpeg_aux(bytes);
             if aux.gain_map || aux.multi_picture {
                 return keep("auxiliary_images", "this JPEG carries a gain map or auxiliary images that Auto will not discard. Choose explicit JPEG output to convert the primary image with the documented limitations.".into(), vec!["Gain-map / multi-picture JPEG".into()]);
             }
-            let Some(segments) = jpeg::header_metadata(bytes) else {
+            if jpeg::header_metadata(bytes).is_none() {
                 return keep("metadata_unreadable", "its embedded metadata could not be inspected, so Auto cannot tell what a re-encode would drop.".into(), vec![]);
-            };
+            }
             let mut dropped: Vec<String> = Vec::new();
-            for (m, payload) in segments {
+            for (m, payload, after_scan) in segments {
                 match jpeg::classify(m, payload) {
                     // Unrecognized or signature-bearing segments block regardless of the metadata setting.
                     Err(reason) => return keep("unsupported_structure", format!("Auto will not re-encode this file ({reason})."), vec![reason]),
+                    // Segments after the first scan are never carried by the encoder.
+                    Ok(kind) if after_scan => { let k = format!("{kind} after the first scan"); if !dropped.contains(&k) { dropped.push(k); } }
                     Ok(kind) if !policy::TRANSFERABLE_JPEG_METADATA.contains(&kind) && !dropped.iter().any(|d| d == kind) => dropped.push(kind.to_string()),
                     Ok(_) => {}
                 }
+            }
+            if let Some(j) = jfif(bytes) {
+                if j.units == 0 && j.x != j.y { return keep("metadata_not_transferable", "the JFIF header declares non-square pixels, which a resize cannot keep faithfully.".into(), vec!["non-square JFIF pixel aspect".into()]); }
+                if j.units != 0 && j.x != j.y { return keep("metadata_not_transferable", "the JFIF header declares different horizontal and vertical densities, which a resize cannot keep faithfully.".into(), vec!["anisotropic JFIF density".into()]); }
+            }
+            if s.preserve_metadata && orientation_of(bytes) > 1 && photo::jpeg_xmp(bytes).is_some() {
+                return keep("metadata_not_transferable", "resizing rotates the pixels upright, and the XMP packet (which may repeat orientation and dimensions) cannot be updated, so it would be dropped. Turn off metadata preservation to allow it.".into(), vec!["XMP with EXIF orientation".into()]);
             }
             if s.preserve_metadata && !dropped.is_empty() {
                 return keep("metadata_not_transferable", format!("resizing would re-encode the JPEG and drop embedded metadata ({}). Turn off metadata preservation to allow it, or choose explicit JPEG output.", dropped.join(", ")), dropped);
@@ -321,18 +332,24 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Option<Ou
         }
         SourceFormat::Png => {
             let parsed = match png::chunks::parse(bytes) { Ok(p) => p, Err(e) => return structural(e) };
+            // Conservative allowlist: only chunks the re-encode carries,
+            // updates, or (with preservation off) may drop.
             let mut dropped: Vec<String> = Vec::new();
             for c in &parsed.chunks {
                 let k = c.name();
+                let data = &bytes[c.data.0..c.data.1];
                 let blocks = match &c.kind {
-                    b"cICP" | b"mDCV" | b"cLLI" | b"sTER" | b"gIFg" | b"gIFx" => true,
+                    b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"tRNS" | b"iCCP" | b"sRGB" | b"gAMA" | b"cHRM" => false,
+                    b"eXIf" => false, // carried while preservation is on; dropped on request
+                    // Physical density is rescaled; non-square pixels cannot be resized faithfully.
+                    b"pHYs" => data.len() != 9 || data[0..4] != data[4..8],
                     b"tEXt" | b"zTXt" | b"iTXt" | b"tIME" => s.preserve_metadata,
-                    _ => false,
+                    _ => true, // sBIT, bKGD, sCAL, pCAL, oFFs, hIST, sPLT, HDR and unknown chunks
                 };
                 if blocks && !dropped.contains(&k) { dropped.push(k); }
             }
             if !dropped.is_empty() {
-                return keep("metadata_not_transferable", format!("resizing would re-encode the PNG and drop chunks ({}). Turn off metadata preservation to allow text/time chunks to be dropped, or choose an explicit output format.", dropped.join(", ")), dropped);
+                return keep("metadata_not_transferable", format!("resizing would re-encode the PNG and lose information in chunks it cannot carry or update ({}). Choose an explicit output format to convert it anyway.", dropped.join(", ")), dropped);
             }
         }
         SourceFormat::WebP => {
@@ -352,6 +369,57 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Option<Ou
     Ok(None)
 }
 
+struct Jfif { units: u8, x: u16, y: u16 }
+/// Density fields of the first JFIF APP0 segment, if any.
+fn jfif(b: &[u8]) -> Option<Jfif> {
+    let (_, p) = jpeg::header_metadata(b)?.into_iter().find(|(m, p)| *m == 0xe0 && p.starts_with(b"JFIF\0") && p.len() >= 12)?;
+    Some(Jfif { units: p[7], x: u16::from_be_bytes([p[8], p[9]]), y: u16::from_be_bytes([p[10], p[11]]) })
+}
+fn scale_density(d: u32, ratio: f64) -> u32 { ((f64::from(d) * ratio).round() as u32).max(1) }
+
+/// Carry physical density through a resize: the density scales with the
+/// pixel count per edge, so the physical size stays the same.
+fn carry_density(src: &[u8], format: SourceFormat, out: &mut Output, ratio: f64) -> Option<String> {
+    match format {
+        SourceFormat::Jpeg => {
+            let j = jfif(src)?;
+            if j.units == 0 { return None; }
+            let d = scale_density(u32::from(j.x), ratio).min(65535) as u16;
+            // Find the encoder's JFIF APP0 by walking real segment boundaries.
+            let b = &mut out.bytes;
+            let mut p = 2usize;
+            while p + 4 <= b.len() && b[p] == 0xff && b[p + 1] != 0xda {
+                let len = usize::from(u16::from_be_bytes([b[p + 2], b[p + 3]]));
+                if b[p + 1] == 0xe0 && len >= 16 && b.get(p + 4..p + 9) == Some(b"JFIF\0") {
+                    b[p + 11] = j.units;
+                    b[p + 12..p + 14].copy_from_slice(&d.to_be_bytes());
+                    b[p + 14..p + 16].copy_from_slice(&d.to_be_bytes());
+                    return Some(format!("JFIF density rescaled {} → {} per {} so the physical size is unchanged.", j.x, d, if j.units == 1 { "inch" } else { "cm" }));
+                }
+                p += 2 + len;
+            }
+            None
+        }
+        SourceFormat::Png => {
+            let parsed = png::chunks::parse(src).ok()?;
+            let c = parsed.chunks.iter().find(|c| &c.kind == b"pHYs")?;
+            let p = &src[c.data.0..c.data.1];
+            let unit = p[8];
+            let x = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+            let mut data = p.to_vec();
+            let v = if unit == 1 { scale_density(x, ratio) } else { x };
+            data[0..4].copy_from_slice(&v.to_be_bytes());
+            data[4..8].copy_from_slice(&v.to_be_bytes());
+            // Insert right after IHDR (8-byte signature + 25-byte IHDR chunk).
+            let mut chunk = Vec::new();
+            png::chunks::write_chunk(&mut chunk, b"pHYs", &data);
+            out.bytes.splice(33..33, chunk);
+            Some(if unit == 1 { format!("pHYs density rescaled {x} → {v} pixels per metre.") } else { "pHYs pixel aspect ratio carried.".into() })
+        }
+        _ => None,
+    }
+}
+
 fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut dyn FnMut(&str)) -> Result<Output> {
     let intent = Intent::OptimizeAdaptive;
     // Already within the requested size: exactly the Detail behaviour. No
@@ -368,7 +436,12 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
     // Pixels are physically rotated to upright, so orientation never depends
     // on metadata that may be omitted.
     let plan = photo::Plan { target, orient: true, intent: intent.code() };
-    let out = photo::transform(bytes, ext, s, &plan, progress, None)?;
+    let mut out = photo::transform(bytes, ext, s, &plan, progress, None)?;
+    let ratio = f64::from(out.info.width.max(out.info.height)) / f64::from(id.width.max(id.height));
+    if let Some(n) = carry_density(bytes, id.format, &mut out, ratio) { out.info.notes.push(n); }
+    if id.format == SourceFormat::Jpeg && jfif(bytes).is_some_and(|j| j.units != 0) && !out.info.notes.iter().any(|n| n.starts_with("JFIF density")) {
+        return Ok(retained(bytes, id, intent, "metadata_not_transferable", "the JFIF physical density could not be carried into the resized file.".into(), vec!["JFIF density".into()]));
+    }
     if out.bytes.len() >= bytes.len() {
         return Ok(retained(bytes, id, intent, "no_size_benefit",
             format!("resizing to a {} px maximum edge did not produce a smaller file ({} bytes vs {} bytes). Auto never writes a larger file; choose an explicit output format to keep the resized image.", s.photo_max_edge, out.bytes.len(), bytes.len()),
