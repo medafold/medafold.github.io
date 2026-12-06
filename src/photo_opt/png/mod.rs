@@ -98,14 +98,38 @@ pub(crate) fn optimize(bytes: &[u8], progress: &mut dyn FnMut(&str)) -> Result<P
     let rows = h.height as usize;
     let list = strategies(&h, raw.len(), &types);
     let effort = deflate::Effort::for_len(raw.len() + rows);
-    let mut best: Option<(Vec<u8>, Strategy)> = None;
+    // Rank filter strategies with a cheap probe, then spend the full effort
+    // once, on the best-ranked strategy only. Work depends only on input size.
+    let idat_len: usize = parsed.chunks[parsed.first_idat..=parsed.last_idat].iter().map(|c| c.data.1 - c.data.0).sum();
+    // Probe on evenly spaced 32-row bands totalling at most ~2 MiB.
+    let band = 32usize.min(rows.max(1));
+    let bands = rows.div_ceil(band);
+    let take = ((2usize << 20) / (band * (stride + 1)).max(1)).clamp(1, bands);
+    let (mut sample, mut sample_types) = (Vec::new(), Vec::new());
+    for k in 0..take {
+        let b0 = k * bands / take * band;
+        let b1 = (b0 + band).min(rows);
+        sample.extend_from_slice(&raw[b0 * stride..b1 * stride]);
+        sample_types.extend_from_slice(&types[b0..b1]);
+    }
+    let sample_rows = sample_types.len();
+    let scale = rows as f64 / sample_rows.max(1) as f64;
+    let mut ranked: Option<(usize, Strategy)> = None;
     let mut stream = Vec::new();
     for (i, s) in list.iter().enumerate() {
-        progress(&format!("Exact optimizer pass · PNG candidate {}/{} ({})", i + 1, list.len(), s.name()));
-        filters::build_stream(&raw, rows, stride, h.bpp(), *s, &types, &mut stream);
-        let z = deflate::zlib_compress(&stream, effort);
-        if best.as_ref().is_none_or(|(b, _)| z.len() < b.len()) { best = Some((z, *s)); }
+        progress(&format!("Exact optimizer pass · PNG filter probe {}/{} ({})", i + 1, list.len(), s.name()));
+        filters::build_stream(&sample, sample_rows, stride, h.bpp(), *s, &sample_types, &mut stream);
+        let n = (deflate::zlib_compress(&stream, deflate::Effort::PROBE).len() as f64 * scale) as usize;
+        if ranked.is_none_or(|(b, _)| n < b) { ranked = Some((n, *s)); }
     }
+    drop(sample);
+    let (probe_len, chosen) = ranked.ok_or(OptError::NoGain)?;
+    // The full pass rarely gains more than ~12% over the probe; if even that
+    // cannot beat the existing image data, stop early.
+    if probe_len as u64 * 88 / 100 >= idat_len as u64 { return Err(OptError::NoGain); }
+    progress(&format!("Exact optimizer pass · PNG deflate ({})", chosen.name()));
+    filters::build_stream(&raw, rows, stride, h.bpp(), chosen, &types, &mut stream);
+    let best = Some((deflate::zlib_compress(&stream, effort), chosen));
     drop(stream);
     let (zlib, strategy) = best.ok_or(OptError::NoGain)?;
     let out = assemble(bytes, &parsed, &zlib);

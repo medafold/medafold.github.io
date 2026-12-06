@@ -281,10 +281,12 @@ fn emit_block(w: &mut BitWriter, input: &[u8], syms: &[Sym], h: &Hist, plan: Pla
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Effort { pub max_chain: u32, pub nice: u32, pub lazy: u32 }
 impl Effort {
+    /// Cheap pass used only to rank filter strategies.
+    pub const PROBE: Effort = Effort { max_chain: 8, nice: 32, lazy: 8 };
     pub fn for_len(n: usize) -> Self {
-        if n <= 1 << 20 { Effort { max_chain: 1024, nice: 258, lazy: 258 } }
-        else if n <= 8 << 20 { Effort { max_chain: 256, nice: 258, lazy: 128 } }
-        else { Effort { max_chain: 96, nice: 128, lazy: 32 } }
+        if n <= 1 << 20 { Effort { max_chain: 256, nice: 258, lazy: 128 } }
+        else if n <= 8 << 20 { Effort { max_chain: 128, nice: 258, lazy: 64 } }
+        else { Effort { max_chain: 32, nice: 64, lazy: 16 } }
     }
 }
 
