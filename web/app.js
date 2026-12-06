@@ -16,9 +16,12 @@ const fileDate=f=>Number.isFinite(f.lastModified)?new Date(f.lastModified).toISO
 const needsSave=e=>!!e.output&&(!e.mediaWritten||(e.config?.sidecar&&!e.sidecarWritten))&&e.state!=='Downloaded';
 const retainedBytes=()=>entries.reduce((n,e)=>n+(e.output?.size||0)+(e.preview?.output?.size||0)+(e.sourcePreview?.size||0),0);
 function settings(){return {photoFormat:$('photoFormat').value,jpegQuality:+$('jpegQuality').value,photoMaxEdge:+$('photoMaxEdge').value,minPsnr:+$('minPsnr').value,preserveMetadata:$('preserveMetadata').checked,timeBudget:+$('timeBudget').value,allowColorLoss:$('allowColorLoss').checked,videoQp:+$('videoQp').value,videoMaxEdge:+$('videoMaxEdge').value,videoPreset:$('videoPreset').value,videoBitrate:Math.round(+$('videoBitrate').value*1e6),sidecar:$('sidecar').checked,autoSave:$('autoSave').checked,suffix:$('suffix').value};}
-// Auto at original size is strictly lossless: JPEG quality and PSNR cannot change its result.
-const strictAuto=s=>s.photoFormat==='auto'&&s.photoMaxEdge===0;
-function mediaKey(e,s){return JSON.stringify(isVideo(e)?[s.videoQp,s.videoMaxEdge,s.videoPreset,s.videoBitrate,s.preserveMetadata,s.allowColorLoss]:strictAuto(s)?[s.photoFormat,s.photoMaxEdge,s.preserveMetadata,s.allowColorLoss]:[s.photoFormat,s.jpegQuality,s.photoMaxEdge,s.minPsnr,s.preserveMetadata,s.allowColorLoss]);}
+// Cache keys follow the operation that will actually run. Auto at original
+// size, or with a size cap the image already fits (known after the first
+// result), is exact optimization: JPEG quality, PSNR and the cap cannot change it.
+const exactAuto=(e,s)=>s.photoFormat==='auto'&&(s.photoMaxEdge===0||(e.maxDim>0&&e.maxDim<=s.photoMaxEdge));
+function learn(e,info){const a=info?.photoAudit;if(a?.sourceWidth&&a?.sourceHeight)e.maxDim=Math.max(a.sourceWidth,a.sourceHeight);}
+function mediaKey(e,s){return JSON.stringify(isVideo(e)?[s.videoQp,s.videoMaxEdge,s.videoPreset,s.videoBitrate,s.preserveMetadata,s.allowColorLoss]:exactAuto(e,s)?['auto-exact',s.preserveMetadata,s.allowColorLoss]:[s.photoFormat,s.jpegQuality,s.photoMaxEdge,s.minPsnr,s.preserveMetadata,s.allowColorLoss]);}
 const retainedReason=info=>(info?.notes?.find(n=>n.startsWith('Original retained:'))||'Original retained: no verified size benefit.').replace(/^Original retained:\s*/,'');
 function qualityLabel(info){const a=info?.photoAudit;if(!a||a.decision!=='encoded')return info?.psnr!=null?info.psnr.toFixed(1)+' dB':null;if(a.qualityKind==='exact_coefficients')return 'Exact JPEG';if(a.qualityKind==='exact_samples')return 'Exact samples';return info.psnr!=null?info.psnr.toFixed(1)+' dB':null;}
 function valid(s){return Number.isFinite(s.videoBitrate)&&s.videoBitrate>=0&&s.videoBitrate<=1e8;}
@@ -132,7 +135,7 @@ async function preview(e){
  try{
   const r=await request(e,conf,'preview',m=>{if(epoch!==previewEpoch||selected!==e)return;if(m.output)e.sourcePreview=new Blob([m.output],{type:'image/png'});else e.sourceError=m.error;renderComparison();});
   if(epoch!==previewEpoch||selected!==e)return;
-  e.preview=outcome(r,key);previewMessage='Actual encoded output. Nothing saved yet.'+(r.output.length>=e.file.size?' Output is not smaller than the original.':'');
+  e.preview=outcome(r,key);learn(e,r.info);e.preview.key=mediaKey(e,conf);previewMessage='Actual encoded output. Nothing saved yet.'+(r.output.length>=e.file.size?' Output is not smaller than the original.':'');
  }catch(err){if(epoch===previewEpoch){previewMessage='Preview unavailable: '+err.message;e.previewError=previewMessage;e.autoPreviewBlocked=true;if(!e.sourcePreview)e.sourceError=err.message;msg(previewMessage);}}
  finally{if(epoch===previewEpoch){previewBusy=false;e.pendingKey=null;$('preview-elapsed').hidden=true;render();if(!ready){closeChannel();restartIdle();}}}
 }
@@ -277,7 +280,7 @@ $('start').onclick=async()=>{
   try{let result=cached;
    if(!result){const raw=await request(e,conf,'convert',m=>{if(selected===e){if(m.output)e.sourcePreview=new Blob([m.output],{type:'image/png'});else e.sourceError=m.error;renderComparison();}});result=outcome(raw,key);}
    if(cancelling)throw Error('Cancelled');
-   e.info=result.info;e.originalHash=result.originalHash;e.hash=result.hash;e.output=result.output;e.preview=null;e.committedKey=key;
+   e.info=result.info;e.originalHash=result.originalHash;e.hash=result.hash;e.output=result.output;e.preview=null;learn(e,result.info);e.committedKey=mediaKey(e,conf);
    if(e.info.skipped)e.state='Original retained';else{e.name=nameFor(e);e.state='Ready to save';if(e.config.autoSave&&(e.dir||dest))await save(e);else if(singleDownload){downloadEntry(e);e.state='Downloaded';}}
   }catch(err){e.error=String(err.message||err);e.state=cancelling?'Cancelled':e.error.startsWith('Timed out')?'Timed out':'Error';e.preview=null;e.autoPreviewBlocked=true;e.previewError=e.error;if(!e.sourcePreview)e.sourceError=e.error;}
   finally{closeChannel();$('preview-elapsed').hidden=true;render();}
