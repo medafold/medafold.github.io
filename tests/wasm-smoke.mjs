@@ -78,4 +78,3 @@ for(const common of [false,true]){
  }
 }
 console.log('WASM smoke: PNG/JPEG, ISO gain-map regression, corrupt-input rejection passed');
-

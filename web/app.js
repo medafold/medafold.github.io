@@ -149,21 +149,22 @@ $('drop').addEventListener('drop',async e=>{
  e.preventDefault();dragDepth=0;$('drop').classList.remove('drag');if(running)return;
  const items=Array.from(e.dataTransfer.items||[]),fallback=Array.from(e.dataTransfer.files);
  try{const handles=await Promise.all(items.map(i=>i.getAsFileSystemHandle?.().catch(()=>null)||null));
-  if(handles.some(h=>h?.kind==='directory')){for(const h of handles.filter(h=>h?.kind==='directory'))await scanFolder(h);const others=handles.filter(h=>h?.kind==='file');if(others.length)addFiles((await Promise.allSettled(others.map(h=>h.getFile()))).filter(x=>x.status==='fulfilled').map(x=>x.value));}
+  if(handles.some(h=>h?.kind==='directory')){for(const h of handles.filter(h=>h?.kind==='directory'))await scanFolder(h);const others=handles.filter(h=>h?.kind==='file');if(others.length){const got=await Promise.allSettled(others.map(h=>h.getFile())),lost=got.filter(x=>x.status!=='fulfilled').length;addFiles(got.filter(x=>x.status==='fulfilled').map(x=>x.value),null,lost?'Note: '+lost+' dropped file(s) could not be read.':'');}}
   else addFiles(fallback);
  }catch(err){msg('Drop unavailable: '+err.message);}
 });
 async function scanFolder(dir){
- const files=[],room=Math.max(0,MAX_FILES-entries.length);let subfolders=0,more=false;
+ const files=[],room=Math.max(0,MAX_FILES-entries.length);let subfolders=0,more=false,unreadable=0;
  for await(const entry of dir.values()){
   if(entry.kind==='directory'){subfolders++;continue;}
   if(!fileSupported(entry))continue;
   if(files.length>=room){more=true;continue;}
-  try{files.push(await entry.getFile());}catch{}
+  try{files.push(await entry.getFile());}catch{unreadable++;}
  }
  const notes=[];
  if(more)notes.push('only the first '+MAX_FILES+' files fit in the workspace');
  if(subfolders)notes.push(subfolders+' subfolder(s) not scanned');
+ if(unreadable)notes.push(unreadable+' file(s) could not be read');
  addFiles(files,dir,'Results save beside the originals in “'+dir.name+'”.'+(notes.length?' Note: '+notes.join('; ')+'.':''));
 }
 function updateDestination(){ $('dest-label').textContent=dest?dest.name:'Downloads';$('dest-detail').textContent=dest?'Folder access selected. Source-folder files keep their own destination.':'Choose the source folder to save alongside originals.';render();}
