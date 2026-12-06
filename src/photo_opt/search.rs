@@ -1,4 +1,5 @@
-//! Deterministic, bounded adaptive JPEG quality search.
+//! Deterministic, bounded JPEG quality search. The selected quality is a
+//! floor; the search only moves upward when a fidelity guard fails.
 //!
 //! The existing pure-Rust pixel encoder (`image::codecs::jpeg::JpegEncoder`)
 //! is used as a compatibility primitive. Each candidate then goes through the
@@ -21,24 +22,17 @@ pub(crate) struct SearchOutcome {
     pub entropy_optimized: bool,
 }
 
-/// Search values for nominal quality `q`: lower values (descending, explored
-/// only once `q` passes) and higher values (ascending, explored only when `q`
-/// fails). Floor is max(1, q-12); q=100 searches only 100.
-pub(crate) fn schedule(q: u8) -> (Vec<u8>, Vec<u8>) {
+/// Search values for the selected quality `q`, which is a floor: the search
+/// never goes below it. Higher values (ascending) are tried only when `q`
+/// fails a guard; the first passing value is used. q=100 tries only 100.
+pub(crate) fn schedule(q: u8) -> Vec<u8> {
     let q = q.clamp(1, 100);
-    if q == 100 { return (vec![], vec![]); }
-    let floor = q.saturating_sub(12).max(1);
-    let mut lower: Vec<u8> = Vec::new();
-    for v in [q.saturating_sub(4), q.saturating_sub(8), floor] {
-        let v = v.max(floor);
-        if v < q && !lower.contains(&v) { lower.push(v); }
-    }
     let mut upper: Vec<u8> = Vec::new();
     for v in [q.saturating_add(3), q.saturating_add(7), 100] {
         let v = v.min(100);
         if v > q && !upper.contains(&v) { upper.push(v); }
     }
-    (lower, upper)
+    upper
 }
 
 struct Accepted { bytes: Vec<u8>, quality: u8, metrics: quality::Metrics, optimized: bool }
@@ -84,12 +78,8 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
         Ok(true)
     };
     let q = s.jpeg_quality.clamp(1, 100);
-    let (lower, upper) = schedule(q);
-    let first = run(q, &mut trials, &mut best, &mut last_failure)?;
-    if first {
-        for v in lower { if trials.len() >= cap { break; } run(v, &mut trials, &mut best, &mut last_failure)?; }
-    } else {
-        for v in upper {
+    if !run(q, &mut trials, &mut best, &mut last_failure)? {
+        for v in schedule(q) {
             if trials.len() >= cap { break; }
             if run(v, &mut trials, &mut best, &mut last_failure)? { break; }
         }
@@ -104,17 +94,15 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
 mod tests {
     use super::*;
     #[test]
-    fn schedule_is_bounded_and_deterministic() {
-        assert_eq!(schedule(94), (vec![90, 86, 82], vec![97, 100]));
-        assert_eq!(schedule(100), (vec![], vec![]));
-        assert_eq!(schedule(1), (vec![], vec![4, 8, 100]));
-        assert_eq!(schedule(5), (vec![1], vec![8, 12, 100]));
-        assert_eq!(schedule(98), (vec![94, 90, 86], vec![100]));
+    fn schedule_never_goes_below_selected_quality() {
+        assert_eq!(schedule(94), vec![97, 100]);
+        assert_eq!(schedule(100), Vec::<u8>::new());
+        assert_eq!(schedule(1), vec![4, 8, 100]);
+        assert_eq!(schedule(98), vec![100]);
         for q in 1..=100u8 {
-            let (l, u) = schedule(q);
-            assert!(l.iter().all(|&v| v < q && v >= q.saturating_sub(12).max(1)));
+            let u = schedule(q);
             assert!(u.iter().all(|&v| v > q && v <= 100));
-            assert!(1 + l.len() + u.len() <= 7);
+            assert!(1 + u.len() <= 4);
         }
     }
 }

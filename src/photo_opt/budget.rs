@@ -38,7 +38,7 @@ pub(crate) fn adaptive_estimate(w: u32, h: u32, channels: u64) -> u64 {
 /// Deterministic trial cap for the adaptive search.
 pub(crate) fn adaptive_trials(w: u32, h: u32) -> usize {
     let px = u64::from(w) * u64::from(h);
-    if px > 24_000_000 { 4 } else { 7 }
+    if px > 24_000_000 { 3 } else { 4 }
 }
 
 #[cfg(test)]
@@ -51,7 +51,7 @@ mod tests {
         assert!(matches!(check_dimensions(8000, 7000), Err(OptError::Limit(_))));
         assert!(check_png_raw(PNG_RAW_LIMIT).is_ok());
         assert!(matches!(check_png_raw(PNG_RAW_LIMIT + 1), Err(OptError::Budget(_))));
-        assert_eq!(adaptive_trials(100, 100), 7);
-        assert_eq!(adaptive_trials(6000, 5000), 4);
+        assert_eq!(adaptive_trials(100, 100), 4);
+        assert_eq!(adaptive_trials(6000, 5000), 3);
     }
 }
