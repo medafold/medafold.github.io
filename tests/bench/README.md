@@ -21,13 +21,19 @@ node tests/bench/wasm_memory.mjs "$PWD/dist" balanced browser WORK/camera/camera
 python3 tests/bench/browser_memory.py dist balanced WORK/camera/camera-48mp.jpg
 # 6. Guard calibration (see below): reference images, then every quality 30–100 through each policy
 python3 -I tests/bench/gen_calibration.py SKIMAGE_DATA_DIR WORK/calib
+#    Optional: qualities and chroma samplings (default 444,420), e.g. … sweep.csv 30,40,…,100 444,422,420
 cargo run --release --example guard_calibration -- WORK/calib/manifest.csv WORK/calib/sweep.csv
+# 7. Explicit-JPEG search on the calibration set (profiles jpg-balanced, jpg-small: adaptive search
+#    from q85 / q75 with the Balanced / Compact guards)
+cargo run --release --example photo_benchmark -- WORK/calib/manifest.csv WORK/calib-search jpg-balanced,jpg-small
 ```
 
 `photo_benchmark` writes `native.csv` / `native.jsonl` with the columns required by the plan
 (`id, category, source_sha256, …, independent_decode_ok, notes, platform, build_profile`).
 `effective_retained_bytes` is the original size for a retained original and the emitted size otherwise;
 `savings_pct = 100 × (1 − effective/source)`. Retained originals count as 0 %, never 100 %.
+`jpeg_sampling` (`4:2:0`, `4:4:4` or `grayscale`) and `jpeg_content` describe an accepted guarded JPEG.
+`output_sha256` (native and `wasm_bench.mjs`) is the emitted file's hash, for native/WASM comparison.
 Exact rows are re-decoded with the `image` crate and must match the source samples bit for bit.
 
 ## Corpus
@@ -41,7 +47,137 @@ RGBA with hidden colours, 16-bit grey, a JPEG of text, an EXIF-orientation JPEG 
 stress image as JPEG and PNG. Derived files are labelled synthetic; savings on them are not
 real-world expectations. No private media were used and nothing was sent to an online service.
 
-## Results: guarded compression for Balanced and Small (this PR)
+## Results: in-house JPEG encoder with 4:2:0 chroma (this branch)
+
+The guarded JPEG search used to encode its candidates with the `image` crate's encoder, which writes
+only 4:4:4. Candidates now come from an in-house baseline encoder front end
+(`src/photo_opt/jpeg/encoder.rs`): fixed-point BT.601 YCbCr, 4:2:0 / 4:2:2 box downsampling with
+libjpeg's alternating bias, libjpeg's integer DCT, the Annex K tables scaled by quality,
+quantization with the `image` encoder's rule, interleaved MCUs, and Huffman coding through the
+existing `entropy::Writer`. At each quality a colour candidate is tried at 4:2:0 first. 4:4:4 is
+tried at the same quality only if 4:2:0 fails a guard, and only while that failed candidate is
+smaller than both the size limit and the best passing file. Every candidate is decoded by the
+`image` crate and checked against every guard, unchanged. Baseline: PR #5 head (`99f65f2`), which
+uses the `image` encoder at 4:4:4. Both were run in the same session with the same machine,
+corpus and method (native release build, median of 3 runs).
+
+| Profile | Files | Savings: baseline | Savings: this branch | Median / p95 ms: baseline | Median / p95 ms: this branch | Same-size re-encodes accepted |
+|---|---|---:|---:|---|---|---|
+| detail | all (82) | 3.26 % | 3.26 % (identical bytes) | 18 / 130 | 17 / 162 | – |
+| balanced | all (82) | 29.17 % | **29.67 %** | 33 / 151 | 55 / 276 | 12 → **20** |
+| balanced | JPEG (39) | 43.82 % | **45.19 %** | 35 / 203 | 121 / 368 | |
+| balanced | PNG (43) | 20.82 % | 20.82 % (identical bytes) | 32 / 134 | 28 / 157 | |
+| small | all (82) | 37.78 % | **38.69 %** | 31 / 192 | 63 / 262 | 12 → **27** |
+| small | JPEG (39) | 58.21 % | **60.73 %** | 31 / 198 | 124 / 350 | |
+| small | PNG (43) | 26.14 % | 26.14 % (identical bytes) | 28 / 131 | 28 / 138 | |
+| balanced-original | JPEG (39) | 5.77 % | **17.89 %** | 40 / 203 | 111 / 388 | 12 → **21** |
+
+Invariants over all 328 rows: 0 errors, 0 Auto outputs ≥ source, and every encoded row decodes
+independently. Detail and all PNG output are byte-identical to the baseline. Peak RSS is unchanged
+(max 105 / 84 MiB for Balanced / Small).
+
+**Same-size re-encodes of standard JPEGs** (the goal of this change). Balanced newly beats the exact
+result on the q85 standard and optimized JPEGs of all four photographs by 5.5–7.7 %, at q80–81 4:2:0.
+Small newly beats 15 JPEGs: q75/q85 standard, optimized and progressive, by 7.6–17.8 %. Those beaten
+before shrink further: `chelsea-q95` −17.8 % (Balanced) and −20.3 % (Small), `chelsea-exif-orient6`
+−23.1 % / −25.3 %, and `sk-retina` −30.2 % / −40.6 %. Accepted guarded JPEGs: Balanced 21 at
+q72–90, 36.1–45.3 dB; Small 28 at q58–80, 33.3–42.1 dB. Per-file worst case against the baseline:
++1.9 % (`coffee-q95`, Balanced: q85 4:4:4 vs q84 4:4:4, because the search took a different path).
+At the same quality, 4:4:4 candidates are within ±0.2 % of the baseline's. 18 (Balanced) and 11
+(Small) JPEGs are still not re-encoded at the same size, because no candidate passing the guards is
+≥ 5 % smaller. They are the q60 standard files of the four photographs, plus their q75 files (Balanced;
+motorcycle in Small), the q85 progressive files (Balanced), four Go test files, `sk-rocket` and
+`sk-hubble_deep_field`.
+
+**Camera-like images** (`gen_camera.py`: 4:2:0 q92 JPEG with EXIF orientation 6, and a PNG):
+
+| Image | Profile | Baseline | This branch | Quality, PSNR, trials | Native time, peak RSS | WASM time, peak linear memory |
+|---|---|---|---|---|---|---|
+| 12 MP JPEG | Balanced, original size | Exact result kept (−0.7 %) | **−15.2 %**, 3000×4000 | q88 4:2:0, 44.1 dB, 7 | 7.7 s (was 1.7 s), 88 MiB | 9.6 s (was 4.0 s), 145 MiB (unchanged) |
+| 24 MP JPEG | Balanced, original size | Exact result kept (−0.9 %) | **−18.8 %**, 4000×6000 | q87 4:2:0, 45.5 dB, 7 | 13.8 s (was 3.6 s), 165 MiB | 18.4 s (was 6.8 s), 286 MiB (unchanged) |
+| 48 MP JPEG | Balanced, original size | Exact result | Exact result: above the 320 MiB working-set cap, unchanged | – | 3.1 s | 4.8 s |
+| 12 / 24 / 48 MP JPEG | Balanced (resized) | −59.8 / −77.1 / −83.9 % | −59.8 / −77.1 / −83.9 % | q81 / q81 / q83 4:4:4, 7 trials each | 2.6 / 2.9 / 4.2 s (was 2.3 / 2.2 / 2.8 s) | WASM memory unchanged |
+| 12 / 24 / 48 MP JPEG | Small (resized) | −77.7 / −85.4 / −90.1 % | −77.7 / −85.4 / **−90.5 %** | q76 / q81 / q81 4:4:4 | 1.5 / 2.1 / 2.4 s (was 1.2 / 1.3 / 1.5 s) | WASM memory unchanged |
+| 12 MP PNG | all | – | identical bytes | lossless | unchanged | unchanged |
+
+"Original size" is `balanced-original` (Custom → Original size), the Auto same-size re-encode.
+The 12 and 24 MP camera JPEGs, which the baseline could not beat, now beat the exact result by
+15–19 % at q87–88 4:2:0 with ≥ 44 dB. Downscaled camera output is sharp and full of fine colour detail.
+There, 4:2:0 fails a guard at every quality the search reaches, so the result stays 4:4:4 and the
+4:2:0 attempts cost 0.3–1.4 s more. WASM peak linear memory is unchanged in every row; the encoder
+streams one MCU row at a time (O(width) besides its output). The one exception is the browser
+sequence for the 12 MP Balanced JPEG, 64 → 78 MiB, most likely allocator growth over the extra
+trials. It stays below the 24 MP figure (98 MiB).
+
+**Production WASM** (`wasm_bench.mjs`, Node, same corpus): sizes as native. Balanced JPEG median /
+p95 51 / 359 → 160 / 488 ms, Small 46 / 352 → 132 / 542 ms; PNG and Detail unchanged.
+**Determinism:** all 104 JPEG outputs that both builds wrote (Detail, Balanced and Small, 49 of them
+guarded candidates from the new encoder) have identical SHA-256 on native x86-64 and wasm32. The
+encoder uses integer arithmetic only; `output_is_pinned` pins a digest of its output for three
+samplings × three qualities. The only native/WASM difference is still the resized stress PNG
+(Lanczos `sin`, unchanged by this branch, see below).
+
+**Full web app in headless Chromium** (`browser_memory.py`, Balanced): largest process / all Chromium /
+batch done, baseline → this branch. 48 MP JPEG: 384 → 372 MiB / 878 → 862 MiB / 9.3 → 9.9 s.
+24 MP JPEG: 294 → 296 MiB / 784 → 786 MiB / 8.0 → 7.2 s. Batch of the 12/48/24 MP JPEGs and the
+12 MP PNG: 377 → 377 MiB / 870 → 869 MiB / 23.2 → 24.1 s. No page errors.
+
+**Calibration on chroma-subsampled candidates.** The sweep below reran every reference image at
+4:4:4, 4:2:2 and 4:2:0. At 4:4:4 the lowest passing qualities match the previous `image`-encoder
+sweep in every Balanced cell and in all but two text cells (Small range 60–88 vs 55–88, Strict
+median 95 vs 98). The quantization rule is the same, and the DCTs differ only in last-bit rounding. Lowest
+passing quality, as a median (range); "never ×n" counts images where no quality passes. The bytes
+compare 4:2:0 with 4:4:4, each at its own lowest passing quality, where both pass:
+
+| Category | Balanced: 4:4:4 → 4:2:0 | 4:2:0 bytes | Small: 4:4:4 → 4:2:0 | 4:2:0 bytes | Strict: 4:4:4 → 4:2:0 | 4:2:0 bytes |
+|---|---|---:|---|---:|---|---:|
+| photo (10) | 85 (75–90) → 85 (75–94), never ×2 | +1.3 % | 75 (55–85) → 77.5 (55–85) | −1.3 % | 95 (80–98) → 92 (80–96), never ×3 | −4.4 % |
+| camera, noisy PNG (8) | 77.5 (60–90) → 86.5 (65–90) | −4.8 % | 50 (40–75) → 67.5 (50–75) | +3.9 % | 98 → 98 | −24.4 % |
+| camera, after q92 4:2:0 (8) | 85 → 82.5 (80–88) | −15.2 % | 70 (60–80) → 62.5 (55–80) | −21.0 % | 89 (88–92) → 90 (88–92) | −10.0 % |
+| text (6) | 85 (75–94) → 85 (75–85), never ×1 | −4.0 % | 75 (60–88) → 75 (60–80), never ×1 | −4.2 % | 95 → 94, never ×1 | −5.2 % |
+| drawing (6) | 85 (60–88) → 75 (60–85), never ×2 | −6.0 % | 75 (55–80) → 65 (50–92), never ×1 | −1.1 % | 90 → 86.5, never ×2 | −4.2 % |
+| screenshot (1) | 88 → never | – | 85 → never | – | 98 → never | – |
+| gradient (5) | 85 (30–85) → 75 (30–85) | −20.3 % | 65 (30–70) → 60 (30–70) | −29.7 % | 88 → 65 | −15.8 % |
+
+4:2:2 passes at about the same qualities as 4:2:0 (in the CSV); the search does not use it. Where
+4:2:0 never passes Balanced: `text-colour` (red and blue 9–11 px text), `screenshot-table`,
+`drawing-cad`, `drawing-sk-logo`, `photo-coffee` and `photo-motorcycle_left` (saturated edges; p99 or
+worst-tile RMSE). Under Small: the first three only.
+
+Do the guards still catch colour-edge and text damage on 4:2:0? Yes. 4× crops showed:
+- `text-colour` at 4:2:0 desaturates and smears red text even at q100. The p99-error guard rejects
+  it (45 code values against a limit of 12), and the search writes 4:4:4 (q93, visually equal to the
+  source).
+- `text-dark` at 4:2:0 q83 is indistinguishable from 4:4:4.
+- The red rim of `photo-coffee` at 4:2:0 shows a slight colour fringe and fails Balanced: p99 at
+  q85, worst-tile RMSE at q94–100.
+- No guard threshold was changed. The guards measure luma structure and RGB error, so chroma loss
+  that matters shows up as RGB error on saturated edges.
+
+The explicit-JPEG search (`jpg-balanced`, `jpg-small` on the calibration set, against the baseline's
+4:4:4 search): total −9.3 % (Balanced) and −10.3 % (Small).
+
+| Category | Balanced | Small |
+|---|---:|---:|
+| camera after q92 4:2:0 | −17.0 % | −22.5 % |
+| gradients | −26.2 % | −35.6 % |
+| camera, noisy PNG | −7.1 % | −7.1 % |
+| photos | −2.3 % | −3.0 % |
+| text | −2.4 % | −2.5 % |
+| drawings | −2.4 % | −2.4 % |
+| screenshot | 0.0 % | 0.0 % |
+
+No image is larger than with the baseline. The cost is encodes: photos 58 → 90, camera images
+91 → 131 (Balanced). The content class (share of identical adjacent pixel pairs, `graphic` at
+≥ 350 ‰) is reported in the notes and the CSV but does not steer the search. Gating 4:4:4 on it
+was tried first. It lost up to 40 % on clean noisy images, where 4:2:0 passes only at a high
+quality and 4:4:4 at a much lower one, and 20 % on the 12 MP camera JPEG at Small. The size-based
+rule above replaced it.
+
+**Not done:** no trellis quantization, per-image tables or progressive output; no perceptual chroma
+metric. The guards above were calibrated on this set, not on real phone photos.
+
+## Results: guarded compression for Balanced and Small (PR #5)
 
 Same machine, corpus and method as the PR #2 results below (native release build, median of 3 measured
 runs per file). Baseline = `deployment` (PR #2) with its presets, run in the same session.
@@ -102,12 +238,10 @@ before the memory cap, a 48 MP same-size search needed 566 MiB of WASM memory an
 29 s (Small, which saved 24 %). Auto therefore skips the same-size re-encode when its estimated working
 set exceeds 320 MiB (about 28 MP RGB) and keeps the exact result with a note. 24 MP peaks at 286 MiB.
 
-**Limitation: 4:4:4 only.** The `image` crate's JPEG encoder writes every component at full resolution
-(4:4:4) and has no subsampling option. A phone's 4:2:0 JPEG therefore has to be beaten at a lower quality.
-On re-encodes at the original size this is often impossible within the guards (the rows above). On resized
-output the resize makes up for it. A 4:2:0 encoder would need its own encoder front end (colour
-conversion, chroma downsampling, MCU interleave) on top of the existing Huffman writer. It is left for a
-follow-up, and the guards would have to be re-run on chroma-subsampled candidates.
+**Limitation at PR #5: 4:4:4 only.** The `image` crate's JPEG encoder writes every component at
+full resolution (4:4:4), so a phone's 4:2:0 JPEG had to be beaten at a lower quality, which on
+same-size re-encodes was often impossible within the guards (the rows above). The in-house encoder
+front end with 4:2:0 (section above) removes this limitation.
 
 ## Guard calibration
 
@@ -126,7 +260,8 @@ scikit-image photographs):
 `guard_calibration` encodes each image with the production encoder at q30–100 (17 steps), decodes it
 independently, and writes every metric and each policy's verdict. The table shows the lowest quality
 from which that quality and every higher one pass, as a per-category median (range). "Never" means no
-quality passes.
+quality passes. The table is 4:4:4 (the PR #5 sweep with the `image` encoder; the in-house encoder gives the
+same values except two text cells). 4:2:0 and 4:2:2 results are in the 4:2:0 section above.
 
 | Category | N | 35 dB alone | **Balanced** (guards + 35 dB) | 30 dB alone | **Small** (Compact guards + 30 dB) | Strict guards |
 |---|---:|---|---|---|---|---|

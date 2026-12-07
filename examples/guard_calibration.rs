@@ -12,7 +12,7 @@ use std::io::Write;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    if a.len() < 3 { eprintln!("usage: guard_calibration MANIFEST.csv OUT.csv [qualities]"); std::process::exit(2); }
+    if a.len() < 3 { eprintln!("usage: guard_calibration MANIFEST.csv OUT.csv [q,q,...] [444,422,420]"); std::process::exit(2); }
     let qs: Vec<u8> = a.get(3).map(|s| s.split(',').map(|v| v.parse().unwrap()).collect())
         .unwrap_or_else(|| vec![30, 40, 50, 55, 60, 65, 70, 75, 80, 85, 88, 90, 92, 94, 96, 98, 100]);
     let samplings: Vec<String> = a.get(4).map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_else(|| vec!["444".into(), "420".into()]);
