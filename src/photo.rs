@@ -447,7 +447,7 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
             if let (Some(c),Some(x))=(r.content,r.sampling) {
                 let what=if c==search::Content::Graphic{"text, drawing or screenshot-like"}else{"photographic"};
                 src.notes.push(if x==crate::photo_opt::jpeg::encoder::Sampling::S444 {
-                    format!("Chroma kept at full resolution (4:4:4, {what} content): no 4:2:0 candidate at or below this quality passed every guard.")
+                    format!("Chroma kept at full resolution (4:4:4, {what} content): 4:2:0 failed a guard at this quality or a higher one, and this was the smallest passing candidate.")
                 } else {format!("Chroma subsampled {} ({what} content); every guard was checked on the decoded file.",x.code())});
             }
             audit.candidate_count=r.trials.len() as u32;

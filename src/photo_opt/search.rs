@@ -17,12 +17,14 @@
 //! never fidelity.
 //!
 //! Candidates come from the in-house encoder (`jpeg::encoder`), which writes
-//! 4:2:0 or 4:4:4 chroma. The prepared reference is classified first
-//! (`content`): photographic content gets 4:2:0 candidates only; text,
-//! drawings, screenshots and other flat synthetic content try 4:2:0 at each
-//! quality and fall back to 4:4:4 at the same quality when 4:2:0 fails a
-//! guard. Photographs do the same only until a 4:2:0 candidate passes, then
-//! continue with 4:2:0 alone. Each candidate is decoded by the independent decoder and must pass
+//! 4:2:0 or 4:4:4 chroma. Colour images try 4:2:0 first at each quality and
+//! 4:4:4 at the same quality only when 4:2:0 fails a guard and could still
+//! lead somewhere: a 4:4:4 file is larger than the 4:2:0 file at the same
+//! quality, so 4:4:4 is skipped once that failed 4:2:0 candidate is already at
+//! least the size limit or the best passing file. Below the highest quality
+//! where 4:2:0 failed, only 4:4:4 is tried. The prepared reference is also
+//! classified (`content`: photographic or flat synthetic) for the notes and
+//! the calibration; the class does not steer the search. Each candidate is decoded by the independent decoder and must pass
 //! every guard against the prepared reference. Only the accepted candidate then goes through the in-house
 //! entropy optimizer, which changes Huffman coding alone and verifies every
 //! DCT coefficient against the candidate, so the decoded pixels that passed
@@ -176,18 +178,13 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, size_limit: Option<u64>,
     let class = color.then(|| content(&reference, w as usize, h as usize));
     // Highest quality whose 4:2:0 candidate failed: below it 4:2:0 is assumed
     // to fail too (guards are roughly monotonic in quality), which can cost
-    // size, never fidelity. Photographs try 4:4:4 only until a 4:2:0
-    // candidate passes (`pass420`): on pristine images with saturated colour
-    // edges, subsampling alone can exceed the error guards at any quality.
+    // size, never fidelity.
     let mut fail420: Option<u8> = None;
-    let mut pass420 = false;
     let a = quality::Image { width: w as usize, height: h as usize, channels, data: &reference };
     'search: while let Some(q) = next(&plan, &tried) {
         let below_fail420 = fail420.is_some_and(|f| q <= f);
         let samplings: &[Option<Sampling>] = match class {
             None => &[None],
-            // A 4:2:0 candidate has passed: photographs stay on 4:2:0.
-            Some(Content::Photo) if pass420 => &[Some(Sampling::S420)],
             // 4:2:0 already failed at this quality or above: assumed to fail here too.
             Some(_) if below_fail420 => &[Some(Sampling::S444)],
             // 4:2:0 first; 4:4:4 at the same quality only if it fails a guard.
@@ -212,7 +209,6 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, size_limit: Option<u64>,
             match verdict {
                 Ok(()) => {
                     passed = true;
-                    pass420 |= sampling == Some(Sampling::S420);
                     // Smallest passing file wins; on equal size the higher quality.
                     let better = match &best { None => true, Some(b) => bytes.len() < b.bytes.len() || (bytes.len() == b.bytes.len() && q > b.quality) };
                     if better { best = Some(Accepted { bytes, quality: q, metrics, sampling }); }
@@ -223,8 +219,10 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, size_limit: Option<u64>,
                     last_failure = format!("{e} at JPEG quality {q}{tag}");
                     if sampling == Some(Sampling::S420) { fail420 = fail420.max(Some(q)); }
                     smallest_failure = smallest_failure.min(bytes.len() as u64);
-                    // A 4:4:4 candidate at this quality is larger still.
-                    if size_limit.is_some_and(|l| bytes.len() as u64 >= l) { break; }
+                    // A 4:4:4 candidate at this quality is larger still: useless
+                    // once this one reaches the size limit or the best passing file.
+                    let useful = size_limit.into_iter().chain(best.as_ref().map(|b| b.bytes.len() as u64)).min();
+                    if useful.is_some_and(|l| bytes.len() as u64 >= l) { break; }
                 }
             }
         }
