@@ -429,7 +429,7 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
                     audit.decision="retained_original".into();audit.reason_code="quality_guards_failed".into();audit.method="jpeg_adaptive_search".into();
                     audit.quality_kind="not_verified".into();audit.candidate_count=report.trials.len() as u32;audit.trials=report.trials.clone();
                     audit.thresholds=Some(report.thresholds);audit.policy_version=Some(report.policy_version.clone());audit.jpeg_search=Some(report.jpeg_search.clone());
-                    audit.search=Some(report);
+                    audit.search=Some(*report);
                     return Ok(Output{bytes:Vec::new(),info:Info{extension:fmt.into(),width:nw,height:nh,notes:vec![message],psnr:None,skipped:true,metadata:None,photo_audit:Some(audit)}});
                 }
             };

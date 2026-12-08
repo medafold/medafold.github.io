@@ -34,7 +34,7 @@ use image::codecs::png::CompressionType;
 use image::GenericImageView;
 
 /// No candidate was accepted. `report` holds every trial when the search ran.
-pub(crate) struct SearchError { pub message: String, pub report: Option<SearchReport> }
+pub(crate) struct SearchError { pub message: String, pub report: Option<Box<SearchReport>> }
 impl From<String> for SearchError { fn from(message: String) -> Self { SearchError { message, report: None } } }
 impl From<&str> for SearchError { fn from(e: &str) -> Self { SearchError { message: e.into(), report: None } } }
 
@@ -107,7 +107,9 @@ pub(crate) struct Evaluated<T> { pub passed: bool, pub final_bytes: u64, pub val
 /// Runs the planner over `eval` and keeps the passing candidate with the
 /// smallest final size (on equal size the higher quality). File size never
 /// stops the search; only the planner and its trial cap do.
-pub(crate) fn drive<T, E>(plan: &Plan, mut eval: impl FnMut(u8) -> Result<Evaluated<T>, E>) -> Result<(Vec<(u8, bool)>, Option<(u8, Evaluated<T>)>), E> {
+/// Every (quality, passed) tried, and the best passing candidate with its quality.
+pub(crate) type Driven<T> = (Vec<(u8, bool)>, Option<(u8, Evaluated<T>)>);
+pub(crate) fn drive<T, E>(plan: &Plan, mut eval: impl FnMut(u8) -> Result<Evaluated<T>, E>) -> Result<Driven<T>, E> {
     let mut tried = Vec::new();
     let mut best: Option<(u8, Evaluated<T>)> = None;
     while let Some(q) = next(plan, &tried) {
@@ -184,7 +186,7 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
             report.outcome = "accepted".into();
             Ok(SearchOutcome { bytes: e.value.bytes, quality: q, metrics: e.value.metrics, thresholds, trials, entropy_optimized: e.value.entropy_optimized, policy_version: fidelity.policy_version(), mode, report })
         }
-        None => Err(SearchError { message: format!("Quality guard: {last_failure}; no tried JPEG quality passed every fidelity check. Original retained."), report: Some(report) }),
+        None => Err(SearchError { message: format!("Quality guard: {last_failure}; no tried JPEG quality passed every fidelity check. Original retained."), report: Some(Box::new(report)) }),
     }
 }
 
