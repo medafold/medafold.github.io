@@ -1,5 +1,5 @@
-//! Deterministic, bounded JPEG quality search for the smallest candidate that
-//! passes every fidelity guard.
+//! Deterministic, bounded JPEG quality search for the smallest deliverable
+//! file that passes every fidelity guard.
 //!
 //! Two modes, chosen by the `jpegSearch` setting:
 //! * `floor` — the selected quality is a minimum. It is tried first; only if
@@ -7,39 +7,36 @@
 //!   towards the lowest passing quality instead of jumping straight to 100).
 //! * `adaptive` — the selected quality is only the starting estimate. The
 //!   search moves down when it passes and up when it fails, bisecting towards
-//!   the lowest passing quality, never below the fidelity policy's floor.
+//!   the lowest passing quality, never below the fidelity policy's floor (a
+//!   starting estimate below the floor starts at the floor).
 //!
 //! Both modes share one planner (`next`): `floor` is simply `adaptive` with
-//! the search floor equal to the selected quality. Among all passing
-//! candidates the smallest file is kept. Guard pass/fail is assumed to be
-//! roughly monotonic in quality for efficiency only: every accepted candidate
-//! has itself passed every guard, so a non-monotonic image can cost trials but
-//! never fidelity.
+//! the search floor equal to the selected quality. Guard pass/fail is assumed
+//! to be roughly monotonic in quality for efficiency only: every accepted
+//! candidate has itself passed every guard, so a non-monotonic image can cost
+//! trials but never fidelity. The only stopping rules are the planner's and
+//! the trial cap; file size never ends the search, because the size that
+//! matters is the size after Huffman optimization, which the encoder output
+//! does not bound.
 //!
 //! The existing pure-Rust pixel encoder (`image::codecs::jpeg::JpegEncoder`)
 //! is used as a compatibility primitive. Each candidate is decoded by the
 //! independent decoder and must pass every guard against the prepared
-//! reference. Only the accepted candidate then goes through the in-house
-//! entropy optimizer, which changes Huffman coding alone and verifies every
-//! DCT coefficient against the candidate, so the decoded pixels that passed
-//! the guards are exactly the pixels written. Work depends only on settings
-//! and image size, never on elapsed time.
+//! reference. Every passing candidate then goes through the in-house entropy
+//! optimizer, which changes Huffman coding alone and verifies every DCT
+//! coefficient against the candidate, so the decoded pixels that passed the
+//! guards are exactly the pixels written; candidates are ranked by that final
+//! size. Work depends only on settings and image size, never on elapsed time.
 use super::{budget, jpeg, quality};
 use crate::photo::{encode, Source};
-use crate::{QualityTrial, Settings};
+use crate::{QualityTrial, SearchReport, Settings};
 use image::codecs::png::CompressionType;
 use image::GenericImageView;
 
-/// Why no candidate was accepted.
-pub(crate) enum SearchError {
-    /// An encode/decode failure or a guard failure at every tried quality.
-    Failed(String),
-    /// Every tried candidate failed a guard and the last one was already at
-    /// least `size_limit`: no higher quality could be useful.
-    TooLarge { message: String, trials: Vec<QualityTrial> },
-}
-impl From<String> for SearchError { fn from(e: String) -> Self { SearchError::Failed(e) } }
-impl From<&str> for SearchError { fn from(e: &str) -> Self { SearchError::Failed(e.into()) } }
+/// No candidate was accepted. `report` holds every trial when the search ran.
+pub(crate) struct SearchError { pub message: String, pub report: Option<SearchReport> }
+impl From<String> for SearchError { fn from(message: String) -> Self { SearchError { message, report: None } } }
+impl From<&str> for SearchError { fn from(e: &str) -> Self { SearchError { message: e.into(), report: None } } }
 
 pub(crate) struct SearchOutcome {
     pub bytes: Vec<u8>,
@@ -50,6 +47,7 @@ pub(crate) struct SearchOutcome {
     pub entropy_optimized: bool,
     pub policy_version: &'static str,
     pub mode: Mode,
+    pub report: SearchReport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,9 +65,11 @@ impl Plan {
         let selected = selected.clamp(1, 100);
         match mode {
             Mode::Floor => Plan { floor: selected, start: selected, cap },
+            // The policy floor is enforced: a lower starting estimate starts
+            // at the floor instead of lowering it.
             Mode::Adaptive => {
-                let floor = fidelity.search_floor().min(selected);
-                Plan { floor, start: selected, cap }
+                let floor = fidelity.search_floor();
+                Plan { floor, start: selected.max(floor), cap }
             }
         }
     }
@@ -101,12 +101,28 @@ pub(crate) fn next(plan: &Plan, tried: &[(u8, bool)]) -> Option<u8> {
     }
 }
 
-struct Accepted { bytes: Vec<u8>, quality: u8, metrics: quality::Metrics }
+/// One evaluated candidate: whether it passed and, if so, its final size.
+pub(crate) struct Evaluated<T> { pub passed: bool, pub final_bytes: u64, pub value: T }
 
-/// `size_limit`: when a candidate that fails a guard is already at least this
-/// large, no higher quality can be useful (file size grows with quality), so
-/// the search ends there; passing candidates are still bisected downward.
-pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, size_limit: Option<u64>, progress: &mut dyn FnMut(&str)) -> Result<SearchOutcome, SearchError> {
+/// Runs the planner over `eval` and keeps the passing candidate with the
+/// smallest final size (on equal size the higher quality). File size never
+/// stops the search; only the planner and its trial cap do.
+pub(crate) fn drive<T, E>(plan: &Plan, mut eval: impl FnMut(u8) -> Result<Evaluated<T>, E>) -> Result<(Vec<(u8, bool)>, Option<(u8, Evaluated<T>)>), E> {
+    let mut tried = Vec::new();
+    let mut best: Option<(u8, Evaluated<T>)> = None;
+    while let Some(q) = next(plan, &tried) {
+        let e = eval(q)?;
+        tried.push((q, e.passed));
+        if !e.passed { continue; }
+        let better = match &best { None => true, Some((bq, b)) => e.final_bytes < b.final_bytes || (e.final_bytes == b.final_bytes && q > *bq) };
+        if better { best = Some((q, e)); }
+    }
+    Ok((tried, best))
+}
+
+struct Candidate { bytes: Vec<u8>, metrics: quality::Metrics, entropy_optimized: bool }
+
+pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut(&str)) -> Result<SearchOutcome, SearchError> {
     let im = &src.image;
     let (w, h) = im.dimensions();
     let color = im.color().has_color();
@@ -118,18 +134,15 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, size_limit: Option<u64>,
     let channels = if color { 3 } else { 1 };
     let estimate = budget::adaptive_estimate(w, h, channels as u64);
     if estimate > budget::ADAPTIVE_LIMIT {
-        return Err(SearchError::Failed(format!("Adaptive JPEG working memory estimate {} MiB exceeds the {} MiB limit. Reduce output resolution.", estimate >> 20, budget::ADAPTIVE_LIMIT >> 20)));
+        return Err(format!("Adaptive JPEG working memory estimate {} MiB exceeds the {} MiB limit. Reduce output resolution.", estimate >> 20, budget::ADAPTIVE_LIMIT >> 20).into());
     }
     let fidelity = quality::Fidelity::parse(&s.photo_fidelity).ok_or("Invalid fidelity policy.")?;
     let mode = Mode::parse(&s.jpeg_search).ok_or("Invalid JPEG search mode.")?;
     let thresholds = fidelity.thresholds(s.min_psnr);
     let plan = Plan::new(mode, s.jpeg_quality, fidelity, budget::adaptive_trials(w, h));
     let mut trials: Vec<QualityTrial> = Vec::new();
-    let mut tried: Vec<(u8, bool)> = Vec::new();
-    let mut best: Option<Accepted> = None;
     let mut last_failure = String::new();
-    let mut too_large = false;
-    while let Some(q) = next(&plan, &tried) {
+    let result = drive(&plan, |q| -> Result<Evaluated<Candidate>, String> {
         progress(&format!("Encoding JPG · quality {q}"));
         let bytes = encode(im, "jpg", q, src, s, CompressionType::Default)?;
         progress(&format!("Decoding JPEG candidate · quality {q}"));
@@ -141,31 +154,37 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, size_limit: Option<u64>,
         let a = quality::Image { width: w as usize, height: h as usize, channels, data: &reference };
         let b = quality::Image { width: w as usize, height: h as usize, channels, data: &cand };
         let metrics = quality::evaluate(&a, &b)?;
+        drop(cand);
         let verdict = quality::check(&metrics, &thresholds);
-        let passed = verdict.is_ok();
-        tried.push((q, passed));
-        trials.push(QualityTrial { quality: q, bytes: bytes.len() as u64, passed, detail: verdict.clone().err().unwrap_or_else(|| "all guards passed".into()) });
-        if let Err(e) = verdict {
-            last_failure = format!("{e} at JPEG quality {q}");
-            if size_limit.is_some_and(|l| bytes.len() as u64 >= l) && best.is_none() {
-                last_failure.push_str(&format!("; that candidate ({} bytes) is already too large to be useful, so higher qualities were not tried", bytes.len()));
-                too_large = true;
-                break;
-            }
-            continue;
-        }
-        // Smallest passing file wins; on equal size the higher quality.
-        let better = match &best { None => true, Some(b) => bytes.len() < b.bytes.len() || (bytes.len() == b.bytes.len() && q > b.quality) };
-        if better { best = Some(Accepted { bytes, quality: q, metrics }); }
-    }
+        let encoder_bytes = bytes.len() as u64;
+        let (bytes, entropy_optimized) = if verdict.is_ok() {
+            // The size that is delivered decides: optimize every passing candidate.
+            progress(&format!("Optimizing Huffman coding · quality {q}"));
+            match jpeg::optimize(&bytes) { Ok(o) if o.bytes.len() < bytes.len() => (o.bytes, true), _ => (bytes, false) }
+        } else { (bytes, false) };
+        let final_bytes = bytes.len() as u64;
+        trials.push(QualityTrial { quality: q, bytes: final_bytes, encoder_bytes, passed: verdict.is_ok(), psnr: metrics.psnr,
+            detail: verdict.clone().err().unwrap_or_else(|| "all guards passed".into()) });
+        if let Err(e) = &verdict { last_failure = format!("{e} at JPEG quality {q}"); }
+        Ok(Evaluated { passed: verdict.is_ok(), final_bytes, value: Candidate { bytes, metrics, entropy_optimized } })
+    })?;
+    let (_, best) = result;
+    let mut report = SearchReport {
+        policy_version: fidelity.policy_version().into(), jpeg_search: mode.code().into(),
+        selected_quality: s.jpeg_quality, start_quality: plan.start, quality_floor: plan.floor,
+        requested_min_psnr: s.min_psnr, thresholds, trials: trials.clone(),
+        best_quality: None, best_bytes: None, best_metrics: None, outcome: "no_candidate_passed".into(),
+        baseline_bytes: None, baseline: None,
+    };
     match best {
-        Some(a) => {
-            progress(&format!("Optimizing Huffman coding · quality {}", a.quality));
-            let (bytes, entropy_optimized) = match jpeg::optimize(&a.bytes) { Ok(o) if o.bytes.len() < a.bytes.len() => (o.bytes, true), _ => (a.bytes, false) };
-            Ok(SearchOutcome { bytes, quality: a.quality, metrics: a.metrics, thresholds, trials, entropy_optimized, policy_version: fidelity.policy_version(), mode })
+        Some((q, e)) => {
+            report.best_quality = Some(q);
+            report.best_bytes = Some(e.final_bytes);
+            report.best_metrics = Some(e.value.metrics.clone());
+            report.outcome = "accepted".into();
+            Ok(SearchOutcome { bytes: e.value.bytes, quality: q, metrics: e.value.metrics, thresholds, trials, entropy_optimized: e.value.entropy_optimized, policy_version: fidelity.policy_version(), mode, report })
         }
-        None if too_large => Err(SearchError::TooLarge { message: format!("Quality guard: {last_failure}."), trials }),
-        None => Err(SearchError::Failed(format!("Quality guard: {last_failure}; no tried JPEG quality passed every fidelity check. Original retained."))),
+        None => Err(SearchError { message: format!("Quality guard: {last_failure}; no tried JPEG quality passed every fidelity check. Original retained."), report: Some(report) }),
     }
 }
 
@@ -209,18 +228,46 @@ mod tests {
                 for t in 1..=101u8 {
                     let plan = Plan::new(Mode::Adaptive, start, f, 6);
                     let tried = run(&plan, t);
-                    let floor = f.search_floor().min(start);
+                    let floor = f.search_floor();
+                    assert_eq!(tried[0].0, start.max(floor), "the start is raised to the floor, never the floor lowered");
                     assert!(tried.iter().all(|x| x.0 >= floor && x.0 <= 100), "{tried:?}");
                     assert!(tried.len() <= 6);
                     let best = tried.iter().filter(|x| x.1).map(|x| x.0).min();
                     if t <= 100 { assert!(best.is_some(), "start={start} t={t} {tried:?}"); }
+                    let s0 = start.max(floor);
                     // A passing start is never beaten by a worse result.
-                    if t <= start { assert!(best.unwrap() <= start, "start={start} t={t} {tried:?}"); }
-                    // Within the cap, the exact lowest passing quality is found from a passing start.
-                    if t <= start && t >= floor && start - floor <= 31 { assert_eq!(best, Some(t), "start={start} t={t} {tried:?}"); }
+                    if t <= s0 { assert!(best.unwrap() <= s0, "start={start} t={t} {tried:?}"); }
+                    // Within the cap, the lowest passing quality at or above the floor is found from a passing start.
+                    if t <= s0 && s0 - floor <= 31 { assert_eq!(best, Some(t.max(floor)), "start={start} t={t} {tried:?}"); }
                 }
             }
         }
+    }
+    /// The review's counterexample: q85 fails and its encoder output is
+    /// already above the 10,000-byte limit; q93 passes and is only 9,083
+    /// bytes after Huffman optimization. The search must reach q93.
+    #[test]
+    fn a_large_failing_candidate_does_not_end_the_search() {
+        let plan = Plan::new(Mode::Floor, 85, Fidelity::Balanced, 6);
+        let sizes = |q: u8| -> (bool, u64) { match q { 85..=92 => (false, 10_561), 93 => (true, 9_083), _ => (true, 9_083 + u64::from(q - 93) * 400) } };
+        let (tried, best) = drive(&plan, |q| -> Result<Evaluated<u8>, ()> { let (passed, n) = sizes(q); Ok(Evaluated { passed, final_bytes: n, value: q }) }).unwrap();
+        assert!(tried.iter().any(|t| t.0 > 85), "{tried:?}");
+        let (q, e) = best.unwrap();
+        assert_eq!((q, e.final_bytes), (93, 9_083));
+        assert!(e.final_bytes < 10_000, "useful against the limit only after optimization");
+    }
+    /// Passing candidates are ranked by final (optimized) size, not by
+    /// quality or encoder output: here the higher quality optimizes smaller.
+    #[test]
+    fn passing_candidates_are_ranked_by_final_size() {
+        let plan = Plan::new(Mode::Adaptive, 85, Fidelity::Balanced, 6);
+        let finals = |q: u8| if q == 85 { 8_500 } else { 9_000 - u64::from(85u8.saturating_sub(q)) };
+        let (tried, best) = drive(&plan, |q| -> Result<Evaluated<u8>, ()> { Ok(Evaluated { passed: q >= 80, final_bytes: finals(q), value: q }) }).unwrap();
+        assert!(tried.iter().any(|t| t.0 == 80 && t.1), "{tried:?}");
+        assert_eq!(best.unwrap().0, 85, "the smallest final file wins even though lower qualities passed");
+        // Equal final size: the higher quality is kept.
+        let (_, best) = drive(&plan, |q| -> Result<Evaluated<u8>, ()> { Ok(Evaluated { passed: q >= 80, final_bytes: 7_000, value: q }) }).unwrap();
+        assert_eq!(best.unwrap().0, 85);
     }
     #[test]
     fn plans_are_deterministic() {

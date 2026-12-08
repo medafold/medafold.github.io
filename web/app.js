@@ -230,6 +230,7 @@ function renderComparison(){
 }
 function addFact(dl,k,v){dl.append(make('dt','',k),make('dd','',v??'Unavailable'));}
 const AUDIT_TEXT={encoded:'New file encoded',retained_original:'Original retained',exact_samples:'Exact samples (decoded pixels identical)',exact_coefficients:'Exact JPEG (DCT coefficients identical)',perceptual_checked:'Lossy; every fidelity guard passed',lossless_prepared:'Lossless relative to the prepared image',not_verified:'Not verified'};
+const SEARCH_TEXT={accepted:'Smallest passing candidate delivered',no_candidate_passed:'No tried quality passed every guard',not_smaller_than_source:'Passing candidate not smaller than the original',below_minimum_gain:'Passing candidate less than 5 % smaller than the baseline',not_attempted:'Not attempted'};
 function renderAudit(root,a){
  root.append(make('h3','','Optimization'));const dl=make('dl');
  addFact(dl,'Decision',AUDIT_TEXT[a.decision]||a.decision);if(a.decision==='retained_original')addFact(dl,'Reason',a.reasonCode.replaceAll('_',' '));
@@ -237,7 +238,11 @@ function renderAudit(root,a){
  addFact(dl,'Source',a.sourceFormat+(a.sourceWidth?' · '+a.sourceWidth+' × '+a.sourceHeight:'')+(a.nativeBitDepth?' · '+a.nativeBitDepth+'-bit':''));
  if(a.actualJpegQuality!=null)addFact(dl,'Actual JPEG quality',String(a.actualJpegQuality)+(a.jpegSearch==='adaptive'?' · smallest passing (adaptive search)':a.jpegSearch==='floor'?' · selected minimum or raised':''));
  if(a.acceptedBytes!=null)addFact(dl,'Accepted size',formatBytes(a.acceptedBytes)+' of '+formatBytes(a.sourceBytes));
- if(a.trials?.length)addFact(dl,'Quality trials',a.trials.map(t=>'q'+t.quality+' '+formatBytes(t.bytes)+(t.passed?' ✓':' ✗')).join(' · '));
+ const sr=a.search;
+ if(sr){addFact(dl,'JPEG search',sr.policyVersion+' · '+sr.jpegSearch+' · start q'+sr.startQuality+(sr.startQuality!==sr.selectedQuality?' (selected '+sr.selectedQuality+')':'')+' · floor q'+sr.qualityFloor+' · requested PSNR '+(sr.requestedMinPsnr>0?'≥ '+sr.requestedMinPsnr+' dB':'off'));
+  addFact(dl,'Search result',(SEARCH_TEXT[sr.outcome]||sr.outcome)+(sr.bestQuality!=null?' · best passing q'+sr.bestQuality+', '+formatBytes(sr.bestBytes):'')+(sr.baselineBytes!=null?' · '+sr.baseline+' '+formatBytes(sr.baselineBytes):''));}
+ const trials=sr?.trials||a.trials;
+ if(trials?.length){const ul=make('ul','trials');for(const t of trials)ul.append(make('li','','q'+t.quality+' · '+formatBytes(t.bytes)+(t.encoderBytes!=null&&t.encoderBytes!==t.bytes?' (encoder '+formatBytes(t.encoderBytes)+')':'')+(t.psnr!=null&&isFinite(t.psnr)?' · '+t.psnr.toFixed(2)+' dB':'')+(t.passed?' · ✓ all guards passed':' · ✗ '+t.detail)));const dd=make('dd');dd.append(ul);dl.append(make('dt','','Quality trials'),dd);}
  if(a.metrics)addFact(dl,'Fidelity',(a.metrics.psnr!=null&&isFinite(a.metrics.psnr)?'PSNR '+a.metrics.psnr.toFixed(2)+' dB · ':'')+'SSIM '+a.metrics.ssimMean.toFixed(4)+' · max error '+a.metrics.maxError);
  addFact(dl,'Metadata',a.metadataStatus.replaceAll('_',' '));if(a.policyVersion)addFact(dl,'Policy',a.policyVersion);
  root.append(dl);if(a.limitations?.length){const ul=make('ul','warning');for(const n of a.limitations)ul.append(make('li','',n));root.append(ul);}

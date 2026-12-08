@@ -282,7 +282,7 @@ fn auto_converts_formats_without_a_format_preserving_path() {
         if edge != 150 { assert_eq!(image::load_from_memory(&o.bytes).unwrap().to_rgb8().as_raw(), im.as_bytes()); }
     }
     // The HEIF target: JPEG through the guarded search, PNG when transparent.
-    let plan = crate::photo::Plan { target: "auto", orient: true, intent: "optimize_exact", size_limit: None };
+    let plan = crate::photo::Plan { target: "auto", orient: true, intent: "optimize_exact" };
     let opaque = png_bytes(&im, CompressionType::Default, FilterType::Adaptive);
     let o = crate::photo::transform(&opaque, "png", &auto(), &plan, &mut |_| {}, None).unwrap();
     assert_eq!((o.info.extension.as_str(), audit(&o).quality_kind.as_str()), ("jpg", "perceptual_checked"));
@@ -763,20 +763,61 @@ fn invalid_policy_settings_are_rejected() {
 }
 
 #[test]
-fn a_failing_candidate_that_is_already_too_large_stops_the_search() {
-    // Unreachable PSNR, and a q95 re-encode of a q8 JPEG is larger than the source.
+fn failed_searches_keep_the_full_report() {
+    // Unreachable PSNR: every candidate fails. File size no longer ends the
+    // search, so the whole bounded plan runs and every trial is reported.
     let j = jpeg(600, 300, 8);
     let s = Settings { photo_max_edge: 590, jpeg_quality: 95, min_psnr: 60.0, ..auto() };
     let o = convert_native(&j, "s.jpg", &s).unwrap();
     assert!(o.info.skipped && o.bytes.is_empty(), "retained, not an error");
     let a = audit(&o);
-    assert_eq!(a.reason_code, "no_size_benefit");
-    assert_eq!(a.trials.len(), 1, "no higher quality is tried: {:?}", a.trials);
-    assert!(o.info.notes.iter().any(|n| n.contains("too large to be useful")), "{:?}", o.info.notes);
-    // Same-size re-encode: the exact result stands, with the trial recorded.
+    assert_eq!(a.reason_code, "quality_guards_failed");
+    let r = a.search.as_ref().expect("search report on a retained original");
+    assert_eq!(r.outcome, "no_candidate_passed");
+    assert_eq!((r.requested_min_psnr, r.policy_version.as_str(), r.jpeg_search.as_str()), (60.0, "medafold-guard-1", "floor"));
+    assert!(r.trials.len() > 1 && r.trials.iter().all(|t| !t.passed && t.psnr.is_some() && t.detail.contains("PSNR")), "{:?}", r.trials);
+    assert_eq!(r.trials.last().unwrap().quality, 100);
+    // Same-size re-encode: the exact result stands, with the full report.
     let o = convert_native(&j, "s.jpg", &Settings { min_psnr: 60.0, ..balanced() }).unwrap();
-    assert_eq!(audit(&o).quality_kind, "exact_coefficients");
-    assert!(!audit(&o).trials.is_empty());
-    // Explicit conversions have no size limit: their error semantics are
-    // covered by v04_failed_guards_at_every_quality_return_an_error.
+    let a = audit(&o);
+    assert_eq!(a.quality_kind, "exact_coefficients");
+    let r = a.search.as_ref().unwrap();
+    // At q100 the blocky q8 source can reach 60 dB, but that candidate is far
+    // larger than the exact result.
+    assert_eq!((r.outcome.as_str(), r.baseline.as_deref(), r.baseline_bytes), ("below_minimum_gain", Some("exact result"), Some(o.bytes.len() as u64)));
+    assert!(r.best_bytes.unwrap() > o.bytes.len() as u64 && r.best_metrics.as_ref().unwrap().psnr.unwrap() >= 60.0, "{r:?}");
+    assert_eq!((r.policy_version.as_str(), r.requested_min_psnr, r.quality_floor), ("medafold-guard-2-balanced", 60.0, 60));
+    // Explicit conversions report failure as an error that lists the trials.
+    let e = convert_native(&j, "s.jpg", &Settings { photo_format: "jpg".into(), photo_max_edge: 590, jpeg_quality: 95, min_psnr: 60.0, ..auto() }).err().unwrap();
+    assert!(e.contains("Trials: q95") && e.contains("dB failed"), "{e}");
+}
+
+#[test]
+fn search_reports_final_sizes_and_selects_the_smallest_optimized_candidate() {
+    let j = jpeg(480, 320, 97);
+    let o = convert_native(&j, "a.jpg", &compact()).unwrap();
+    let a = audit(&o);
+    assert_eq!(a.reason_code, "guarded_reencode_smaller");
+    let r = a.search.as_ref().unwrap();
+    assert_eq!(r.outcome, "accepted");
+    let passed: Vec<_> = r.trials.iter().filter(|t| t.passed).collect();
+    assert!(passed.len() > 1, "{:?}", r.trials);
+    // Each passing size is the Huffman-optimized size; the output is the
+    // smallest of them.
+    assert!(passed.iter().all(|t| t.bytes <= t.encoder_bytes));
+    assert!(passed.iter().any(|t| t.bytes < t.encoder_bytes));
+    assert_eq!(o.bytes.len() as u64, passed.iter().map(|t| t.bytes).min().unwrap());
+    assert_eq!(r.best_bytes, Some(o.bytes.len() as u64));
+    assert_eq!(Some(r.best_quality.unwrap()), a.actual_jpeg_quality);
+}
+
+#[test]
+fn adaptive_starting_estimates_below_the_policy_floor_start_at_the_floor() {
+    let j = jpeg(320, 200, 97);
+    let o = convert_native(&j, "a.jpg", &Settings { jpeg_quality: 10, ..compact() }).unwrap();
+    let r = audit(&o).search.as_ref().unwrap();
+    assert_eq!((r.selected_quality, r.start_quality, r.quality_floor), (10, 40, 40));
+    assert!(r.trials.iter().all(|t| t.quality >= 40), "{:?}", r.trials);
+    assert_eq!(r.trials[0].quality, 40);
+    assert!(o.info.notes.iter().any(|n| n.contains("below the medafold-guard-2-compact search floor")) || audit(&o).reason_code != "guarded_reencode_smaller", "{:?}", o.info.notes);
 }

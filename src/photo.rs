@@ -344,8 +344,11 @@ pub(crate) fn convert_with_progress(bytes:&[u8],ext:&str,s:&Settings,progress:&m
 /// Conversion through decoded pixels: explicit format selection, or a
 /// format-preserving Auto resize. `target` is the resolved output format, or
 /// "auto" for the compatibility conversion: JPEG, or PNG when transparent.
-/// `size_limit`: Auto only; the size a JPEG result must stay below to be useful.
-pub(crate) struct Plan<'a> { pub target:&'a str, pub orient:bool, pub intent:&'static str, pub size_limit:Option<u64> }
+pub(crate) struct Plan<'a> { pub target:&'a str, pub orient:bool, pub intent:&'static str }
+/// Compact one-line account of quality trials for notes and errors.
+pub(crate) fn trial_summary(trials:&[crate::QualityTrial])->String{
+    trials.iter().map(|t|format!("q{} {} B{} {}",t.quality,t.bytes,t.psnr.map(|p|format!(" {p:.1} dB")).unwrap_or_default(),if t.passed{"passed".to_string()}else{format!("failed ({})",t.detail)})).collect::<Vec<_>>().join("; ")
+}
 pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mut dyn FnMut(&str),reference:Option<&mut dyn FnMut(&[u8])>)->Result<Output>{
     use crate::photo_opt::{search, policy};
     progress("Decoding source image");
@@ -414,15 +417,19 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
         source_width:Some(w),source_height:Some(h),native_bit_depth:Some(native_depth),resized,source_bytes:bytes.len() as u64,..Default::default()};
     let (out,score)=match fmt {
         "jpg"=>{
-            let r=match search::adaptive_jpeg(&src,s,plan.size_limit,progress) {
+            let r=match search::adaptive_jpeg(&src,s,progress) {
                 Ok(r)=>r,
-                Err(search::SearchError::Failed(e))=>return Err(e),
-                // Auto only (a size limit was given): nothing useful exists.
-                // Report it as a skipped result with the trials; the caller
-                // keeps the original or the exact result.
-                Err(search::SearchError::TooLarge{message,trials})=>{
-                    audit.decision="retained_original".into();audit.reason_code="no_size_benefit".into();audit.method="jpeg_adaptive_search".into();
-                    audit.quality_kind="not_verified".into();audit.candidate_count=trials.len() as u32;audit.trials=trials;
+                // An explicit conversion reports the failure as an error, with
+                // the trials in the message; Auto reports a skipped result that
+                // carries the full search report, and the caller keeps the
+                // original or the exact result.
+                Err(search::SearchError{message,report:None})=>return Err(message),
+                Err(search::SearchError{message,report:Some(report)})=>{
+                    if plan.intent=="explicit_transform" {return Err(format!("{message} Trials: {}.",trial_summary(&report.trials)));}
+                    audit.decision="retained_original".into();audit.reason_code="quality_guards_failed".into();audit.method="jpeg_adaptive_search".into();
+                    audit.quality_kind="not_verified".into();audit.candidate_count=report.trials.len() as u32;audit.trials=report.trials.clone();
+                    audit.thresholds=Some(report.thresholds);audit.policy_version=Some(report.policy_version.clone());audit.jpeg_search=Some(report.jpeg_search.clone());
+                    audit.search=Some(report);
                     return Ok(Output{bytes:Vec::new(),info:Info{extension:fmt.into(),width:nw,height:nh,notes:vec![message],psnr:None,skipped:true,metadata:None,photo_audit:Some(audit)}});
                 }
             };
@@ -436,6 +443,8 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
             audit.thresholds=Some(r.thresholds);
             audit.policy_version=Some(r.policy_version.into());
             audit.jpeg_search=Some(r.mode.code().into());
+            if r.report.start_quality!=s.jpeg_quality {src.notes.push(format!("Starting estimate {} is below the {} search floor; the search started at {}.",s.jpeg_quality,r.policy_version,r.report.start_quality));}
+            audit.search=Some(r.report);
             let psnr=Some(r.metrics.psnr.unwrap_or(99.0));
             audit.metrics=Some(r.metrics);
             if r.quality!=s.jpeg_quality {src.notes.push(match r.mode {

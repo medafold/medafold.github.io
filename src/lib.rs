@@ -77,12 +77,50 @@ pub struct PhotoAudit {
     pub metrics: Option<photo_opt::quality::Metrics>,
     pub thresholds: Option<photo_opt::quality::Thresholds>,
     pub policy_version: Option<String>,
+    /// The guarded JPEG search, also when its candidate was not used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<SearchReport>,
     pub metadata_status: String,
     pub limitations: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QualityTrial { pub quality: u8, pub bytes: u64, pub passed: bool, pub detail: String }
+pub struct QualityTrial {
+    pub quality: u8,
+    /// Size this candidate would be delivered at: after Huffman optimization
+    /// for a candidate that passed, the encoder output for one that failed.
+    pub bytes: u64,
+    /// Encoder output before Huffman optimization.
+    pub encoder_bytes: u64,
+    pub passed: bool,
+    pub psnr: Option<f64>,
+    /// "all guards passed", or the first guard that rejected the candidate.
+    pub detail: String,
+}
+/// Everything the guarded JPEG search did, kept whether or not its result was
+/// used: the requested limits, every trial, the best passing candidate and
+/// why it was or was not delivered.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchReport {
+    pub policy_version: String,
+    pub jpeg_search: String,
+    pub selected_quality: u8,
+    pub start_quality: u8,
+    pub quality_floor: u8,
+    pub requested_min_psnr: f64,
+    pub thresholds: photo_opt::quality::Thresholds,
+    pub trials: Vec<QualityTrial>,
+    pub best_quality: Option<u8>,
+    pub best_bytes: Option<u64>,
+    pub best_metrics: Option<photo_opt::quality::Metrics>,
+    /// `accepted`, `no_candidate_passed`, `not_smaller_than_source`,
+    /// `below_minimum_gain` or `not_attempted`.
+    pub outcome: String,
+    /// Size the result had to beat (source or exact result), when there was one.
+    pub baseline_bytes: Option<u64>,
+    pub baseline: Option<String>,
+}
 /// Embedded metadata audit. Values describe the actual output, not a promise
 /// that every vendor-specific tag survived.
 #[derive(Debug, Default, Serialize)]
