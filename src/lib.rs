@@ -22,12 +22,20 @@ pub struct Settings {
     pub skip_larger: bool,
     pub allow_color_loss: bool, pub video_qp: u8, pub video_max_edge: u32,
     pub video_preset: String, pub video_bitrate: u32,
+    /// Guard policy for lossy JPEG candidates: `strict`, `balanced` or `compact`.
+    pub photo_fidelity: String,
+    /// `floor`: the JPEG quality is a minimum. `adaptive`: it is the starting
+    /// estimate of a search for the smallest file that passes the guards.
+    pub jpeg_search: String,
+    /// Auto: allow a guarded lossy re-encode of a JPEG that needs no resize.
+    pub jpeg_reencode: bool,
 }
 impl Default for Settings {
     fn default() -> Self { Self { photo_format:"auto".into(), jpeg_quality:94,
         photo_max_edge:0, min_psnr:38.0, preserve_metadata:true, skip_larger:false,
         allow_color_loss:false, video_qp:20, video_max_edge:0,
-        video_preset:"balanced".into(), video_bitrate:0 } }
+        video_preset:"balanced".into(), video_bitrate:0,
+        photo_fidelity:"strict".into(), jpeg_search:"floor".into(), jpeg_reencode:false } }
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,6 +57,9 @@ pub struct PhotoAudit {
     pub reason_code: String,
     /// `optimize_exact`, `optimize_adaptive` or `explicit_transform`.
     pub intent: String,
+    /// JPEG search mode of a guarded JPEG result (`floor` or `adaptive`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jpeg_search: Option<String>,
     pub method: String,
     /// `exact_samples`, `exact_coefficients`, `perceptual_checked`,
     /// `lossless_prepared` or `not_verified`.
@@ -66,12 +77,55 @@ pub struct PhotoAudit {
     pub metrics: Option<photo_opt::quality::Metrics>,
     pub thresholds: Option<photo_opt::quality::Thresholds>,
     pub policy_version: Option<String>,
+    /// The guarded JPEG search, also when its candidate was not used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<SearchReport>,
     pub metadata_status: String,
     pub limitations: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QualityTrial { pub quality: u8, pub bytes: u64, pub passed: bool, pub detail: String }
+pub struct QualityTrial {
+    pub quality: u8,
+    /// Size this candidate would be delivered at: after Huffman optimization
+    /// for a candidate that passed, the encoder output for one that failed.
+    pub bytes: u64,
+    /// Encoder output before Huffman optimization.
+    pub encoder_bytes: u64,
+    pub passed: bool,
+    pub psnr: Option<f64>,
+    /// Mean linear-luma SSIM of the decoded candidate.
+    pub ssim: f64,
+    /// "all guards passed", or the first guard that rejected the candidate.
+    pub detail: String,
+}
+/// Everything the guarded JPEG search did, kept whether or not its result was
+/// used: the requested limits, every trial, the best passing candidate and
+/// why it was or was not delivered.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchReport {
+    pub policy_version: String,
+    pub jpeg_search: String,
+    pub selected_quality: u8,
+    pub start_quality: u8,
+    pub quality_floor: u8,
+    pub requested_min_psnr: f64,
+    pub thresholds: photo_opt::quality::Thresholds,
+    pub trials: Vec<QualityTrial>,
+    pub best_quality: Option<u8>,
+    pub best_bytes: Option<u64>,
+    pub best_metrics: Option<photo_opt::quality::Metrics>,
+    /// `accepted`, `no_candidate_passed`, `not_smaller_than_source`,
+    /// `below_minimum_gain` or `not_attempted`.
+    pub outcome: String,
+    /// Size the result had to beat (source or exact result), when there was one.
+    pub baseline_bytes: Option<u64>,
+    pub baseline: Option<String>,
+    /// Saving over `baseline` a candidate must reach to replace it, in percent
+    /// (same-size re-encode only).
+    pub required_saving_pct: Option<f64>,
+}
 /// Embedded metadata audit. Values describe the actual output, not a promise
 /// that every vendor-specific tag survived.
 #[derive(Debug, Default, Serialize)]
@@ -158,7 +212,8 @@ pub fn convert_native(bytes:&[u8],name:&str,s:&Settings) -> Result<Output> {
 }
 fn convert_native_with_progress(bytes: &[u8], name: &str, s: &Settings, progress: &mut dyn FnMut(&str), reference: Option<&mut dyn FnMut(&[u8])>) -> Result<Output> {
     if bytes.is_empty() || bytes.len()>350*1024*1024 { return Err("Empty file or above the 350 MiB safety limit.".into()); }
-    if !(1..=100).contains(&s.jpeg_quality) || !s.min_psnr.is_finite() || !(0.0..=60.0).contains(&s.min_psnr) || s.video_qp>51 || s.photo_max_edge>12000 || s.video_max_edge>4096 || s.video_bitrate>100_000_000 {return Err("Invalid processing settings.".into());}
+    if !(1..=100).contains(&s.jpeg_quality) || !s.min_psnr.is_finite() || !(0.0..=60.0).contains(&s.min_psnr) || s.video_qp>51 || s.photo_max_edge>12000 || s.video_max_edge>4096 || s.video_bitrate>100_000_000
+        || photo_opt::quality::Fidelity::parse(&s.photo_fidelity).is_none() || photo_opt::search::Mode::parse(&s.jpeg_search).is_none() {return Err("Invalid processing settings.".into());}
     let ext=name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     if matches!(ext.as_str(),"mp4"|"mov"|"m4v") { progress("Encoding video"); video::convert(bytes,&ext,s) }
     else { photo::convert_with_progress(bytes,&ext,s,progress,reference) }
@@ -168,4 +223,29 @@ pub(crate) fn dimensions(w:u32,h:u32,edge:u32)->(u32,u32) {
         let f=edge as f64/w.max(h) as f64;
         (((w as f64*f).round() as u32).max(1),((h as f64*f).round() as u32).max(1))
     }
+}
+
+/// Benchmark/calibration hook; the application never calls it. Encodes 8-bit
+/// RGB pixels with the production JPEG encoder at quality `q`, decodes the
+/// result with the independent decoder and returns the encoded size, the
+/// fidelity metrics (JSON) and each policy's verdict ("pass" or the first
+/// failing guard), evaluated without a PSNR limit.
+#[doc(hidden)]
+pub type CalibrationRow = (u64, String, Vec<(String, String)>);
+#[doc(hidden)]
+pub fn calibration_jpeg_metrics(rgb: &[u8], w: u32, h: u32, q: u8) -> Result<CalibrationRow> {
+    use image::ImageEncoder;
+    use photo_opt::quality::{check, evaluate, Fidelity, Image};
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q)
+        .write_image(rgb, w, h, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
+    let back = image::load_from_memory(&out).map_err(|e| e.to_string())?.to_rgb8().into_raw();
+    let a = Image { width: w as usize, height: h as usize, channels: 3, data: rgb };
+    let b = Image { width: w as usize, height: h as usize, channels: 3, data: &back };
+    let m = evaluate(&a, &b)?;
+    let verdicts = ["strict", "balanced", "compact"].iter().map(|p| {
+        let t = Fidelity::parse(p).unwrap().thresholds(0.0);
+        (p.to_string(), check(&m, &t).err().unwrap_or_else(|| "pass".into()))
+    }).collect();
+    Ok((out.len() as u64, serde_json::to_string(&m).map_err(|e| e.to_string())?, verdicts))
 }

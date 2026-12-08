@@ -4,10 +4,13 @@
 //! Decision flow (see `policy::Intent`):
 //! * `OptimizeExact` (Auto, original size): only the in-house exact PNG/JPEG
 //!   optimizers may produce output; anything else retains the original.
-//! * `OptimizeAdaptive` (Auto with an edge cap): format preserved. Images
-//!   within the cap are handled exactly like `OptimizeExact`; larger images are
-//!   resized (JPEG through the guarded quality search, never below the selected
-//!   quality) after a container check, and kept only if smaller.
+//! * `OptimizeAdaptive` (Auto with an edge cap and/or guarded JPEG
+//!   re-encoding allowed): format preserved. Larger images are resized (JPEG
+//!   through the guarded quality search) after a container check, and kept
+//!   only if smaller. Images within the cap get the exact treatment; with
+//!   `jpeg_reencode` a JPEG may then also be re-encoded at its own size through
+//!   the guarded search, which replaces the exact result (or the original)
+//!   only if it is at least `policy::MIN_LOSSY_GAIN` smaller.
 //! * `ExplicitTransform`: the existing conversion pipeline (`photo::transform`).
 pub(crate) mod budget;
 pub(crate) mod jpeg;
@@ -290,7 +293,7 @@ fn metadata_off_note(mut o: Output, preserve: bool) -> Output {
 /// Before any automatic re-encode (Auto with a size cap), make sure the
 /// container holds nothing that would be silently lost. Corrupt input is an
 /// error; unsupported or non-transferable content retains the original.
-fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Option<Output>> {
+fn container_gate(bytes: &[u8], id: &Identity, s: &Settings, resizing: bool) -> Result<Option<Output>> {
     let intent = Intent::OptimizeAdaptive;
     let keep = |code: &str, msg: String, lim: Vec<String>| Ok(Some(retained(bytes, id, intent, code, msg, lim)));
     let structural = |e: OptError| -> Result<Option<Output>> {
@@ -323,17 +326,17 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Option<Ou
                 }
             }
             if let Some(j) = jfif(bytes) {
-                if j.units == 0 && j.x != j.y { return keep("metadata_not_transferable", "the JFIF header declares non-square pixels, which a resize cannot keep faithfully.".into(), vec!["non-square JFIF pixel aspect".into()]); }
-                if j.units != 0 && j.x != j.y { return keep("metadata_not_transferable", "the JFIF header declares different horizontal and vertical densities, which a resize cannot keep faithfully.".into(), vec!["anisotropic JFIF density".into()]); }
+                if j.units == 0 && j.x != j.y { return keep("metadata_not_transferable", "the JFIF header declares non-square pixels, which a re-encode cannot keep faithfully.".into(), vec!["non-square JFIF pixel aspect".into()]); }
+                if j.units != 0 && j.x != j.y { return keep("metadata_not_transferable", "the JFIF header declares different horizontal and vertical densities, which a re-encode cannot keep faithfully.".into(), vec!["anisotropic JFIF density".into()]); }
             }
             if s.preserve_metadata && orientation_of(bytes) > 1 && photo::jpeg_xmp(bytes).is_some() {
-                return keep("metadata_not_transferable", "resizing rotates the pixels upright, and the XMP packet (which may repeat orientation and dimensions) cannot be updated, so it would be dropped. Turn off metadata preservation to allow it.".into(), vec!["XMP with EXIF orientation".into()]);
+                return keep("metadata_not_transferable", "re-encoding rotates the pixels upright, and the XMP packet (which may repeat orientation and dimensions) cannot be updated, so it would be dropped. Turn off metadata preservation to allow it.".into(), vec!["XMP with EXIF orientation".into()]);
             }
-            if s.preserve_metadata && photo::jpeg_xmp(bytes).is_some_and(|x| exif::xmp_has_geometry(&x)) {
+            if resizing && s.preserve_metadata && photo::jpeg_xmp(bytes).is_some_and(|x| exif::xmp_has_geometry(&x)) {
                 return keep("metadata_not_transferable", "its XMP describes image dimensions or resolution, which Medafold cannot update for a resized image. Turn off metadata preservation to allow it.".into(), vec!["XMP geometry".into()]);
             }
             if s.preserve_metadata && !dropped.is_empty() {
-                return keep("metadata_not_transferable", format!("resizing would re-encode the JPEG and drop embedded metadata ({}). Turn off metadata preservation to allow it, or choose explicit JPEG output.", dropped.join(", ")), dropped);
+                return keep("metadata_not_transferable", format!("re-encoding the JPEG would drop embedded metadata ({}). Turn off metadata preservation to allow it, or choose explicit JPEG output.", dropped.join(", ")), dropped);
             }
         }
         SourceFormat::Png => {
@@ -387,7 +390,7 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Option<Ou
             let (uw, uh) = if (5..=8).contains(&t) { (id.height, id.width) } else { (id.width, id.height) };
             let (ow, oh) = crate::dimensions(uw, uh, s.photo_max_edge);
             if let Err(e) = exif::check(&tiff, &exif::Geometry { stored_w: id.width, stored_h: id.height, transform: Some(t), out_w: ow, out_h: oh }) {
-                return keep("metadata_not_transferable", format!("its EXIF dimension/resolution fields could not be updated for the resized image ({e}); Auto does not write contradictory measurement metadata. Turn off metadata preservation to allow it."), vec!["EXIF geometry".into()]);
+                return keep("metadata_not_transferable", format!("its EXIF dimension/resolution fields could not be updated for the re-encoded image ({e}); Auto does not write contradictory measurement metadata. Turn off metadata preservation to allow it."), vec!["EXIF geometry".into()]);
             }
         }
     }
@@ -476,11 +479,93 @@ fn carry_density(src: &[u8], format: SourceFormat, out: &mut Output, ratio: f64)
     }
 }
 
+/// Append a note to a result (exact output or retained original).
+fn with_note(mut o: Output, note: String) -> Output { o.info.notes.push(note); o }
+
+/// Moves the record of a lossy attempt whose result was not delivered onto
+/// the delivered result's audit: every trial, the thresholds, the best
+/// passing candidate, and why it lost (`outcome`) against what (`baseline`).
+fn keep_attempt(mut kept: Output, attempt: Option<PhotoAudit>, outcome: &str, baseline: &str, baseline_bytes: u64, required_saving_pct: Option<f64>) -> Output {
+    let Some(from) = attempt else { return kept };
+    if let Some(to) = kept.info.photo_audit.as_mut() {
+        to.trials = from.trials;
+        if let Some(mut r) = from.search {
+            r.outcome = outcome.into();
+            r.baseline = Some(baseline.into());
+            r.baseline_bytes = Some(baseline_bytes);
+            r.required_saving_pct = required_saving_pct;
+            to.search = Some(r);
+        }
+    }
+    kept
+}
+
+/// Auto with guarded re-encoding allowed, JPEG that needs no resize. The exact
+/// result (or the original, when exact optimization finds nothing) is the
+/// baseline. A lossy re-encode at the same size, through the guarded quality
+/// search, replaces it only if the container can be re-encoded without losing
+/// content and the candidate passes every guard and is at least
+/// `MIN_LOSSY_GAIN` smaller. Otherwise the baseline stands, with the reason.
+fn reencode(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut dyn FnMut(&str)) -> Result<Output> {
+    let intent = Intent::OptimizeAdaptive;
+    let base = exact(bytes, id, intent, s.preserve_metadata, progress)?;
+    let (base_len, base_name) = if base.info.skipped { (bytes.len(), "original") } else { (base.bytes.len(), "exact result") };
+    // Baseline grey JPEGs need one channel; anything else is assumed RGB.
+    let channels = if jpeg::parse(bytes).is_ok_and(|p| p.comps.len() == 1) { 1 } else { 3 };
+    let estimate = budget::reencode_estimate(id.width, id.height, channels);
+    if estimate > budget::REENCODE_LIMIT {
+        return Ok(with_note(base, format!("Guarded re-encode not attempted: re-encoding {:.1} MP at its original size needs about {} MiB of working memory (limit {} MiB). Choose a size limit to compress it.",
+            f64::from(id.width) * f64::from(id.height) / 1e6, estimate >> 20, budget::REENCODE_LIMIT >> 20)));
+    }
+    progress("Checking container before re-encoding");
+    if let Some(r) = container_gate(bytes, id, s, false)? {
+        let why = r.info.notes.first().map(|n| n.trim_start_matches("Original retained: ").to_string()).unwrap_or_default();
+        return Ok(with_note(base, format!("Guarded re-encode not attempted: {why}")));
+    }
+    let plan = photo::Plan { target: "jpg", orient: true, intent: intent.code() };
+    let mut out = match photo::transform(bytes, ext, s, &plan, progress, None) {
+        Ok(o) if o.info.skipped => {
+            let b = with_note(base, format!("Guarded re-encode not used: {}", o.info.notes.join(" ")));
+            return Ok(keep_attempt(b, o.info.photo_audit, "no_candidate_passed", base_name, base_len as u64, Some(policy::MIN_LOSSY_GAIN * 100.0)));
+        }
+        Ok(o) => o,
+        Err(e) => return Ok(with_note(base, format!("Guarded re-encode not used: {e}"))),
+    };
+    if let Some(n) = carry_density(bytes, id.format, &mut out, 1.0) { out.info.notes.push(n); }
+    if jfif(bytes).is_some_and(|j| j.units != 0) && !out.info.notes.iter().any(|n| n.starts_with("JFIF density")) {
+        return Ok(with_note(base, "Guarded re-encode not used: the JFIF physical density could not be carried.".into()));
+    }
+    let q = out.info.photo_audit.as_ref().and_then(|a| a.actual_jpeg_quality).unwrap_or(0);
+    let gain = 1.0 - out.bytes.len() as f64 / base_len as f64;
+    if gain < policy::MIN_LOSSY_GAIN {
+        let effect = if gain > 0.0 { format!("was only {:.1} % smaller", gain * 100.0) } else { format!("was {:.1} % larger", -gain * 100.0) };
+        let b = with_note(base, format!("Guarded re-encode at JPEG quality {q} passed every fidelity guard but {effect} than the {base_name} ({} vs {} bytes); at least {:.0} % smaller is required to accept generation loss, so the {base_name} is kept.",
+            out.bytes.len(), base_len, policy::MIN_LOSSY_GAIN * 100.0));
+        // Keep the evidence of what was tried.
+        return Ok(keep_attempt(b, out.info.photo_audit.take(), "below_minimum_gain", base_name, base_len as u64, Some(policy::MIN_LOSSY_GAIN * 100.0)));
+    }
+    out.info.notes.push(format!("Guarded re-encode at the original size: {:.1} % smaller than the {base_name}. This is JPEG generation loss within the selected fidelity guards; choose Detail (no re-encoding) for lossless optimization only.", gain * 100.0));
+    if let Some(a) = out.info.photo_audit.as_mut() {
+        a.reason_code = "guarded_reencode_smaller".into();
+        if let Some(r) = a.search.as_mut() {
+            r.baseline = Some(base_name.into());
+            r.baseline_bytes = Some(base_len as u64);
+            r.required_saving_pct = Some(policy::MIN_LOSSY_GAIN * 100.0);
+        }
+        a.limitations.push("Lossy re-encode of a JPEG at its own size: decoded pixels differ from the original within the recorded guards.".into());
+    }
+    Ok(out)
+}
+
 fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut dyn FnMut(&str)) -> Result<Output> {
     let intent = Intent::OptimizeAdaptive;
-    // Already within the requested size: exactly the Detail behaviour. No
-    // lossy re-encode is ever made without a resize.
-    if id.width.max(id.height) <= s.photo_max_edge { return exact(bytes, id, intent, s.preserve_metadata, progress); }
+    // Already within the requested size: the Detail behaviour (exact
+    // optimization), plus a guarded same-size re-encode for JPEG only when
+    // explicitly allowed.
+    if s.photo_max_edge == 0 || id.width.max(id.height) <= s.photo_max_edge {
+        if s.jpeg_reencode && id.format == SourceFormat::Jpeg { return reencode(bytes, ext, s, id, progress); }
+        return exact(bytes, id, intent, s.preserve_metadata, progress);
+    }
     let target = match id.format {
         SourceFormat::Jpeg => "jpg",
         SourceFormat::Png => "png",
@@ -488,11 +573,17 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
         _ => return exact(bytes, id, intent, s.preserve_metadata, progress),
     };
     progress("Checking container before resizing");
-    if let Some(r) = container_gate(bytes, id, s)? { return Ok(r); }
+    if let Some(r) = container_gate(bytes, id, s, true)? { return Ok(r); }
     // Pixels are physically rotated to upright, so orientation never depends
     // on metadata that may be omitted.
     let plan = photo::Plan { target, orient: true, intent: intent.code() };
     let mut out = photo::transform(bytes, ext, s, &plan, progress, None)?;
+    if out.info.skipped {
+        // No resized candidate passed every quality guard.
+        let r = retained(bytes, id, intent, "quality_guards_failed",
+            format!("no resized JPEG candidate passed every quality guard ({}).", out.info.notes.join(" ")), vec![]);
+        return Ok(keep_attempt(r, out.info.photo_audit.take(), "no_candidate_passed", "original", bytes.len() as u64, None));
+    }
     let ratio = f64::from(out.info.width.max(out.info.height)) / f64::from(id.width.max(id.height));
     if let Some(n) = carry_density(bytes, id.format, &mut out, ratio) { out.info.notes.push(n); }
     if id.format == SourceFormat::Jpeg && jfif(bytes).is_some_and(|j| j.units != 0) && !out.info.notes.iter().any(|n| n.starts_with("JFIF density")) {
@@ -503,13 +594,9 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
             format!("resizing to a {} px maximum edge did not produce a smaller file ({} bytes vs {} bytes). Auto never writes a larger file; choose an explicit output format to keep the resized image.", s.photo_max_edge, out.bytes.len(), bytes.len()),
             vec![]);
         // Keep the evidence: which qualities were tried and why the accepted one was needed.
-        if let (Some(to), Some(from)) = (r.info.photo_audit.as_mut(), out.info.photo_audit.take()) {
-            to.trials = from.trials;
-            to.metrics = from.metrics;
-            to.thresholds = from.thresholds;
-            if let Some(q) = from.actual_jpeg_quality { r.info.notes.push(format!("The resized candidate needed JPEG quality {q} to pass the quality guards; see the trials.")); }
-        }
-        return Ok(r);
+        let q = out.info.photo_audit.as_ref().and_then(|a| a.actual_jpeg_quality);
+        if let Some(q) = q { r.info.notes.push(format!("The smallest resized candidate that passed the quality guards needed JPEG quality {q}; see the trials.")); }
+        return Ok(keep_attempt(r, out.info.photo_audit.take(), "not_smaller_than_source", "original", bytes.len() as u64, None));
     }
     Ok(out)
 }
@@ -524,6 +611,11 @@ fn compatibility(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, intent: I
     let target = if id.format == SourceFormat::Tiff { "png" } else { "auto" };
     let plan = photo::Plan { target, orient: true, intent: intent.code() };
     let mut out = photo::transform(bytes, ext, s, &plan, progress, None)?;
+    if out.info.skipped {
+        let r = retained(bytes, id, intent, "quality_guards_failed",
+            format!("no JPEG candidate of the {} conversion passed every quality guard ({}).", id.format.name(), out.info.notes.join(" ")), vec![]);
+        return Ok(keep_attempt(r, out.info.photo_audit.take(), "no_candidate_passed", "original", bytes.len() as u64, None));
+    }
     let to = if out.info.extension == "png" { "lossless PNG" } else { "JPEG" };
     out.info.notes.insert(0, format!("Auto converts {} to {to} for compatibility; there is no format-preserving {} optimizer. Keep the original if you need the {} file itself.", id.format.name(), id.format.name(), id.format.name()));
     if let Some(a) = out.info.photo_audit.as_mut() {

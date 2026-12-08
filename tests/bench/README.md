@@ -8,6 +8,8 @@ Test-only tooling; nothing here ships in the web build or is a runtime dependenc
 # 1. Corpus (needs Pillow; sources are public test images, see corpus-manifest.csv)
 python3 -I tests/bench/gen_corpus.py WORK SKIMAGE_DATA_DIR GO_DIR
 # 2. Native release, 1 warm-up + 3 measured runs per file/profile, one child process per row (peak RSS = VmHWM)
+#    Profiles: detail, balanced, small (current presets), balanced-original (Balanced without a size
+#    limit: worst-case same-size re-encode), balanced-pr2 / small-pr2 (presets before guarded re-encoding)
 cargo run --release --example photo_benchmark -- WORK/corpus/manifest.csv WORK/native detail,balanced,small
 python3 -I tests/bench/summarize.py WORK/native.jsonl
 # 3. Production WASM (after scripts/build.sh); repeat with a baseline dist/ for comparison
@@ -17,6 +19,12 @@ python3 -I tests/bench/gen_camera.py SKIMAGE_DATA_DIR WORK/camera
 node tests/bench/wasm_memory.mjs "$PWD/dist" balanced browser WORK/camera/camera-48mp.jpg
 # 5. Full web app in headless Chromium (selection → preview → batch done), peak process RSS
 python3 tests/bench/browser_memory.py dist balanced WORK/camera/camera-48mp.jpg
+# 6. Guard calibration (see below): reference images, then every quality 30–100 through each policy
+python3 -I tests/bench/gen_calibration.py SKIMAGE_DATA_DIR WORK/calib
+cargo run --release --example guard_calibration -- WORK/calib/manifest.csv WORK/calib/sweep.csv
+# 7. Engineering-detail validation (see below): feature/no-feature pairs, retention per quality
+python3 -I tests/bench/gen_detail.py SKIMAGE_DATA_DIR WORK/detail
+cargo run --release --example detail_retention -- WORK/detail/manifest.csv WORK/detail/sweep.csv
 ```
 
 `photo_benchmark` writes `native.csv` / `native.jsonl` with the columns required by the plan
@@ -36,7 +44,148 @@ RGBA with hidden colours, 16-bit grey, a JPEG of text, an EXIF-orientation JPEG 
 stress image as JPEG and PNG. Derived files are labelled synthetic; savings on them are not
 real-world expectations. No private media were used and nothing was sent to an online service.
 
-## Results (this PR's head, after the third review)
+## Results: guarded compression for Balanced and Small (this PR)
+
+Merged tree (this PR on top of `deployment` with PR #4) against the current `deployment`, run back to
+back on the same machine, with the method used for PR #2 below: native release build, median of 3 measured
+runs per file. `deployment` uses its own presets.
+
+| Profile | Files | Savings: `deployment` | Savings: this PR | Median / p95 ms: `deployment` | Median / p95 ms: this PR |
+|---|---|---:|---:|---|---|
+| detail | all (82) | 3.26 % | 3.26 % (identical bytes) | 13 / 90 | 12 / 88 |
+| balanced | all (82) | 16.63 % | **29.17 %** | 13 / 91 | 41 / 162 |
+| balanced | JPEG (39) | 9.26 % | **43.82 %** | 8 / 33 | 84 / 215 |
+| balanced | PNG (43) | 20.82 % | 20.82 % (identical bytes) | 20 / 91 | 20 / 95 |
+| small | all (82) | 21.20 % | **37.78 %** | 12 / 91 | 44 / 172 |
+| small | JPEG (39) | 12.52 % | **58.21 %** | 8 / 31 | 82 / 242 |
+| small | PNG (43) | 26.14 % | 26.14 % (identical bytes) | 20 / 91 | 19 / 90 |
+
+Invariants over all 246 rows: 0 Auto outputs ≥ source, 0 errors, every encoded row decodes. Detail is
+lossless (exact coefficients or samples, or Original retained) and byte-identical to `deployment` on all
+82 files, and PNG output is byte-identical in every profile.
+
+**Guarded JPEG results.** `deployment` accepted one guarded JPEG per profile (the resized stress file, at
+q97 and q100, PSNR ≥ 45.2 dB). This PR accepts 13 per profile: the same stress file, now at q84 (Balanced)
+and q77 (Small), plus 12 same-size re-encodes.
+
+| Profile | Accepted | Quality | RGB PSNR | Per-file saving vs. the exact result |
+|---|---:|---|---|---|
+| Balanced (start q85, ≥ 35 dB, Balanced policy) | 13 | q72–93 (median 84) | 36.1–47.4 dB | 11–70 % |
+| Small (start q75, ≥ 30 dB, Compact policy) | 13 | q58–80 (median 76) | 33.3–45.2 dB | 34–75 % |
+
+Not re-encoded at the same size, each with the reason and every trial in Info:
+- 24 JPEGs already at q85 or lower: standard, optimized and progressive variants, and Go test files. Every trial either fails a guard (mostly smooth-region blocking) or passes but is larger after Huffman optimization than the exact result, by 12–43 % where a candidate passed. This comes from the 4:4:4 encoder (see below).
+- Files the container gate refuses: an Adobe Ducky APP12 segment, and a COM segment while metadata preservation is on.
+
+**Search revision after review.** File size no longer ends the search, and passing candidates are ranked by
+their size after Huffman optimization. On this corpus and the camera images the delivered bytes are
+identical to the earlier revision, which stopped at the first failing candidate above the size limit and
+ranked candidates by encoder output. The cost is the trials it had skipped: 202 trials for Balanced instead
+of 130, and 212 for Small instead of 115.
+
+**Latency.** JPEGs now get a bounded search where `deployment` only optimizes losslessly. The Balanced
+JPEG median rises from 8 to 84 ms and the p95 from 33 to 215 ms. A JPEG that cannot win at its own size
+now runs its full 5–6 trials (for example 95–175 ms for 0.2–0.4 MP files instead of about 10 ms). The
+resized stress file takes 2.4 s. PNG and Detail timings are unchanged within noise.
+
+**Camera-like JPEGs** (`gen_camera.py`: 4:2:0 q92 with EXIF orientation 6):
+
+| Image | Profile | `deployment` | This PR | Quality, PSNR, trials | Time, peak RSS |
+|---|---|---|---|---|---|
+| 12 MP | Balanced | Original retained (q90–97 failed or too large) | **−59.8 %**, 1920×2560 | q81, 41.5 dB, 6 | 2.0 s, 59 MiB |
+| 24 MP | Balanced | −39.7 %, q97 | **−77.1 %**, 1707×2560 | q81, 40.8 dB, 6 | 1.7 s, 93 MiB |
+| 48 MP | Balanced | −60.7 %, q97 | **−83.9 %**, 1920×2560 | q83, 41.4 dB, 6 | 2.2 s, 166 MiB |
+| 12 MP | Small | Original retained | **−77.7 %**, 1440×1920 | q76, 38.6 dB, 5 | 1.2 s, 51 MiB |
+| 24 MP | Small | −40.9 %, q100 | **−85.4 %**, 1280×1920 | q81, 38.8 dB, 6 | 1.0 s, 86 MiB |
+| 48 MP | Small | −61.0 %, q100 | **−90.1 %**, 1440×1920 | q82, 39.2 dB, 5 | 1.4 s, 161 MiB |
+
+WASM linear memory for these (browser sequence: source pane, preview, conversion) is unchanged from
+PR #2: 64 / 98 / 170 MiB at 12 / 24 / 48 MP for both presets.
+
+**Worst case: same-size re-encode of camera JPEGs** (`balanced-original`, Custom → Original size). None
+is replaced; the exact result stands.
+
+| Image | Trials | Native time | Detail |
+|---|---:|---:|---:|
+| 12 MP | 5 | 4.6 s | 0.6 s |
+| 24 MP | 5 | 9.5 s | 1.2 s |
+| 48 MP | 0 (memory cap) | 2.5 s | 2.3 s |
+
+Without the early stop, all trials run; the earlier revision stopped after one (1.6 / 3.3 s).
+Measured before the memory cap, a 48 MP same-size search needed 566 MiB of WASM memory and 14 s
+(Balanced) or 29 s (Small). Auto therefore skips the same-size re-encode when its estimated working set
+exceeds 320 MiB (about 28 MP RGB), and keeps the exact result with a note. 24 MP peaks at 286 MiB.
+None of this applies to the Balanced and Small presets, whose size limits resize camera photos first.
+
+**Limitation: 4:4:4 only.** The `image` crate's JPEG encoder writes every component at full resolution
+(4:4:4) and has no subsampling option. A phone's 4:2:0 JPEG therefore has to be beaten at a lower quality.
+On re-encodes at the original size this is often impossible within the guards (the rows above). On resized
+output the resize makes up for it. A 4:2:0 encoder would need its own encoder front end (colour
+conversion, chroma downsampling, MCU interleave) on top of the existing Huffman writer. It is left for a
+follow-up, and the guards would have to be re-run on chroma-subsampled candidates.
+
+## Guard calibration
+
+`gen_calibration.py` writes 44 lossless reference images (Pillow's built-in font, fixed seeds, public
+scikit-image photographs):
+
+| Category | Images |
+|---|---|
+| photo | 10 pristine photographs and textures |
+| camera | 8 upscaled photographs with sensor-like noise, plus the same 8 after a phone-like 4:2:0 q92 JPEG round trip |
+| text | 6: 9–16 px text, dark or grey on light, coloured, inverse, plus 2 scans |
+| drawing | 6: 1 px CAD lines with labels, moiré hatching, chessboard, logo, phantom, colour bars |
+| gradient | 5 smooth gradients, with and without dither, one after a q92 JPEG round trip |
+| screenshot | 1 UI table with small labels |
+
+`guard_calibration` encodes each image with the production encoder at q30–100 (17 steps), decodes it
+independently, and writes every metric and each policy's verdict. The table shows the lowest quality
+from which that quality and every higher one pass, as a per-category median (range). "Never" means no
+quality passes.
+
+| Category | N | 35 dB alone | **Balanced** (guards + 35 dB) | 30 dB alone | **Small** (Compact guards + 30 dB) | Strict guards |
+|---|---:|---|---|---|---|---|
+| photo | 10 | 75 (30–85) | 85 (75–90) | 35 (30–80) | 75 (55–85) | 95 (80–98) |
+| camera, noisy PNG | 8 | 50 (30–75) | 77.5 (60–90) | 30 | 50 (40–75) | 98 (98–100) |
+| camera, after a q92 4:2:0 JPEG | 8 | 50 (30–75) | 85 | 30 | 70 (60–80) | 89 (88–92) |
+| text | 6 | 70 (50–88) | 85 (75–94) | 45 (30–70) | 75 (55–88) | 98 (80–98) |
+| drawing | 6 | 57.5 (30–75) | 85 (60–88) | 30 (30–55) | 75 (55–80) | 90 (70–94) |
+| screenshot | 1 | 75 | 88 | 40 | 85 | 98 |
+| gradient | 5 | 30 | 85 (30–85) | 30 | 65 (30–70) | 88 (30–100) |
+
+How the limits were set:
+- **PSNR alone accepts visible damage.** At 35 dB the text and drawing images pass at q50–75, where 3× crops showed blurred 9–11 px labels. Gradients pass at q30 with obvious 8×8 blocks in contrast-stretched views. The policies add guards that PSNR does not measure.
+- **Worst-tile SSIM is a poor damage signal on grain.** Linear-light SSIM on noisy tiles mostly measures how well the noise is reproduced: a dithered sky reaches mean SSIM 0.957 at 43.7 dB. Strict's 0.94 worst-tile limit is why it needs q98–100 on noisy camera images. Balanced and Compact keep SSIM as a mean limit, a 1st-percentile tile limit and a low worst-tile floor (0.40 / 0.30). Text and lines are protected by p99 / max error, tile-RMSE percentiles and the strong-edge guards instead.
+- **Blocking guard.** For smooth tiles it compares the error step across 8×8 block boundaries (B) with the step inside blocks (I), as (B − I) / (1 + I), and applies only with at least 64 smooth tiles. Balanced allows 0.30 and Compact 0.45. It sets the Balanced floor on gradients (q85) and stops most same-size re-encodes of already-compressed JPEGs.
+- Visual checks of 3× crops: text and CAD labels are clean from about q80–85. Noisy crops lose grain below about q85, which Balanced (q60–90 on noisy camera images) and Compact (q40–75) accept, so expect softened grain in those profiles. Gradients show 8×8 blocking at q40–60, which motivated the blocking guard.
+- The policies are engineering checks calibrated on this set, not a perceptual model or a guarantee for measurement images. Strict (`medafold-guard-1`) is unchanged.
+
+## Engineering-detail validation
+
+`gen_detail.py` writes 8 matched pairs that differ only by a small, faint feature an inspection photo may
+need to keep. `detail_retention` compresses both images of a pair with the production encoder at
+q40–100. Inside the feature's box it measures *retention*: the projection of the decoded difference onto
+the original difference. 1.0 means the feature is intact, 0.5 half its contrast, 0 gone. The table shows
+the quality each preset's search would settle on (lowest quality from which every higher quality passes
+the policy's guards and the preset PSNR, never below the policy floor) and the retention there.
+
+| Feature | Retention at q100 | Strict guards (38 dB) | **Balanced** (floor 60) | **Small** (floor 40) |
+|---|---:|---|---|---|
+| 1 px crack, −18 levels, gravel texture | 0.99 | q96, 1.00 | q65, 0.95 | q50, 0.92 |
+| 1 px crack, −14 levels, brick texture | 0.98 | q96, 0.99 | q65, 0.90 | q40, 0.79 |
+| 1 px scratch, +10 levels, brushed metal | 0.94 | q96, 0.96 | q60, **0.52** | q40, **0.41** |
+| 9 px serial number on a photograph | 0.98 | q98, 0.98 | q88, 0.96 | q75, 0.88 |
+| 10 px measurement label on a noisy photo | 0.99 | q100, 0.99 | q85, 0.98 | q65, 0.92 |
+| 1 px coloured wires on a dark noisy cabinet | 0.98 | q94, 0.99 | q85, 0.97 | q75, 0.95 |
+| 3×3 px pit, −30 levels, in a 12 MP photo | 0.98 | q100, 0.98 | q75, 0.87 | q50, 0.99 |
+| Near-black text and line, +6–8 levels at code ~20 | 0.93 | q40, **0.18** | q60, **0.72** | q40, **0.18** |
+
+- Most features survive Balanced at 0.87 or more and Small at 0.79 or more.
+- **Low-contrast features in smooth or dark areas are not protected.** Balanced halves the scratch, and no guard notices the near-black detail: every policy accepts q40 there, Strict included. That gap is inherited from `medafold-guard-1`, which this PR does not change.
+- Balanced and Small are therefore **not suitable for inspection or measurement evidence**. Always retain the original files as authoritative engineering evidence. Detail provides lossless optimization for supported JPEG and PNG files (every DCT coefficient or sample is kept). HEIC compatibility conversions in Auto, Detail included, are lossy JPEG conversions and may introduce generation loss.
+- A guard for low-contrast or dark-region detail (local contrast in a perceptual domain, for example) is follow-up work. It would need its own calibration against this set.
+
+## Results of PR #2 (the `deployment` baseline above)
 
 Platform: Linux x86_64, 4 vCPU Intel Xeon @ 2.10 GHz, rustc 1.100.1, Node 22.23.5, release builds.
 Elapsed = median of 3 measured runs per file; tables show the median / p95 of those per-file values.

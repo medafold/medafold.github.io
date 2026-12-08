@@ -17,8 +17,6 @@
 //!
 //! Memory is O(width): luminance rows are computed per 8-row band.
 
-pub(crate) const POLICY_VERSION: &str = "medafold-guard-1";
-
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Thresholds {
@@ -31,9 +29,47 @@ pub struct Thresholds {
     pub max_tile_edge_error: f64,
     pub max_smooth_rmse: f64,
     pub min_psnr: f64,
+    /// Tile-distribution guards: the 1st-percentile tile SSIM and the
+    /// 99th-percentile tile errors. In `strict` they equal the worst-tile
+    /// limits (so they add nothing); the compression policies hold most tiles
+    /// to these and keep looser worst-tile limits as damage floors.
+    pub min_tile_ssim_p1: f64,
+    pub max_tile_rmse_p99: f64,
+    pub max_tile_edge_error_p99: f64,
+    pub max_smooth_rmse_p99: f64,
+    pub max_smooth_blocking: f64,
 }
+
+/// Named guard policy. Every policy applies every guard; they differ in the
+/// limits and in how low the adaptive JPEG search may go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fidelity {
+    /// `medafold-guard-1`, unchanged: every tile must meet the limits.
+    Strict,
+    /// Most tiles near the strict limits; worst tiles bounded as damage floors.
+    Balanced,
+    /// Smallest files that keep local damage bounded.
+    Compact,
+}
+impl Fidelity {
+    pub fn parse(s: &str) -> Option<Fidelity> {
+        match s { "strict" => Some(Fidelity::Strict), "balanced" => Some(Fidelity::Balanced), "compact" => Some(Fidelity::Compact), _ => None }
+    }
+    pub fn policy_version(self) -> &'static str {
+        match self { Fidelity::Strict => "medafold-guard-1", Fidelity::Balanced => "medafold-guard-2-balanced", Fidelity::Compact => "medafold-guard-2-compact" }
+    }
+    /// Lowest JPEG quality the adaptive search evaluates.
+    pub fn search_floor(self) -> u8 {
+        match self { Fidelity::Strict => 70, Fidelity::Balanced => 60, Fidelity::Compact => 40 }
+    }
+    pub fn thresholds(self, min_psnr: f64) -> Thresholds {
+        let t = match self { Fidelity::Strict => STRICT, Fidelity::Balanced => BALANCED, Fidelity::Compact => COMPACT };
+        Thresholds { min_psnr, ..t }
+    }
+}
+
 /// Provisional engineering defaults (see docs/engineering.md for calibration).
-pub(crate) const DEFAULT: Thresholds = Thresholds {
+pub(crate) const STRICT: Thresholds = Thresholds {
     min_ssim_mean: 0.990,
     min_tile_ssim: 0.94,
     max_p99_error: 10,
@@ -43,6 +79,53 @@ pub(crate) const DEFAULT: Thresholds = Thresholds {
     max_tile_edge_error: 0.30,
     max_smooth_rmse: 4.0,
     min_psnr: 0.0,
+    min_tile_ssim_p1: 0.94,
+    max_tile_rmse_p99: 12.0,
+    max_tile_edge_error_p99: 0.30,
+    max_smooth_rmse_p99: 4.0,
+    // Not part of guard-1: strict decisions are unchanged.
+    max_smooth_blocking: f64::MAX,
+};
+/// Calibrated with `examples/guard_calibration.rs` on photographs, noisy
+/// camera images (pristine and after a phone JPEG), fine text, drawings,
+/// gradients and a screenshot (`tests/bench/gen_calibration.py`; results in
+/// tests/bench/README.md). Linear-light SSIM mostly measures noise
+/// reproduction on grainy content, so the compression policies hold SSIM to
+/// global/percentile limits with a low worst-tile floor, and protect text,
+/// lines and edges with the error, edge and percentile tile guards.
+/// Balanced lands near JPEG q85 (4:4:4) on photos, text and drawings.
+pub(crate) const BALANCED: Thresholds = Thresholds {
+    min_ssim_mean: 0.94,
+    min_tile_ssim: 0.40,
+    max_p99_error: 12,
+    max_tile_rmse: 16.0,
+    max_abs_error: 64,
+    max_edge_error: 0.08,
+    max_tile_edge_error: 0.45,
+    max_smooth_rmse: 7.0,
+    min_psnr: 0.0,
+    min_tile_ssim_p1: 0.72,
+    max_tile_rmse_p99: 9.5,
+    max_tile_edge_error_p99: 0.20,
+    max_smooth_rmse_p99: 5.0,
+    max_smooth_blocking: 0.30,
+};
+/// Compact lands near q70-75 on photos; text and drawings stay higher.
+pub(crate) const COMPACT: Thresholds = Thresholds {
+    min_ssim_mean: 0.90,
+    min_tile_ssim: 0.30,
+    max_p99_error: 18,
+    max_tile_rmse: 24.0,
+    max_abs_error: 96,
+    max_edge_error: 0.11,
+    max_tile_edge_error: 0.55,
+    max_smooth_rmse: 9.0,
+    min_psnr: 0.0,
+    min_tile_ssim_p1: 0.55,
+    max_tile_rmse_p99: 13.0,
+    max_tile_edge_error_p99: 0.28,
+    max_smooth_rmse_p99: 6.5,
+    max_smooth_blocking: 0.45,
 };
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -60,6 +143,47 @@ pub struct Metrics {
     pub worst_tile_edge_error: Option<f64>,
     /// None when the reference has no smooth tiles.
     pub smooth_rmse: Option<f64>,
+    /// 1st-percentile 8x8 tile SSIM (by tile count; conservative bin edge).
+    pub tile_ssim_p1: f64,
+    /// 99th-percentile tile RGB RMSE.
+    pub tile_rmse_p99: f64,
+    /// 99th-percentile tile edge error over tiles with strong edges.
+    pub tile_edge_error_p99: Option<f64>,
+    /// 99th-percentile RGB RMSE over smooth tiles.
+    pub smooth_rmse_p99: Option<f64>,
+    /// Blocking in smooth regions. Over tiles that are smooth in the
+    /// reference, B is the mean |candidate step - reference step| (code
+    /// values) across the 8x8 tile boundaries, which coincide with the JPEG
+    /// block grid, and I the same inside the tiles; the metric is
+    /// (B - I) / (1 + I). Noise or its removal raises B and I alike; a
+    /// staircase of flat blocks raises only B; texture (large I) masks it.
+    /// None with fewer than 64 smooth tiles.
+    pub smooth_blocking: Option<f64>,
+}
+
+/// Fixed-bin histogram over [lo, hi] for tile-level percentiles: O(1) memory
+/// whatever the image size. Low percentiles report the bin's lower edge and
+/// high percentiles its upper edge, so a percentile is never flattered by
+/// binning.
+struct Hist { lo: f64, step: f64, bins: Vec<u32>, n: u64 }
+impl Hist {
+    fn new(lo: f64, hi: f64, step: f64) -> Hist { Hist { lo, step, bins: vec![0; ((hi - lo) / step).round() as usize + 1], n: 0 } }
+    #[inline]
+    fn add(&mut self, v: f64) {
+        let i = ((v - self.lo) / self.step).floor();
+        let i = if i.is_nan() { self.bins.len() - 1 } else { (i.max(0.0) as usize).min(self.bins.len() - 1) };
+        self.bins[i] = self.bins[i].saturating_add(1);
+        self.n += 1;
+    }
+    /// Value at fraction `p` of the sorted samples (p = 0.01 is the 1st percentile).
+    fn bin_at(&self, p: f64) -> usize {
+        let rank = ((self.n as f64 * p).ceil() as u64).max(1);
+        let mut acc = 0u64;
+        for (i, &c) in self.bins.iter().enumerate() { acc += u64::from(c); if acc >= rank { return i; } }
+        self.bins.len() - 1
+    }
+    fn low(&self, p: f64) -> f64 { self.lo + self.bin_at(p) as f64 * self.step }
+    fn high(&self, p: f64) -> f64 { self.lo + (self.bin_at(p) + 1) as f64 * self.step }
 }
 
 pub(crate) struct Image<'a> { pub width: usize, pub height: usize, pub channels: usize, pub data: &'a [u8] }
@@ -121,6 +245,8 @@ impl Band {
 }
 
 pub(crate) const STRONG_EDGE: f64 = 0.08;
+/// Smooth tiles needed before the blocking metric applies.
+const MIN_BLOCKING_TILES: u64 = 64;
 pub(crate) const SMOOTH: f64 = 0.02;
 
 /// Compute every metric. Panics never; mismatched shapes return an error.
@@ -140,6 +266,15 @@ pub(crate) fn evaluate(a: &Image, b: &Image) -> Result<Metrics, String> {
     let mut worst_rmse = 0.0f64;
     let (mut edge_num, mut edge_den, mut worst_edge, mut any_edge) = (0.0f64, 0.0f64, 0.0f64, false);
     let (mut worst_smooth, mut any_smooth) = (0.0f64, false);
+    let mut h_ssim = Hist::new(-1.0, 1.0, 0.001);
+    let mut h_rmse = Hist::new(0.0, 128.0, 0.01);
+    let mut h_edge = Hist::new(0.0, 4.0, 0.001);
+    let mut h_smooth = Hist::new(0.0, 64.0, 0.01);
+    let (mut blk_b, mut blk_bn, mut blk_i, mut blk_in) = (0u64, 0u64, 0u64, 0u64);
+    let step_err = |p: usize, q: usize| -> u64 {
+        let d = (i32::from(b.data[p]) - i32::from(b.data[q])) - (i32::from(a.data[p]) - i32::from(a.data[q]));
+        u64::from(d.unsigned_abs())
+    };
     const C1: f64 = 0.0001; // (0.01 * L)^2, L = 1
     const C2: f64 = 0.0009; // (0.03 * L)^2
     for y0 in (0..h).step_by(8) {
@@ -176,6 +311,7 @@ pub(crate) fn evaluate(a: &Image, b: &Image) -> Result<Metrics, String> {
             sq += tile_sq;
             let rmse = (tile_sq as f64 / (n * c as f64)).sqrt();
             worst_rmse = worst_rmse.max(rmse);
+            h_rmse.add(rmse);
             let (ma, mb) = (sa / n, sb / n);
             let va = (saa / n - ma * ma).max(0.0);
             let vb = (sbb / n - mb * mb).max(0.0);
@@ -185,15 +321,32 @@ pub(crate) fn evaluate(a: &Image, b: &Image) -> Result<Metrics, String> {
             ssim_sum += ssim * n;
             ssim_weight += n;
             worst_ssim = worst_ssim.min(ssim);
+            h_ssim.add(ssim);
             if strong > 0 {
                 any_edge = true;
                 edge_num += t_num;
                 edge_den += t_den;
-                if strong >= 4 { worst_edge = worst_edge.max(t_num / (t_den + 1e-9)); }
+                if strong >= 4 { let e = t_num / (t_den + 1e-9); worst_edge = worst_edge.max(e); h_edge.add(e); }
             }
             if max_grad < SMOOTH && tw * th >= 16 {
                 any_smooth = true;
                 worst_smooth = worst_smooth.max(rmse);
+                h_smooth.add(rmse);
+                for y in y0..y0 + th {
+                    for x in x0..x0 + tw {
+                        let base = (y * w + x) * c;
+                        for k in 0..c {
+                            if x > 0 {
+                                let e = step_err(base + k, base - c + k);
+                                if x == x0 { blk_b += e; blk_bn += 1; } else { blk_i += e; blk_in += 1; }
+                            }
+                            if y > 0 {
+                                let e = step_err(base + k, base - w * c + k);
+                                if y == y0 { blk_b += e; blk_bn += 1; } else { blk_i += e; blk_in += 1; }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -215,6 +368,15 @@ pub(crate) fn evaluate(a: &Image, b: &Image) -> Result<Metrics, String> {
         edge_error: any_edge.then(|| edge_num / (edge_den + 1e-9)),
         worst_tile_edge_error: any_edge.then_some(worst_edge),
         smooth_rmse: any_smooth.then_some(worst_smooth),
+        // Percentiles never report better than the exact extremes.
+        tile_ssim_p1: h_ssim.low(0.01).max(worst_ssim),
+        tile_rmse_p99: h_rmse.high(0.99).min(worst_rmse),
+        tile_edge_error_p99: (h_edge.n > 0).then(|| h_edge.high(0.99).min(worst_edge)),
+        smooth_rmse_p99: any_smooth.then(|| h_smooth.high(0.99).min(worst_smooth)),
+        smooth_blocking: (blk_bn >= MIN_BLOCKING_TILES * 16 * c as u64 && blk_in > 0).then(|| {
+            let (bd, inner) = (blk_b as f64 / blk_bn as f64, blk_i as f64 / blk_in as f64);
+            (bd - inner).max(0.0) / (1.0 + inner)
+        }),
     })
 }
 
@@ -231,6 +393,11 @@ pub(crate) fn check(m: &Metrics, t: &Thresholds) -> Result<(), String> {
     if let Some(e) = m.edge_error { if e > t.max_edge_error { return Err(format!("strong-edge error {e:.3} above {:.2}", t.max_edge_error)); } }
     if let Some(e) = m.worst_tile_edge_error { if e > t.max_tile_edge_error { return Err(format!("worst tile edge error {e:.3} above {:.2}", t.max_tile_edge_error)); } }
     if let Some(e) = m.smooth_rmse { if e > t.max_smooth_rmse { return Err(format!("smooth-region RMSE {e:.2} above {:.1}", t.max_smooth_rmse)); } }
+    if m.tile_ssim_p1 < t.min_tile_ssim_p1 { return Err(format!("1st-percentile tile SSIM {:.4} below {:.2}", m.tile_ssim_p1, t.min_tile_ssim_p1)); }
+    if m.tile_rmse_p99 > t.max_tile_rmse_p99 { return Err(format!("99th-percentile tile RMSE {:.2} above {:.1}", m.tile_rmse_p99, t.max_tile_rmse_p99)); }
+    if let Some(e) = m.tile_edge_error_p99 { if e > t.max_tile_edge_error_p99 { return Err(format!("99th-percentile tile edge error {e:.3} above {:.2}", t.max_tile_edge_error_p99)); } }
+    if let Some(e) = m.smooth_rmse_p99 { if e > t.max_smooth_rmse_p99 { return Err(format!("99th-percentile smooth-region RMSE {e:.2} above {:.1}", t.max_smooth_rmse_p99)); } }
+    if let Some(e) = m.smooth_blocking { if e > t.max_smooth_blocking { return Err(format!("smooth-region blocking {e:.3} above {:.2}", t.max_smooth_blocking)); } }
     Ok(())
 }
 
@@ -251,7 +418,7 @@ mod tests {
         let m = evaluate(&img(37, 21, 3, &a), &img(37, 21, 3, &a)).unwrap();
         assert!(m.identical && m.psnr.is_none());
         assert!((m.ssim_mean - 1.0).abs() < 1e-12 && m.max_error == 0);
-        assert!(check(&m, &Thresholds { min_psnr: 60.0, ..DEFAULT }).is_ok());
+        assert!(check(&m, &Thresholds { min_psnr: 60.0, ..STRICT }).is_ok());
     }
     #[test]
     fn psnr_matches_definition() {
@@ -272,7 +439,8 @@ mod tests {
         for y in 100..103 { for x in 100..103 { for k in 0..3 { b[(y * w + x) * 3 + k] = 255 - a[(y * w + x) * 3 + k]; } } }
         let m = evaluate(&img(w, h, 3, &a), &img(w, h, 3, &b)).unwrap();
         assert!(m.psnr.unwrap() > 38.0, "aggregate passes: {:?}", m.psnr);
-        assert!(check(&m, &Thresholds { min_psnr: 38.0, ..DEFAULT }).is_err(), "local guards must fail: {m:?}");
+        // Every policy keeps a local damage floor.
+        for f in ALL { assert!(check(&m, &f.thresholds(30.0)).is_err(), "{f:?}: local guards must fail: {m:?}"); }
     }
     #[test]
     fn blur_of_text_like_edges_is_rejected() {
@@ -282,7 +450,7 @@ mod tests {
         for y in 0..h { for x in 1..w - 1 { b[y * w + x] = ((u16::from(a[y * w + x - 1]) + 2 * u16::from(a[y * w + x]) + u16::from(a[y * w + x + 1])) / 4) as u8; } }
         let m = evaluate(&img(w, h, 1, &a), &img(w, h, 1, &b)).unwrap();
         assert!(m.edge_error.is_some());
-        assert!(check(&m, &DEFAULT).is_err(), "{m:?}");
+        for f in ALL { assert!(check(&m, &f.thresholds(0.0)).is_err(), "{f:?}: {m:?}"); }
     }
     #[test]
     fn banding_in_smooth_gradient_is_rejected() {
@@ -292,7 +460,58 @@ mod tests {
         let b: Vec<u8> = a.iter().map(|&v| v / 16 * 16).collect();
         let m = evaluate(&img(w, h, 3, &a), &img(w, h, 3, &b)).unwrap();
         assert!(m.smooth_rmse.is_some());
-        assert!(check(&m, &DEFAULT).is_err(), "{m:?}");
+        assert!(check(&m, &STRICT).is_err(), "{m:?}");
+    }
+    const ALL: [Fidelity; 3] = [Fidelity::Strict, Fidelity::Balanced, Fidelity::Compact];
+    /// Smooth horizontal ramp, 0.25 code values per pixel.
+    fn ramp(w: usize, h: usize) -> Vec<u8> { (0..w * h).flat_map(|i| { let v = (60.0 + (i % w) as f64 / 4.0).round() as u8; [v, v, v] }).collect() }
+    #[test]
+    fn blocking_in_smooth_regions_is_detected_and_noise_is_not() {
+        let (w, h) = (256, 128);
+        let a = ramp(w, h);
+        // Staircase of flat 8x8 blocks (JPEG-like blocking at low quality).
+        let blocky: Vec<u8> = (0..w * h).flat_map(|i| { let x = i % w / 8 * 8 + 4; let v = (60.0 + x as f64 / 4.0).round() as u8; [v, v, v] }).collect();
+        let m = evaluate(&img(w, h, 3, &a), &img(w, h, 3, &blocky)).unwrap();
+        let b = m.smooth_blocking.expect("smooth tiles present");
+        assert!(b > COMPACT.max_smooth_blocking, "above the loosest limit: {m:?}");
+        assert!(m.smooth_rmse.unwrap() < 2.0, "too small for the RMSE guards: {m:?}");
+        assert!(check(&m, &STRICT).is_ok(), "guard-1 is unchanged and does not see it: {m:?}");
+        for f in [Fidelity::Balanced, Fidelity::Compact] { assert!(check(&m, &f.thresholds(0.0)).unwrap_err().contains("blocking"), "{f:?}"); }
+        // Small noise added everywhere is not blocking.
+        let noisy: Vec<u8> = a.iter().enumerate().map(|(i, &v)| v.saturating_add(((i * 7919) % 3) as u8)).collect();
+        let m = evaluate(&img(w, h, 3, &a), &img(w, h, 3, &noisy)).unwrap();
+        assert!(m.smooth_blocking.unwrap() < 0.1, "{m:?}");
+        // Too few smooth tiles: not applicable.
+        let small = ramp(32, 32);
+        assert!(evaluate(&img(32, 32, 3, &small), &img(32, 32, 3, &small)).unwrap().smooth_blocking.is_none());
+    }
+    #[test]
+    fn policies_are_ordered_and_percentiles_bounded_by_extremes() {
+        // Compact is looser than Balanced on every limit.
+        let (l, t) = (COMPACT, BALANCED);
+        assert!(l.min_ssim_mean <= t.min_ssim_mean && l.min_tile_ssim <= t.min_tile_ssim && l.min_tile_ssim_p1 <= t.min_tile_ssim_p1);
+        assert!(l.max_p99_error >= t.max_p99_error && l.max_abs_error >= t.max_abs_error && l.max_tile_rmse >= t.max_tile_rmse && l.max_tile_rmse_p99 >= t.max_tile_rmse_p99);
+        assert!(l.max_edge_error >= t.max_edge_error && l.max_tile_edge_error >= t.max_tile_edge_error && l.max_tile_edge_error_p99 >= t.max_tile_edge_error_p99);
+        assert!(l.max_smooth_rmse >= t.max_smooth_rmse && l.max_smooth_rmse_p99 >= t.max_smooth_rmse_p99 && l.max_smooth_blocking >= t.max_smooth_blocking);
+        // Balanced vs strict is not a total order by design: SSIM and the
+        // worst-tile limits are looser (damage floors), while the aggregate
+        // edge, 99th-percentile tile RMSE and blocking limits are tighter.
+        let (l, t) = (BALANCED, STRICT);
+        assert!(l.min_ssim_mean < t.min_ssim_mean && l.min_tile_ssim < t.min_tile_ssim && l.min_tile_ssim_p1 < t.min_tile_ssim_p1);
+        assert!(l.max_abs_error > t.max_abs_error && l.max_tile_rmse > t.max_tile_rmse && l.max_smooth_rmse > t.max_smooth_rmse);
+        assert!(l.max_edge_error < t.max_edge_error && l.max_tile_rmse_p99 < t.max_tile_rmse_p99 && l.max_smooth_blocking < t.max_smooth_blocking);
+        for t in [STRICT, BALANCED, COMPACT] {
+            assert!(t.min_tile_ssim_p1 >= t.min_tile_ssim && t.max_tile_rmse_p99 <= t.max_tile_rmse && t.max_smooth_rmse_p99 <= t.max_smooth_rmse && t.max_tile_edge_error_p99 <= t.max_tile_edge_error);
+        }
+        let (w, h) = (96, 80);
+        let a = photo(w, h);
+        let b: Vec<u8> = a.iter().enumerate().map(|(i, &v)| v.saturating_add(((i * 31) % 7) as u8)).collect();
+        let m = evaluate(&img(w, h, 3, &a), &img(w, h, 3, &b)).unwrap();
+        assert!(m.tile_ssim_p1 >= m.worst_tile_ssim && m.tile_rmse_p99 <= m.worst_tile_rmse);
+        assert!(m.smooth_rmse_p99.zip(m.smooth_rmse).is_none_or(|(p, w)| p <= w));
+        assert!(m.tile_edge_error_p99.zip(m.worst_tile_edge_error).is_none_or(|(p, w)| p <= w));
+        assert_eq!(Fidelity::parse("strict").unwrap().policy_version(), "medafold-guard-1");
+        assert!(Fidelity::parse("lossless").is_none());
     }
     #[test]
     fn small_noise_passes_and_degenerate_inputs_are_safe() {
@@ -300,7 +519,7 @@ mod tests {
         let a = photo(w, h);
         let b: Vec<u8> = a.iter().enumerate().map(|(i, &v)| v.saturating_add((i % 3) as u8)).collect();
         let m = evaluate(&img(w, h, 3, &a), &img(w, h, 3, &b)).unwrap();
-        assert!(check(&m, &DEFAULT).is_ok(), "{m:?}");
+        assert!(check(&m, &STRICT).is_ok(), "{m:?}");
         // Constant images, 1x1, no edges: finite values, not-applicable edges.
         for (w, h) in [(1usize, 1usize), (3, 17), (9, 9)] {
             let k = vec![0u8; w * h];
@@ -308,7 +527,7 @@ mod tests {
             let m = evaluate(&img(w, h, 1, &k), &img(w, h, 1, &k2)).unwrap();
             assert!(m.ssim_mean.is_finite() && m.psnr.unwrap().is_finite());
             assert!(m.edge_error.is_none());
-            assert!(check(&m, &DEFAULT).is_err());
+            assert!(check(&m, &STRICT).is_err());
         }
         assert!(evaluate(&img(2, 2, 1, &[0; 4]), &img(2, 1, 1, &[0; 2])).is_err());
     }

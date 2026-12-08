@@ -6,9 +6,10 @@ use crate::Settings;
 pub(crate) enum Intent {
     /// Auto, original size: format-preserving, exact optimization only.
     OptimizeExact,
-    /// Auto with a longest-edge cap: format-preserving; JPEG may use the
-    /// verified adaptive search, PNG/WebP stay lossless relative to the
-    /// prepared (resized) image.
+    /// Auto with a longest-edge cap, or with guarded JPEG re-encoding
+    /// allowed: format-preserving; JPEG may use the verified quality search
+    /// (resized, or at its own size when `jpeg_reencode` is on), PNG/WebP stay
+    /// lossless relative to the prepared (resized) image.
     OptimizeAdaptive,
     /// The user picked an output format: conversion is authorized.
     ExplicitTransform,
@@ -20,9 +21,9 @@ impl Intent {
 }
 
 pub(crate) fn intent(s: &Settings) -> Intent {
-    match (s.photo_format.as_str(), s.photo_max_edge) {
-        ("auto", 0) => Intent::OptimizeExact,
-        ("auto", _) => Intent::OptimizeAdaptive,
+    match (s.photo_format.as_str(), s.photo_max_edge, s.jpeg_reencode) {
+        ("auto", 0, false) => Intent::OptimizeExact,
+        ("auto", _, _) => Intent::OptimizeAdaptive,
         _ => Intent::ExplicitTransform,
     }
 }
@@ -50,6 +51,11 @@ pub(crate) fn detect(b: &[u8]) -> SourceFormat {
     }
     SourceFormat::Unknown
 }
+
+/// A guarded same-size JPEG re-encode replaces the exact result (or the
+/// original) only when it is at least this much smaller: generation loss for
+/// a marginal saving is not worth it.
+pub(crate) const MIN_LOSSY_GAIN: f64 = 0.05;
 
 /// JPEG segment kinds the existing pixel encoder path can re-emit. Others
 /// would be dropped by a re-encode.
@@ -79,6 +85,11 @@ mod tests {
         } }
         assert_eq!(intent(&Settings { preserve_metadata: false, allow_color_loss: true, ..Default::default() }), Intent::OptimizeExact);
         assert_eq!(intent(&Settings { photo_max_edge: 2560, ..Default::default() }), Intent::OptimizeAdaptive);
+        // Guarded re-encoding is a separate, explicit permission.
+        assert_eq!(intent(&Settings { jpeg_reencode: true, ..Default::default() }), Intent::OptimizeAdaptive);
+        for f in ["strict", "balanced", "compact"] { for m in ["floor", "adaptive"] {
+            assert_eq!(intent(&Settings { photo_fidelity: f.into(), jpeg_search: m.into(), ..Default::default() }), Intent::OptimizeExact);
+        } }
         for f in ["jpg", "png", "webp"] { assert_eq!(intent(&Settings { photo_format: f.into(), ..Default::default() }), Intent::ExplicitTransform); }
     }
     #[test]

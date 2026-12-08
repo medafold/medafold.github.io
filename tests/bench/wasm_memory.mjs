@@ -15,7 +15,11 @@ const release=JSON.parse(fs.readFileSync(root+'/release.json','utf8'));
 const pkg=root+'/'+release.path+'/pkg/';
 const engine=await import(pkg+'medafold.js');
 const w=await engine.default({module_or_path:fs.readFileSync(pkg+'medafold_bg.wasm')});
-const P={detail:{},balanced:{jpegQuality:90,photoMaxEdge:2560,minPsnr:35},small:{jpegQuality:84,photoMaxEdge:1920,minPsnr:30}}[profile];
+// Current web presets; *-pr2 are the presets before guarded re-encoding (for
+// paired runs against an older engine, which ignores the newer fields).
+const P={detail:{},balanced:{jpegQuality:85,photoMaxEdge:2560,minPsnr:35,photoFidelity:'balanced',jpegSearch:'adaptive',jpegReencode:true},small:{jpegQuality:75,photoMaxEdge:1920,minPsnr:30,photoFidelity:'compact',jpegSearch:'adaptive',jpegReencode:true},
+ 'balanced-pr2':{jpegQuality:90,photoMaxEdge:2560,minPsnr:35},'small-pr2':{jpegQuality:84,photoMaxEdge:1920,minPsnr:30}}[profile];
+if(!P)throw Error('unknown profile '+profile);
 const settings={photoFormat:'auto',...P};
 globalThis.medafoldReportReference=()=>{};
 globalThis.medafoldReportProgress=()=>{};

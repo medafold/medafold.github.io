@@ -27,6 +27,7 @@ will not work.
 | Batch of 4–6 large photos in one selection | All finish; the tab is not reloaded or killed; outputs download |
 | 16-bit PNG with transparency | Detail: exact or Original retained; Balanced with a resize: lossless PNG, alpha intact |
 | HEIC from the phone (explicit JPEG output) | Converts; EXIF dimensions match; subject-area tags removed, as documented |
+| 12 and 24 MP camera JPEGs within no resize limit, Balanced with re-encoding (Custom: Original size); a 48 MP JPEG must report "Guarded re-encode not attempted" | Completes within the time limit; Info shows the adaptive trials; output kept only if ≥ 5 % smaller, otherwise the exact result with the reason |
 | Cancellation during a 48 MP Balanced conversion | Cancel works; the next file processes normally |
 | Memory pressure: open several other heavy tabs, then convert a 48 MP photo | If the tab is killed, reload recovers; originals untouched; nothing partial is saved |
 
@@ -34,8 +35,9 @@ will not work.
 
 Measured on desktop (`tests/bench/README.md`), per single 48 MP JPEG:
 
-- WASM linear memory, browser sequence: about 170 MiB with this PR, 686 MiB on the current `deployment`.
-- Largest Chromium process: about 370–450 MiB with this PR, 710 MiB on `deployment`.
+- WASM linear memory, browser sequence (Balanced/Small presets): about 170 MiB, unchanged by guarded re-encoding; 686 MiB before PR #2.
+- Largest Chromium process: about 370–450 MiB; 710 MiB before PR #2.
+- Same-size re-encode (Custom: Original size, re-encoding on): 286 MiB of WASM memory at 24 MP; skipped above about 28 MP.
 
 Browsers do not publish per-tab memory limits, and they vary by device model
 and OS version, so only device runs can settle this. A crash on a device where

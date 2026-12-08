@@ -1,6 +1,6 @@
 //! Test-only photo benchmark runner (not part of the web build).
 //!
-//!   cargo run --release --example photo_benchmark -- MANIFEST.csv OUT_PREFIX [detail,balanced,small,jpg]
+//!   cargo run --release --example photo_benchmark -- MANIFEST.csv OUT_PREFIX [detail,balanced,small,balanced-original,balanced-pr2,small-pr2,jpg]
 //!
 //! MANIFEST.csv rows: `id,category,path` (header optional, `#` comments).
 //! Each file/profile is measured in a child process so peak RSS (VmHWM,
@@ -19,8 +19,14 @@ fn settings(profile: &str) -> Settings {
     let d = Settings::default();
     match profile {
         "detail" => d,
-        "balanced" => Settings { jpeg_quality: 90, photo_max_edge: 2560, min_psnr: 35.0, ..d },
-        "small" => Settings { jpeg_quality: 84, photo_max_edge: 1920, min_psnr: 30.0, ..d },
+        // Current web presets.
+        "balanced" => Settings { jpeg_quality: 85, photo_max_edge: 2560, min_psnr: 35.0, photo_fidelity: "balanced".into(), jpeg_search: "adaptive".into(), jpeg_reencode: true, ..d },
+        "small" => Settings { jpeg_quality: 75, photo_max_edge: 1920, min_psnr: 30.0, photo_fidelity: "compact".into(), jpeg_search: "adaptive".into(), jpeg_reencode: true, ..d },
+        // Balanced without a size limit: worst-case same-size re-encode cost.
+        "balanced-original" => Settings { jpeg_quality: 85, photo_max_edge: 0, min_psnr: 35.0, photo_fidelity: "balanced".into(), jpeg_search: "adaptive".into(), jpeg_reencode: true, ..d },
+        // Presets before guarded re-encoding, for comparison.
+        "balanced-pr2" => Settings { jpeg_quality: 90, photo_max_edge: 2560, min_psnr: 35.0, ..d },
+        "small-pr2" => Settings { jpeg_quality: 84, photo_max_edge: 1920, min_psnr: 30.0, ..d },
         "jpg" => Settings { photo_format: "jpg".into(), ..d },
         _ => panic!("unknown profile {profile}"),
     }
