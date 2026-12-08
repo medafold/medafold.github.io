@@ -30,3 +30,5 @@
 
 /* SDR comparison; the photo reference itself contains no HDR gain map. */
 .media img { dynamic-range-limit: standard; }
+
+#file-info ul.trials{margin:0;padding-left:1.1em;font-size:.92em;overflow-wrap:anywhere}

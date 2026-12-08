@@ -1,10 +1,14 @@
 // Browser boundary: workspace state, file permissions and presentation only.
 // All decoding, encoding, pixel comparison and embedded metadata inspection are Rust/WASM.
 const $=id=>document.getElementById(id);
-const ENGINE_BUILD='470b28622c0b717c07a6c0e69d1b4e8d';
+const ENGINE_BUILD='17b29bec38f15a03a2a7d47ba416910d';
 const WORKER_URL=new URL('./worker.js',import.meta.url);
-const controls=['photoFormat','jpegQuality','photoMaxEdge','minPsnr','preserveMetadata','timeBudget','allowColorLoss','videoQp','videoMaxEdge','videoPreset','videoBitrate','sidecar','autoSave','suffix'];
-const profiles={quality:[94,0,38,20,0,'balanced'],balanced:[90,2560,35,24,1920,'balanced'],compact:[84,1920,30,29,1280,'fast']};
+const controls=['photoFormat','jpegSearch','jpegQuality','jpegReencode','photoFidelity','photoMaxEdge','minPsnr','preserveMetadata','timeBudget','allowColorLoss','videoQp','videoMaxEdge','videoPreset','videoBitrate','sidecar','autoSave','suffix'];
+// [jpegQuality, photoMaxEdge, minPsnr, videoQp, videoMaxEdge, videoPreset, photoFidelity, jpegSearch, jpegReencode]
+// Detail is lossless in Auto (its JPEG quality is a minimum for explicit JPEG).
+// Balanced/Small search for the smallest JPEG that passes their calibrated
+// guards; the quality is only the starting estimate there.
+const profiles={quality:[94,0,38,20,0,'balanced','strict','floor',false],balanced:[85,2560,35,24,1920,'balanced','balanced','adaptive',true],compact:[75,1920,30,29,1280,'fast','compact','adaptive',true]};
 let entries=[],dest=null,selected=null,channel=null,ready=false,running=false,cancelling=false,sequence=0,requestId=0,previewEpoch=0,previewTimer=null,previewBusy=false,previewMessage='',sync=true,nativeZoom=false;
 const fileSupported=f=>/\.(heic|heif|hif|jpe?g|png|webp|tiff?|mp4|mov|m4v)$/i.test(f.name);
 const isVideo=e=>/\.(mp4|mov|m4v)$/i.test(e.file.name);
@@ -15,20 +19,22 @@ const make=(tag,cl,txt)=>{const el=document.createElement(tag);if(cl)el.classNam
 const fileDate=f=>Number.isFinite(f.lastModified)?new Date(f.lastModified).toISOString():null;
 const needsSave=e=>!!e.output&&(!e.mediaWritten||(e.config?.sidecar&&!e.sidecarWritten))&&e.state!=='Downloaded';
 const retainedBytes=()=>entries.reduce((n,e)=>n+(e.output?.size||0)+(e.preview?.output?.size||0)+(e.sourcePreview?.size||0),0);
-function settings(){return {photoFormat:$('photoFormat').value,jpegQuality:+$('jpegQuality').value,photoMaxEdge:+$('photoMaxEdge').value,minPsnr:+$('minPsnr').value,preserveMetadata:$('preserveMetadata').checked,timeBudget:+$('timeBudget').value,allowColorLoss:$('allowColorLoss').checked,videoQp:+$('videoQp').value,videoMaxEdge:+$('videoMaxEdge').value,videoPreset:$('videoPreset').value,videoBitrate:Math.round(+$('videoBitrate').value*1e6),sidecar:$('sidecar').checked,autoSave:$('autoSave').checked,suffix:$('suffix').value};}
+function settings(){return {photoFormat:$('photoFormat').value,jpegSearch:$('jpegSearch').value,jpegReencode:$('jpegReencode').checked,photoFidelity:$('photoFidelity').value,jpegQuality:+$('jpegQuality').value,photoMaxEdge:+$('photoMaxEdge').value,minPsnr:+$('minPsnr').value,preserveMetadata:$('preserveMetadata').checked,timeBudget:+$('timeBudget').value,allowColorLoss:$('allowColorLoss').checked,videoQp:+$('videoQp').value,videoMaxEdge:+$('videoMaxEdge').value,videoPreset:$('videoPreset').value,videoBitrate:Math.round(+$('videoBitrate').value*1e6),sidecar:$('sidecar').checked,autoSave:$('autoSave').checked,suffix:$('suffix').value};}
 // Cache keys follow the operation that will actually run. Auto at original
 // size, or with a size cap the image already fits (known after the first
-// result), is exact optimization: JPEG quality, PSNR and the cap cannot change it.
+// result), is exact optimization unless a JPEG may be re-encoded at its own
+// size: then JPEG quality, search mode, fidelity, PSNR and the cap cannot
+// change it. Source dimensions and format are learnt from the first result.
 // HEIC/TIFF are converted by Auto, so every photo setting applies to them.
 const convertedByAuto=e=>/\.(heic|heif|hif|tiff?)$/i.test(e.file.name)||['HEIF','TIFF'].includes(e.sourceFormat);
-const exactAuto=(e,s)=>s.photoFormat==='auto'&&!convertedByAuto(e)&&(s.photoMaxEdge===0||(e.maxDim>0&&e.maxDim<=s.photoMaxEdge));
+const exactAuto=(e,s)=>s.photoFormat==='auto'&&!convertedByAuto(e)&&(s.photoMaxEdge===0||(e.maxDim>0&&e.maxDim<=s.photoMaxEdge))&&(!s.jpegReencode||(!!e.sourceFormat&&e.sourceFormat!=='JPEG'));
 function learn(e,info){const a=info?.photoAudit;if(a?.sourceFormat)e.sourceFormat=a.sourceFormat;if(a?.sourceWidth&&a?.sourceHeight)e.maxDim=Math.max(a.sourceWidth,a.sourceHeight);}
-function mediaKey(e,s){return JSON.stringify(isVideo(e)?[s.videoQp,s.videoMaxEdge,s.videoPreset,s.videoBitrate,s.preserveMetadata,s.allowColorLoss]:exactAuto(e,s)?['auto-exact',s.preserveMetadata,s.allowColorLoss]:[s.photoFormat,s.jpegQuality,s.photoMaxEdge,s.minPsnr,s.preserveMetadata,s.allowColorLoss]);}
+function mediaKey(e,s){return JSON.stringify(isVideo(e)?[s.videoQp,s.videoMaxEdge,s.videoPreset,s.videoBitrate,s.preserveMetadata,s.allowColorLoss]:exactAuto(e,s)?['auto-exact',s.preserveMetadata,s.allowColorLoss]:[s.photoFormat,s.jpegQuality,s.jpegSearch,s.jpegReencode,s.photoFidelity,s.photoMaxEdge,s.minPsnr,s.preserveMetadata,s.allowColorLoss]);}
 const retainedReason=info=>(info?.notes?.find(n=>n.startsWith('Original retained:'))||'Original retained: no verified size benefit.').replace(/^Original retained:\s*/,'');
 function qualityLabel(info){const a=info?.photoAudit;if(!a||a.decision!=='encoded')return info?.psnr!=null?info.psnr.toFixed(1)+' dB':null;if(a.qualityKind==='exact_coefficients')return 'Exact JPEG';if(a.qualityKind==='exact_samples')return 'Exact samples';return info.psnr!=null?info.psnr.toFixed(1)+' dB':null;}
 function valid(s){return Number.isFinite(s.videoBitrate)&&s.videoBitrate>=0&&s.videoBitrate<=1e8;}
-function showValues(){const name=$('preset').value;for(const b of document.querySelectorAll('button[data-profile]'))b.setAttribute('aria-pressed',String(b.dataset.profile===name));$('profile-hint').textContent=({quality:'Full resolution; lossless optimization in Auto. HEIC/TIFF are converted to JPEG/PNG.',balanced:'2560 px max edge: only larger images are resized; a resized JPEG is re-encoded (generation loss). No PNG/WebP lossy quantization.',compact:'1920 px max edge: only larger images are resized; a resized JPEG is re-encoded (generation loss). No PNG/WebP lossy quantization.',custom:'Custom settings.'})[name];$('jpegValue').textContent=$('jpegQuality').value;$('psnrValue').textContent=$('minPsnr').value==='0'?'Off':$('minPsnr').value+' dB';$('qpValue').textContent=$('videoQp').value;}
-function profile(name){const p=profiles[name];if(!p)return;['jpegQuality','photoMaxEdge','minPsnr','videoQp','videoMaxEdge','videoPreset'].forEach((k,i)=>$(k).value=p[i]);$('photoFormat').value='auto';$('videoBitrate').value='0';showValues();}
+function showValues(){const name=$('preset').value;for(const b of document.querySelectorAll('button[data-profile]'))b.setAttribute('aria-pressed',String(b.dataset.profile===name));$('profile-hint').textContent=({quality:'Full resolution; lossless optimization in Auto. JPEGs are never re-encoded; HEIC/TIFF are converted to JPEG/PNG.',balanced:'Smallest tested JPEG that passes the Balanced guards and 35 dB PSNR, also at the original size (kept only if at least 5 % smaller than lossless optimization). 2560 px max edge. PNG/WebP stay lossless.',compact:'Smallest tested JPEG that passes the Compact guards and 30 dB PSNR, also at the original size (kept only if at least 5 % smaller than lossless optimization). 1920 px max edge. PNG/WebP stay lossless.',custom:'Custom settings.'})[name];const adaptive=$('jpegSearch').value==='adaptive';$('jpegRole').textContent=adaptive?'starting estimate':'minimum';$('jpegHint').textContent=adaptive?'Only where the search starts: it moves down while the guards pass and up when they fail, and keeps the smallest tested file that passes (4–6 qualities are tried, not every one). Info shows the quality used.':'A higher quality is used only if a fidelity guard fails; Info shows the quality used.';$('jpegValue').textContent=$('jpegQuality').value;$('psnrValue').textContent=$('minPsnr').value==='0'?'Off':$('minPsnr').value+' dB';$('qpValue').textContent=$('videoQp').value;}
+function profile(name){const p=profiles[name];if(!p)return;['jpegQuality','photoMaxEdge','minPsnr','videoQp','videoMaxEdge','videoPreset','photoFidelity','jpegSearch'].forEach((k,i)=>$(k).value=p[i]);$('jpegReencode').checked=p[8];$('photoFormat').value='auto';$('videoBitrate').value='0';showValues();}
 $('preset').onchange=()=>{profile($('preset').value);settingsChanged();};
 for(const b of document.querySelectorAll('button[data-profile]'))b.onclick=()=>{$('preset').value=b.dataset.profile;profile(b.dataset.profile);settingsChanged();};
 controls.forEach(k=>$(k).addEventListener('input',()=>{if(!['sidecar','autoSave','suffix','timeBudget'].includes(k))$('preset').value='custom';showValues();settingsChanged();}));
@@ -224,14 +230,24 @@ function renderComparison(){
 }
 function addFact(dl,k,v){dl.append(make('dt','',k),make('dd','',v??'Unavailable'));}
 const AUDIT_TEXT={encoded:'New file encoded',retained_original:'Original retained',exact_samples:'Exact samples (decoded pixels identical)',exact_coefficients:'Exact JPEG (DCT coefficients identical)',perceptual_checked:'Lossy; every fidelity guard passed',lossless_prepared:'Lossless relative to the prepared image',not_verified:'Not verified'};
+const SEARCH_TEXT={accepted:'Smallest tested passing candidate delivered',no_candidate_passed:'No tried quality passed every guard',not_smaller_than_source:'Passing candidate not smaller than the original',below_minimum_gain:'Passing candidate less than 5 % smaller than the baseline',not_attempted:'Not attempted'};
 function renderAudit(root,a){
  root.append(make('h3','','Optimization'));const dl=make('dl');
  addFact(dl,'Decision',AUDIT_TEXT[a.decision]||a.decision);if(a.decision==='retained_original')addFact(dl,'Reason',a.reasonCode.replaceAll('_',' '));
  addFact(dl,'Method',a.method.replaceAll('_',' '));addFact(dl,'Verification',AUDIT_TEXT[a.qualityKind]||a.qualityKind);
  addFact(dl,'Source',a.sourceFormat+(a.sourceWidth?' · '+a.sourceWidth+' × '+a.sourceHeight:'')+(a.nativeBitDepth?' · '+a.nativeBitDepth+'-bit':''));
- if(a.actualJpegQuality!=null)addFact(dl,'Actual JPEG quality',String(a.actualJpegQuality));
+ if(a.actualJpegQuality!=null)addFact(dl,'Actual JPEG quality',String(a.actualJpegQuality)+(a.jpegSearch==='adaptive'?' · smallest tested candidate that passed (adaptive search)':a.jpegSearch==='floor'?' · selected minimum or raised':''));
  if(a.acceptedBytes!=null)addFact(dl,'Accepted size',formatBytes(a.acceptedBytes)+' of '+formatBytes(a.sourceBytes));
- if(a.trials?.length)addFact(dl,'Quality trials',a.trials.map(t=>'q'+t.quality+' '+formatBytes(t.bytes)+(t.passed?' ✓':' ✗')).join(' · '));
+ const sr=a.search;
+ if(sr){addFact(dl,'JPEG search',sr.policyVersion+' · '+sr.jpegSearch+' · start q'+sr.startQuality+(sr.startQuality!==sr.selectedQuality?' (selected '+sr.selectedQuality+')':'')+' · floor q'+sr.qualityFloor+' · requested PSNR '+(sr.requestedMinPsnr>0?'≥ '+sr.requestedMinPsnr+' dB':'off'));
+  addFact(dl,'Search result',SEARCH_TEXT[sr.outcome]||sr.outcome);
+  if(sr.baselineBytes!=null)addFact(dl,'Size comparison',sr.baseline+' '+formatBytes(sr.baselineBytes)+' vs best passing candidate '+(sr.bestBytes!=null?formatBytes(sr.bestBytes)+' (q'+sr.bestQuality+', '+(sr.bestBytes<sr.baselineBytes?(100*(1-sr.bestBytes/sr.baselineBytes)).toFixed(1)+' % smaller':(100*(sr.bestBytes/sr.baselineBytes-1)).toFixed(1)+' % larger')+')':'none')+(sr.requiredSavingPct!=null?' · required saving ≥ '+sr.requiredSavingPct+' %':' · must be smaller'));
+  const bm=sr.bestMetrics,att=(sr.trials||[]).filter(t=>t.psnr!=null&&isFinite(t.psnr)).sort((x,y)=>y.psnr-x.psnr)[0];
+  if(bm)addFact(dl,'Best passing fidelity',(bm.psnr!=null&&isFinite(bm.psnr)?'PSNR '+bm.psnr.toFixed(2)+' dB · ':'')+(bm.ssimMean!=null?'SSIM '+bm.ssimMean.toFixed(4)+' · ':'')+'max error '+bm.maxError);
+  else if(att)addFact(dl,'Best attempted fidelity','q'+att.quality+' · PSNR '+att.psnr.toFixed(2)+' dB'+(att.ssim!=null?' · SSIM '+att.ssim.toFixed(4):'')+' · rejected: '+att.detail);
+  const th=sr.thresholds;if(th)addFact(dl,'Active thresholds','PSNR ≥ '+(th.minPsnr>0?th.minPsnr+' dB':'off')+' · SSIM mean ≥ '+th.minSsimMean+', 1st-pct tile ≥ '+th.minTileSsimP1+', worst tile ≥ '+th.minTileSsim+' · p99 error ≤ '+th.maxP99Error+', max ≤ '+th.maxAbsError+' · tile RMSE p99 ≤ '+th.maxTileRmseP99+', worst ≤ '+th.maxTileRmse+' · edge ≤ '+th.maxEdgeError+', tile p99 ≤ '+th.maxTileEdgeErrorP99+', worst ≤ '+th.maxTileEdgeError+' · smooth RMSE ≤ '+th.maxSmoothRmse+', p99 ≤ '+th.maxSmoothRmseP99+(th.maxSmoothBlocking<1e9?' · blocking ≤ '+th.maxSmoothBlocking:''));}
+ const trials=sr?.trials||a.trials;
+ if(trials?.length){const ul=make('ul','trials');for(const t of trials)ul.append(make('li','','q'+t.quality+' · '+formatBytes(t.bytes)+(t.encoderBytes!=null&&t.encoderBytes!==t.bytes?' (encoder '+formatBytes(t.encoderBytes)+')':'')+(t.psnr!=null&&isFinite(t.psnr)?' · '+t.psnr.toFixed(2)+' dB':'')+(t.ssim!=null?' · SSIM '+t.ssim.toFixed(4):'')+(t.passed?' · ✓ all guards passed':' · ✗ '+t.detail)));const dd=make('dd');dd.append(ul);dl.append(make('dt','','Quality trials'),dd);}
  if(a.metrics)addFact(dl,'Fidelity',(a.metrics.psnr!=null&&isFinite(a.metrics.psnr)?'PSNR '+a.metrics.psnr.toFixed(2)+' dB · ':'')+'SSIM '+a.metrics.ssimMean.toFixed(4)+' · max error '+a.metrics.maxError);
  addFact(dl,'Metadata',a.metadataStatus.replaceAll('_',' '));if(a.policyVersion)addFact(dl,'Policy',a.policyVersion);
  root.append(dl);if(a.limitations?.length){const ul=make('ul','warning');for(const n of a.limitations)ul.append(make('li','',n));root.append(ul);}
