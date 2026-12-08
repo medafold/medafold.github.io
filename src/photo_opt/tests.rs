@@ -692,7 +692,7 @@ fn guarded_reencode_compresses_a_jpeg_that_needs_no_resize() {
         assert!(a.trials.iter().any(|t| t.passed && t.quality == q));
         assert!(a.metrics.as_ref().unwrap().psnr.unwrap() >= s.min_psnr);
         assert!(a.trials.iter().all(|t| t.quality >= quality::Fidelity::parse(&s.photo_fidelity).unwrap().search_floor()));
-        // Smallest passing candidate (trial bytes are before Huffman optimization).
+        // Smallest tested passing candidate (trial bytes of passing candidates are after Huffman optimization).
         let min_pass = a.trials.iter().filter(|t| t.passed).map(|t| t.bytes).min().unwrap();
         assert_eq!(a.trials.iter().find(|t| t.quality == q).unwrap().bytes, min_pass);
         assert!(image::load_from_memory(&o.bytes).is_ok());
