@@ -94,6 +94,8 @@ pub struct QualityTrial {
     pub encoder_bytes: u64,
     pub passed: bool,
     pub psnr: Option<f64>,
+    /// Mean linear-luma SSIM of the decoded candidate.
+    pub ssim: f64,
     /// "all guards passed", or the first guard that rejected the candidate.
     pub detail: String,
 }
@@ -120,6 +122,9 @@ pub struct SearchReport {
     /// Size the result had to beat (source or exact result), when there was one.
     pub baseline_bytes: Option<u64>,
     pub baseline: Option<String>,
+    /// Saving over `baseline` a candidate must reach to replace it, in percent
+    /// (same-size re-encode only).
+    pub required_saving_pct: Option<f64>,
 }
 /// Embedded metadata audit. Values describe the actual output, not a promise
 /// that every vendor-specific tag survived.

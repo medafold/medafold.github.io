@@ -165,7 +165,7 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
             match jpeg::optimize(&bytes) { Ok(o) if o.bytes.len() < bytes.len() => (o.bytes, true), _ => (bytes, false) }
         } else { (bytes, false) };
         let final_bytes = bytes.len() as u64;
-        trials.push(QualityTrial { quality: q, bytes: final_bytes, encoder_bytes, passed: verdict.is_ok(), psnr: metrics.psnr,
+        trials.push(QualityTrial { quality: q, bytes: final_bytes, encoder_bytes, passed: verdict.is_ok(), psnr: metrics.psnr, ssim: metrics.ssim_mean,
             detail: verdict.clone().err().unwrap_or_else(|| "all guards passed".into()) });
         if let Err(e) = &verdict { last_failure = format!("{e} at JPEG quality {q}"); }
         Ok(Evaluated { passed: verdict.is_ok(), final_bytes, value: Candidate { bytes, metrics, entropy_optimized } })
@@ -176,7 +176,7 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
         selected_quality: s.jpeg_quality, start_quality: plan.start, quality_floor: plan.floor,
         requested_min_psnr: s.min_psnr, thresholds, trials: trials.clone(),
         best_quality: None, best_bytes: None, best_metrics: None, outcome: "no_candidate_passed".into(),
-        baseline_bytes: None, baseline: None,
+        baseline_bytes: None, baseline: None, required_saving_pct: None,
     };
     match best {
         Some((q, e)) => {

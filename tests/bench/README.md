@@ -182,7 +182,7 @@ the policy's guards and the preset PSNR, never below the policy floor) and the r
 
 - Most features survive Balanced at 0.87 or more and Small at 0.79 or more.
 - **Low-contrast features in smooth or dark areas are not protected.** Balanced halves the scratch, and no guard notices the near-black detail: every policy accepts q40 there, Strict included. That gap is inherited from `medafold-guard-1`, which this PR does not change.
-- Balanced and Small are therefore **not suitable for inspection or measurement evidence**. Use Detail (lossless), which keeps every DCT coefficient or sample.
+- Balanced and Small are therefore **not suitable for inspection or measurement evidence**. Always retain the original files as authoritative engineering evidence. Detail provides lossless optimization for supported JPEG and PNG files (every DCT coefficient or sample is kept). HEIC compatibility conversions in Auto, Detail included, are lossy JPEG conversions and may introduce generation loss.
 - A guard for low-contrast or dark-region detail (local contrast in a perceptual domain, for example) is follow-up work. It would need its own calibration against this set.
 
 ## Results of PR #2 (the `deployment` baseline above)

@@ -787,6 +787,8 @@ fn failed_searches_keep_the_full_report() {
     assert_eq!((r.outcome.as_str(), r.baseline.as_deref(), r.baseline_bytes), ("below_minimum_gain", Some("exact result"), Some(o.bytes.len() as u64)));
     assert!(r.best_bytes.unwrap() > o.bytes.len() as u64 && r.best_metrics.as_ref().unwrap().psnr.unwrap() >= 60.0, "{r:?}");
     assert_eq!((r.policy_version.as_str(), r.requested_min_psnr, r.quality_floor), ("medafold-guard-2-balanced", 60.0, 60));
+    assert_eq!(r.required_saving_pct, Some(5.0));
+    assert!(r.trials.iter().all(|t| t.ssim > 0.0 && t.ssim <= 1.0), "{:?}", r.trials);
     // Explicit conversions report failure as an error that lists the trials.
     let e = convert_native(&j, "s.jpg", &Settings { photo_format: "jpg".into(), photo_max_edge: 590, jpeg_quality: 95, min_psnr: 60.0, ..auto() }).err().unwrap();
     assert!(e.contains("Trials: q95") && e.contains("dB failed"), "{e}");
@@ -808,6 +810,7 @@ fn search_reports_final_sizes_and_selects_the_smallest_optimized_candidate() {
     assert!(passed.iter().any(|t| t.bytes < t.encoder_bytes));
     assert_eq!(o.bytes.len() as u64, passed.iter().map(|t| t.bytes).min().unwrap());
     assert_eq!(r.best_bytes, Some(o.bytes.len() as u64));
+    assert_eq!((r.baseline.as_deref(), r.required_saving_pct), (Some("exact result"), Some(5.0)));
     assert_eq!(Some(r.best_quality.unwrap()), a.actual_jpeg_quality);
 }
 
