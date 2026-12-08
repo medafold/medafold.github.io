@@ -28,6 +28,10 @@ pub(crate) struct Parsed {
     pub dc: [Option<Table>; 4],
     pub ac: [Option<Table>; 4],
     pub restart: u16,
+    /// Bytes after EOI (empty range when the file ends at EOI). Copied
+    /// unchanged by `optimize`; `check_exact_metadata` decides whether they
+    /// can be carried.
+    pub trailer: (usize, usize),
 }
 impl Parsed {
     pub fn sampling(&self) -> String {
@@ -164,8 +168,7 @@ pub(crate) fn parse(b: &[u8]) -> Result<Parsed, OptError> {
                 };
                 let (data_end, marker_at) = scan_end;
                 if b[marker_at] != 0xd9 { return Err(unsupported("JPEG content after the first scan (multiple scans or DNL)")); }
-                if marker_at + 1 != b.len() { return Err(unsupported("data after the JPEG end-of-image marker")); }
-                return Ok(Parsed { width, height, comps, segments, sos: seg, scan: (start, data_end), dc, ac, restart });
+                return Ok(Parsed { width, height, comps, segments, sos: seg, scan: (start, data_end), dc, ac, restart, trailer: (marker_at + 1, b.len()) });
             }
             _ => {} // APPn, COM, DHT/DQT handled above
         }
@@ -347,6 +350,9 @@ pub(crate) fn optimize(b: &[u8]) -> Result<JpegOptimized, OptError> {
     out.extend_from_slice(&b[p.sos.start..p.sos.end]);
     out.extend_from_slice(&scan);
     out.extend_from_slice(&[0xff, 0xd9]);
+    // Data after EOI stays at the end of the file, byte for byte, so that
+    // anything located relative to the end of the file is still found.
+    out.extend_from_slice(&b[p.trailer.0..p.trailer.1]);
     if out.len() >= b.len() { return Err(OptError::NoGain); }
     verify_coefficients(b, &out)?;
     Ok(JpegOptimized { bytes: out, components: nc, sampling: p.sampling(), restart: p.restart })
@@ -362,6 +368,7 @@ pub(crate) fn verify_coefficients(a: &[u8], b: &[u8]) -> Result<(), OptError> {
     if a[pa.sos.start..pa.sos.end] != b[pb.sos.start..pb.sos.end] || pa.comps != pb.comps || pa.restart != pb.restart {
         return Err(OptError::Verify("JPEG frame or scan header differs".into()));
     }
+    if a[pa.trailer.0..pa.trailer.1] != b[pb.trailer.0..pb.trailer.1] { return Err(OptError::Verify("data after EOI differs".into())); }
     // Lockstep: O(1) memory regardless of image size.
     let mut sa = Scan::new(a, &pa)?;
     let mut sb = Scan::new(b, &pb).map_err(|e| OptError::Verify(format!("candidate scan: {e}")))?;
@@ -398,12 +405,13 @@ pub(crate) fn classify(marker: u8, payload: &[u8]) -> Result<&'static str, Strin
 
 /// Container-level walk of a JPEG of any coding process (baseline,
 /// progressive, multi-scan): every segment and entropy-coded segment must be
-/// complete and the file must end exactly at EOI. Used before any automatic
-/// re-encode, so that appended content (motion photos, trailers) is never
-/// silently discarded. Returns every APPn/COM segment in the file (marker,
+/// complete up to EOI. Returns every APPn/COM segment in the file (marker,
 /// payload, found after the first scan), including segments between the
-/// scans of progressive JPEGs.
-pub(crate) fn container_check(b: &[u8]) -> Result<Vec<(u8, &[u8], bool)>, OptError> {
+/// scans of progressive JPEGs, and the bytes after EOI (empty when the file
+/// ends there). Callers that would drop or orphan those bytes (re-encode,
+/// metadata removal) must refuse anything but padding: see `appended`.
+pub(crate) type Container<'a> = (Vec<(u8, &'a [u8], bool)>, &'a [u8]);
+pub(crate) fn container_check(b: &[u8]) -> Result<Container<'_>, OptError> {
     if b.get(..2) != Some(&[0xff, 0xd8][..]) { return Err(bad("missing SOI")); }
     let mut p = 2usize;
     let mut segments = Vec::new();
@@ -413,10 +421,7 @@ pub(crate) fn container_check(b: &[u8]) -> Result<Vec<(u8, &[u8], bool)>, OptErr
         while b.get(p + 1) == Some(&0xff) { p += 1; }
         let m = *b.get(p + 1).ok_or_else(|| bad("truncated marker"))?;
         match m {
-            0xd9 => {
-                if p + 2 != b.len() { return Err(unsupported("data after the JPEG end-of-image marker (for example motion-photo or appended content)")); }
-                return Ok(segments);
-            }
+            0xd9 => return Ok((segments, &b[p + 2..])),
             0xd8 => return Err(bad("nested SOI")),
             0x00 => return Err(bad("stuffed byte outside entropy data")),
             0x01 | 0xd0..=0xd7 => { p += 2; }
@@ -444,6 +449,13 @@ pub(crate) fn container_check(b: &[u8]) -> Result<Vec<(u8, &[u8], bool)>, OptErr
             }
         }
     }
+}
+
+/// Refuse bytes after EOI that a re-encode or metadata removal would lose or
+/// orphan. Padding carries nothing and is allowed.
+pub(crate) fn appended(trailer: &[u8]) -> Result<(), OptError> {
+    if trailer.is_empty() || is_padding(trailer) { return Ok(()); }
+    Err(unsupported(format!("{} bytes of data after the JPEG end-of-image marker (for example motion-photo or appended content)", trailer.len())))
 }
 
 /// APPn/COM segments before the first scan, found by walking real marker
@@ -479,7 +491,63 @@ pub(crate) fn check_exact_metadata(b: &[u8], p: &Parsed) -> Result<Vec<String>, 
     if aux.gain_map || aux.multi_picture || aux.iso_gain_map {
         return Err(unsupported("JPEG gain map or auxiliary images"));
     }
+    let trailer = &b[p.trailer.0..p.trailer.1];
+    if !trailer.is_empty() {
+        let xmp = crate::photo::jpeg_xmp(b);
+        kinds.push(classify_trailer(trailer, xmp.as_deref()).map_err(OptError::Unsupported)?.to_string());
+    }
     Ok(kinds)
+}
+
+fn is_padding(t: &[u8]) -> bool { t.iter().all(|&x| x == 0) || t.iter().all(|&x| x == 0xff) }
+
+/// Samsung trailer: data blocks followed by an `SEFH` directory and an
+/// 8-byte tail (directory length, little-endian, then `SEFT`). Each entry
+/// locates its block by its distance back from the directory, so the trailer
+/// does not depend on where it starts in the file. Returns where the first
+/// block starts, or `None` if the structure does not check out.
+fn sef_start(t: &[u8]) -> Option<usize> {
+    let le = |p: usize| t.get(p..p + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize);
+    let n = t.len().checked_sub(8)?;
+    if &t[n + 4..] != b"SEFT" { return None; }
+    let dir = n.checked_sub(le(n)?)?;
+    if t.get(dir..dir + 4)? != b"SEFH" { return None; }
+    let count = le(dir + 8)?;
+    if count == 0 || 12 + count.checked_mul(12)? > n - dir { return None; }
+    let mut first = dir;
+    for i in 0..count {
+        let e = dir + 12 + 12 * i;
+        let (back, size) = (le(e + 4)?, le(e + 8)?);
+        let start = dir.checked_sub(back)?;
+        if start + size > dir { return None; }
+        first = first.min(start);
+    }
+    Some(first)
+}
+
+/// Classify the bytes after EOI for the exact route. The exact route moves
+/// them (the scan before them changes length) but keeps them byte for byte
+/// at the end of the file, so they may be carried only when nothing locates
+/// them by absolute file offset. MPF, the one standard JPEG mechanism that
+/// does, is refused separately (`check_exact_metadata`). Accepted:
+/// * padding (all 0x00 or all 0xFF), written by many cameras and editors;
+/// * a Samsung SEF trailer, located from the end of the file;
+/// * a motion-photo video declared by XMP (GCamera MotionPhoto/MicroVideo,
+///   Container directory), located from the end of the file.
+///
+/// Anything else may hold absolute offsets and is refused.
+pub(crate) fn classify_trailer(t: &[u8], xmp: Option<&[u8]>) -> Result<&'static str, String> {
+    if is_padding(t) { return Ok("padding after EOI"); }
+    if let Some(s) = sef_start(t) {
+        if is_padding(&t[..s]) { return Ok("Samsung SEF trailer after EOI"); }
+    }
+    let motion = xmp.is_some_and(|x| [&b"MotionPhoto"[..], b"MicroVideo"].iter().any(|k| x.windows(k.len()).any(|w| w == *k)));
+    if motion {
+        // An ISO-BMFF file (its first box is `ftyp`), after optional padding.
+        let box_at = t.windows(4).position(|w| w == b"ftyp").and_then(|f| f.checked_sub(4));
+        if box_at.is_some_and(|b| is_padding(&t[..b])) { return Ok("motion-photo video after EOI"); }
+    }
+    Err(format!("{} bytes of unrecognized data after the JPEG end-of-image marker, which may depend on file offsets", t.len()))
 }
 
 #[cfg(test)]
@@ -575,9 +643,11 @@ pub(crate) mod tests {
         let sof = prog.windows(2).position(|x| x == [0xff, 0xc0]).unwrap();
         prog[sof + 1] = 0xc2;
         assert!(matches!(parse(&prog), Err(OptError::Unsupported(_))));
-        // Trailing data after EOI.
+        // Unrecognized data after EOI parses but is refused for the strict route.
         let mut trailing = src.clone(); trailing.extend_from_slice(b"MOTION");
-        assert!(matches!(parse(&trailing), Err(OptError::Unsupported(_))));
+        let p = parse(&trailing).unwrap();
+        assert_eq!(&trailing[p.trailer.0..p.trailer.1], b"MOTION");
+        assert!(matches!(check_exact_metadata(&trailing, &p), Err(OptError::Unsupported(_))));
         // Truncated scan.
         assert!(optimize(&src[..src.len() - 40]).is_err());
         // Garbage.
@@ -594,6 +664,61 @@ pub(crate) mod tests {
         mpf.extend_from_slice(&src[2..]);
         let p = parse(&mpf).unwrap();
         assert!(check_exact_metadata(&mpf, &p).is_err());
+    }
+
+    /// A Samsung SEF trailer with one block, as written after EOI.
+    pub(crate) fn sef_trailer() -> Vec<u8> {
+        let block = b"\0\0\x01\x0a\x0e\0\0\0Image_UTC_Data1700000000000".to_vec();
+        let mut dir = b"SEFH".to_vec();
+        for v in [107u32, 1] { dir.extend_from_slice(&v.to_le_bytes()); }
+        dir.extend_from_slice(&[0, 0, 0x01, 0x0a]);
+        for v in [block.len() as u32, block.len() as u32] { dir.extend_from_slice(&v.to_le_bytes()); }
+        let mut t = block;
+        let n = dir.len() as u32;
+        t.extend_from_slice(&dir);
+        t.extend_from_slice(&n.to_le_bytes());
+        t.extend_from_slice(b"SEFT");
+        t
+    }
+
+    #[test]
+    fn trailers_after_eoi_are_classified_conservatively() {
+        assert_eq!(classify_trailer(&[0; 300], None), Ok("padding after EOI"));
+        assert_eq!(classify_trailer(&[0xff; 3], None), Ok("padding after EOI"));
+        let sef = sef_trailer();
+        assert_eq!(classify_trailer(&sef, None), Ok("Samsung SEF trailer after EOI"));
+        assert_eq!(classify_trailer(&[vec![0; 16], sef.clone()].concat(), None), Ok("Samsung SEF trailer after EOI"));
+        // Damaged directory, entry pointing outside the trailer, or unexplained leading data.
+        let mut d = sef.clone(); let at = d.len() - 8; d[at] ^= 1;
+        assert!(classify_trailer(&d, None).is_err());
+        let mut d = sef.clone(); let dir = d.len() - 8 - 24; d[dir + 16] = 0xff;
+        assert!(classify_trailer(&d, None).is_err());
+        assert!(classify_trailer(&[b"junk".to_vec(), sef].concat(), None).is_err());
+        // A video counts only when XMP declares a motion photo.
+        let mp4 = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom".to_vec();
+        assert!(classify_trailer(&mp4, None).is_err());
+        assert!(classify_trailer(&mp4, Some(b"<x/>")).is_err());
+        assert_eq!(classify_trailer(&mp4, Some(br#"GCamera:MotionPhoto="1""#)), Ok("motion-photo video after EOI"));
+        assert_eq!(classify_trailer(&mp4, Some(br#"GCamera:MicroVideo="1""#)), Ok("motion-photo video after EOI"));
+        assert!(classify_trailer(b"PK\x03\x04 appended zip", Some(br#"GCamera:MotionPhoto="1""#)).is_err());
+    }
+
+    #[test]
+    fn data_after_eoi_is_kept_at_the_end_byte_for_byte() {
+        let src = encode(64, 48, 90, false);
+        for t in [vec![0u8; 1000], sef_trailer()] {
+            let with = [src.clone(), t.clone()].concat();
+            let p = parse(&with).unwrap();
+            assert!(check_exact_metadata(&with, &p).unwrap().last().unwrap().ends_with("after EOI"));
+            let o = optimize(&with).unwrap().bytes;
+            assert!(o.ends_with(&t) && o.len() < with.len());
+            let q = parse(&o).unwrap();
+            assert_eq!(&o[q.trailer.0..q.trailer.1], &t[..]);
+            assert_eq!(pixels(&with), pixels(&o));
+            // The verifier compares the trailer too.
+            let mut bad = o.clone(); let last = bad.len() - 1; bad[last] ^= 1;
+            assert!(matches!(verify_coefficients(&with, &bad), Err(OptError::Verify(_))));
+        }
     }
 
     #[test]

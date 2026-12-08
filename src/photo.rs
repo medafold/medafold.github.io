@@ -342,9 +342,9 @@ pub(crate) fn convert_with_progress(bytes:&[u8],ext:&str,s:&Settings,progress:&m
     crate::photo_opt::convert(bytes,ext,s,progress,reference)
 }
 /// Conversion through decoded pixels: explicit format selection, or a
-/// format-preserving Auto resize. `target` is the resolved output format.
-/// `size_limit`: Auto only; a JPEG candidate at least this large is useless, so
-/// the quality search does not climb past a failing candidate of that size.
+/// format-preserving Auto resize. `target` is the resolved output format, or
+/// "auto" for the compatibility conversion: JPEG, or PNG when transparent.
+/// `size_limit`: Auto only; the size a JPEG result must stay below to be useful.
 pub(crate) struct Plan<'a> { pub target:&'a str, pub orient:bool, pub intent:&'static str, pub size_limit:Option<u64> }
 pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mut dyn FnMut(&str),reference:Option<&mut dyn FnMut(&[u8])>)->Result<Output>{
     use crate::photo_opt::{search, policy};
@@ -369,7 +369,7 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
         Some(rgba)=>rgba.pixels().any(|p|p[3]!=255),
         None=>src.image.to_rgba8().pixels().any(|p|p[3]!=255),
     };
-    let fmt=plan.target;
+    let fmt=match plan.target {"auto"=>if alpha {"png"} else {"jpg"},t=>t};
     if alpha&&fmt=="jpg"{return Err("JPEG has no transparency. Choose PNG or WebP.".into());}
     let resized=(nw,nh)!=(w,h);
     if resized{progress("Resizing image");}

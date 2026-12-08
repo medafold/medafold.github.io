@@ -306,7 +306,7 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings, resizing: bool) -> 
         SourceFormat::Jpeg => {
             // Every APPn/COM segment in the file, including any between the
             // scans of a progressive JPEG.
-            let segments = match jpeg::container_check(bytes) { Ok(v) => v, Err(e) => return structural(e) };
+            let segments = match jpeg::container_check(bytes).and_then(|(v, t)| jpeg::appended(t).map(|()| v)) { Ok(v) => v, Err(e) => return structural(e) };
             let aux = crate::gainmap::jpeg_aux(bytes);
             if aux.gain_map || aux.multi_picture {
                 return keep("auxiliary_images", "this JPEG carries a gain map or auxiliary images that Auto will not discard. Choose explicit JPEG output to convert the primary image with the documented limitations.".into(), vec!["Gain-map / multi-picture JPEG".into()]);
@@ -589,6 +589,25 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
     Ok(out)
 }
 
+/// HEIF and TIFF are not broadly viewable and have no format-preserving
+/// optimizer, so Auto converts them, as it did before format preservation:
+/// HEIF to JPEG through the guarded quality search (PNG when transparent),
+/// TIFF to lossless PNG. The selected maximum edge applies. A larger result
+/// is kept (with a note), unlike the format-preserving paths: retaining the
+/// source would defeat the conversion.
+fn compatibility(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, intent: Intent, progress: &mut dyn FnMut(&str)) -> Result<Output> {
+    let target = if id.format == SourceFormat::Tiff { "png" } else { "auto" };
+    let plan = photo::Plan { target, orient: true, intent: intent.code(), size_limit: None };
+    let mut out = photo::transform(bytes, ext, s, &plan, progress, None)?;
+    let to = if out.info.extension == "png" { "lossless PNG" } else { "JPEG" };
+    out.info.notes.insert(0, format!("Auto converts {} to {to} for compatibility; there is no format-preserving {} optimizer. Keep the original if you need the {} file itself.", id.format.name(), id.format.name(), id.format.name()));
+    if let Some(a) = out.info.photo_audit.as_mut() {
+        a.source_format = id.format.name().into();
+        a.limitations.push(format!("Compatibility conversion from {}; the source format is not preserved.", id.format.name()));
+    }
+    Ok(out)
+}
+
 /// Entry point for every photo conversion.
 pub(crate) fn convert(bytes: &[u8], ext: &str, s: &Settings, progress: &mut dyn FnMut(&str), reference: Option<&mut dyn FnMut(&[u8])>) -> Result<Output> {
     let intent = policy::intent(s);
@@ -611,6 +630,7 @@ pub(crate) fn convert(bytes: &[u8], ext: &str, s: &Settings, progress: &mut dyn 
         progress("Building color-profiled source reference");
         if let Ok(png) = photo::reference_preview(bytes, ext, s) { observer(&png); }
     }
+    if matches!(format, SourceFormat::Heif | SourceFormat::Tiff) { return compatibility(bytes, ext, s, &id, intent, progress); }
     match intent {
         Intent::OptimizeExact => exact(bytes, &id, intent, s.preserve_metadata, progress),
         _ => adaptive(bytes, ext, s, &id, progress),

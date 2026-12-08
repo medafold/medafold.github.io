@@ -85,7 +85,7 @@ with sync_playwright() as p:
     ap.goto(url)
     ap.locator('#engine.ready').wait_for(timeout=60000)
     expect(ap.locator('#photoFormat option[value=auto]')).to_have_text('Auto · preserve format')
-    expect(ap.locator('#profile-hint')).to_have_text('Full resolution; lossless optimization in Auto. JPEGs are never re-encoded.')
+    expect(ap.locator('#profile-hint')).to_have_text('Full resolution; lossless optimization in Auto. JPEGs are never re-encoded; HEIC/TIFF are converted to JPEG/PNG.')
     ap.locator('button[data-profile=balanced]').click()
     assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr','photoFidelity','jpegSearch')] == ['85','2560','35','balanced','adaptive'], 'Balanced preset values'
     assert ap.locator('#jpegReencode').is_checked()

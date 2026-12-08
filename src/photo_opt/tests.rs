@@ -82,15 +82,11 @@ fn u04_unsupported_formats_are_retained_not_converted() {
     let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(40, 30, photo(40, 30)).unwrap());
     let mut webp = Vec::new();
     im.write_to(&mut Cursor::new(&mut webp), image::ImageFormat::WebP).unwrap();
-    let mut tiff = Vec::new();
-    im.write_to(&mut Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
-    for (b, name, ext) in [(&webp, "a.webp", "webp"), (&tiff, "a.tif", "tiff")] {
-        for edge in [0u32, 1920] {
-            let o = convert_native(b, name, &Settings { photo_max_edge: edge, ..auto() }).unwrap();
-            assert!(o.info.skipped && o.bytes.is_empty(), "{name}");
-            assert_eq!(o.info.extension, ext);
-            assert_eq!(audit(&o).reason_code, "unsupported_format");
-        }
+    for edge in [0u32, 1920] {
+        let o = convert_native(&webp, "a.webp", &Settings { photo_max_edge: edge, ..auto() }).unwrap();
+        assert!(o.info.skipped && o.bytes.is_empty());
+        assert_eq!(o.info.extension, "webp");
+        assert_eq!(audit(&o).reason_code, "unsupported_format");
     }
     // Extension lies: detected format wins.
     let src = jpeg(32, 32, 80);
@@ -226,6 +222,75 @@ fn auto_resize_never_discards_trailing_or_unknown_content() {
     let mut p = png_bytes(&im, CompressionType::Default, FilterType::Adaptive); p.extend_from_slice(b"trailer");
     let o = convert_native(&p, "p.png", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
     assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "unsupported_structure"));
+}
+
+#[test]
+fn exact_route_carries_position_independent_data_after_eoi() {
+    let base = jpeg(200, 150, 92);
+    let xmp = segment(0xe1, &[b"http://ns.adobe.com/xap/1.0/\0".as_slice(), br#"<x:xmpmeta><rdf:Description GCamera:MotionPhoto="1"/></x:xmpmeta>"#].concat());
+    let video = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom\0\0\0\x08free".to_vec();
+    let cases = [
+        ([base.clone(), vec![0; 2048]].concat(), vec![0u8; 2048], "padding after EOI"),
+        ([base.clone(), jpeg::tests::sef_trailer()].concat(), jpeg::tests::sef_trailer(), "Samsung SEF trailer after EOI"),
+        ([insert_after_soi(&base, &xmp), video.clone()].concat(), video.clone(), "motion-photo video after EOI"),
+    ];
+    for (src, trailer, kind) in &cases {
+        let o = convert_native(src, "t.jpg", &auto()).unwrap();
+        assert!(!o.info.skipped, "{kind}: {}", o.info.notes.join(" "));
+        assert_eq!(audit(&o).quality_kind, "exact_coefficients");
+        assert!(o.bytes.len() < src.len() && o.bytes.ends_with(trailer), "{kind}");
+        assert!(o.info.notes.iter().any(|n| n.contains(kind)), "{kind}: {:?}", o.info.notes);
+        jpeg::verify_coefficients(src, &o.bytes).unwrap();
+    }
+    // Metadata removal: padding is harmless; a SEF trailer (metadata) or a
+    // motion-photo video (located through the removed XMP) is not removed or
+    // kept consistent, so the original is retained.
+    let off = Settings { preserve_metadata: false, ..auto() };
+    assert!(!convert_native(&cases[0].0, "t.jpg", &off).unwrap().info.skipped);
+    for (src, _, _) in &cases[1..] {
+        let o = convert_native(src, "t.jpg", &off).unwrap();
+        assert!(o.info.skipped && o.info.notes[0].contains("after the JPEG end-of-image marker"), "{:?}", o.info.notes);
+    }
+    // Resizing re-encodes: padding may go, anything else retains the original.
+    let big = |t: &[u8]| [jpeg(600, 300, 95), t.to_vec()].concat();
+    let s = Settings { photo_max_edge: 256, ..auto() };
+    assert!(!convert_native(&big(&[0; 64]), "t.jpg", &s).unwrap().info.skipped);
+    let o = convert_native(&big(&jpeg::tests::sef_trailer()), "t.jpg", &s).unwrap();
+    assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "unsupported_structure"));
+    // Unrecognized trailers and MPF (which addresses appended images by
+    // absolute offset) are still refused, each with its own reason.
+    let o = convert_native(&[base.clone(), b"appended".to_vec()].concat(), "t.jpg", &auto()).unwrap();
+    assert!(o.info.skipped && o.info.notes[0].contains("unrecognized data after the JPEG end-of-image marker"), "{:?}", o.info.notes);
+    let mpf = [insert_after_soi(&base, &segment(0xe2, b"MPF\0MM\0*\0\0\0\x08\0\0")), base.clone()].concat();
+    let o = convert_native(&mpf, "t.jpg", &auto()).unwrap();
+    assert!(o.info.skipped && o.info.notes[0].contains("MPF"), "{:?}", o.info.notes);
+}
+
+#[test]
+fn auto_converts_formats_without_a_format_preserving_path() {
+    // TIFF (like HEIF) is converted, not retained: lossless PNG, at original
+    // size and with a cap, even when the result is larger.
+    let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(300, 200, photo(300, 200)).unwrap());
+    let mut tiff = Vec::new();
+    im.write_to(&mut Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
+    for (edge, size) in [(0u32, (300, 200)), (1920, (300, 200)), (150, (150, 100))] {
+        let o = convert_native(&tiff, "a.tif", &Settings { photo_max_edge: edge, ..auto() }).unwrap();
+        assert!(!o.info.skipped && !o.bytes.is_empty(), "{:?}", o.info.notes);
+        assert_eq!((o.info.extension.as_str(), o.info.width, o.info.height), ("png", size.0, size.1));
+        assert!(o.info.notes[0].starts_with("Auto converts TIFF to lossless PNG"));
+        assert_eq!(audit(&o).source_format, "TIFF");
+        if edge != 150 { assert_eq!(image::load_from_memory(&o.bytes).unwrap().to_rgb8().as_raw(), im.as_bytes()); }
+    }
+    // The HEIF target: JPEG through the guarded search, PNG when transparent.
+    let plan = crate::photo::Plan { target: "auto", orient: true, intent: "optimize_exact", size_limit: None };
+    let opaque = png_bytes(&im, CompressionType::Default, FilterType::Adaptive);
+    let o = crate::photo::transform(&opaque, "png", &auto(), &plan, &mut |_| {}, None).unwrap();
+    assert_eq!((o.info.extension.as_str(), audit(&o).quality_kind.as_str()), ("jpg", "perceptual_checked"));
+    let mut rgba = im.to_rgba8();
+    for (i, p) in rgba.pixels_mut().enumerate() { p[3] = (i % 256) as u8; }
+    let alpha = png_bytes(&DynamicImage::ImageRgba8(rgba), CompressionType::Default, FilterType::Adaptive);
+    let o = crate::photo::transform(&alpha, "png", &auto(), &plan, &mut |_| {}, None).unwrap();
+    assert_eq!(o.info.extension, "png");
 }
 
 #[test]
