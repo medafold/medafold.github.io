@@ -1,6 +1,6 @@
 // Rust/WASM performs media algorithms; this worker transports bytes and real progress stages.
 import * as engine from './pkg/medafold.js';
-const ENGINE_BUILD='43485df6cb55a5998be1ba71af718b24';
+const ENGINE_BUILD='41eece4195585bb6afc1d9caf3761cdc';
 const {convert_with_progress,convert_with_reference,preview_photo}=engine;
 const ready=(async()=>{
  await engine.default();
