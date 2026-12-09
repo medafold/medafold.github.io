@@ -122,13 +122,36 @@ with sync_playwright() as p:
     ap.locator('#clear').click()
     n = len(downloads)
     ap.locator('#files').set_input_files({'name':'already.jpg','mimeType':'image/jpeg','buffer':jpeg})
-    expect(ap.locator('#result-media')).to_contain_text('Original retained', timeout=60000)
+    expect(ap.locator('#result-label')).to_have_text('ORIGINAL RETAINED', timeout=60000)
+    ap.locator('#result-media img').wait_for(timeout=60000)
+    expect(ap.locator('#result-notice')).to_contain_text('original is kept unchanged')
+    same_reference = """async () => {
+        const [a, b] = ['#source-media img', '#result-media img'].map(s => document.querySelector(s));
+        if (!a?.complete || !b?.complete || !a.naturalWidth || !b.naturalWidth) return false;
+        const bytes = async img => new Uint8Array(await (await fetch(img.src)).arrayBuffer()).join();
+        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        return a.naturalWidth === b.naturalWidth && a.naturalHeight === b.naturalHeight
+            && Math.abs(ra.width - rb.width) < 1.5 && Math.abs(ra.height - rb.height) < 1.5
+            && await bytes(a) === await bytes(b);
+    }"""
+    # The notice sits below both panes, so both viewports keep the same height (widths differ only by the 1px divider).
+    assert ap.evaluate("() => { const [a, b] = [...document.querySelectorAll('#comparison .media')].map(m => m.getBoundingClientRect()); return Math.abs(a.width - b.width) < 1.5 && Math.abs(a.height - b.height) < 0.5; }")
+    ap.wait_for_function(same_reference, timeout=60000)
     expect(ap.locator('#file-savings')).to_have_text('0%')
     ap.locator('#start').click()
     expect(ap.locator('#selected-subtitle')).to_contain_text('Original retained', timeout=60000)
     ap.wait_for_timeout(500)
     assert len(downloads) == n, 'A retained original must not be downloaded'
     expect(ap.locator('#start')).to_be_disabled()
+    # Reselecting a processed retained photo must not show the full-size original
+    # before the bounded SDR reference shared with the source pane is ready.
+    ap.locator('#files').set_input_files({'name':'other.png','mimeType':'image/png','buffer':stored})
+    ap.locator('.queue-select[title="other.png"]').click()
+    expect(ap.locator('#selected-name')).to_have_text('other.png')
+    ap.locator('.queue-select[title="already.jpg"]').click()
+    assert ap.evaluate("() => !document.querySelector('#result-media img') || !!document.querySelector('#source-media img')"), 'Retained pane bypassed the SDR reference'
+    expect(ap.locator('#result-label')).to_have_text('ORIGINAL RETAINED', timeout=60000)
+    ap.wait_for_function(same_reference, timeout=60000)
     auto.close()
     assert not errors, errors
     # A deliberately stalled worker must time out without relaxing CSP or
