@@ -23,8 +23,10 @@ python3 tests/bench/browser_memory.py dist balanced WORK/camera/camera-48mp.jpg
 python3 -I tests/bench/gen_calibration.py SKIMAGE_DATA_DIR WORK/calib
 cargo run --release --example guard_calibration -- WORK/calib/manifest.csv WORK/calib/sweep.csv
 # 7. Engineering-detail validation (see below): feature/no-feature pairs, retention per quality
+#    (the tables below use every quality from 80 to 100, where the search's bisection can land)
 python3 -I tests/bench/gen_detail.py SKIMAGE_DATA_DIR WORK/detail
-cargo run --release --example detail_retention -- WORK/detail/manifest.csv WORK/detail/sweep.csv
+cargo run --release --example detail_retention -- WORK/detail/manifest.csv WORK/detail/sweep.csv \
+  40,50,60,65,70,75,$(seq -s, 80 100)
 ```
 
 `photo_benchmark` writes `native.csv` / `native.jsonl` with the columns required by the plan
@@ -145,13 +147,28 @@ quality passes.
 
 | Category | N | 35 dB alone | **Balanced** (guards + 35 dB) | 30 dB alone | **Small** (Compact guards + 30 dB) | Strict guards |
 |---|---:|---|---|---|---|---|
-| photo | 10 | 75 (30–85) | 85 (75–90) | 35 (30–80) | 75 (55–85) | 95 (80–98) |
-| camera, noisy PNG | 8 | 50 (30–75) | 77.5 (60–90) | 30 | 50 (40–75) | 98 (98–100) |
-| camera, after a q92 4:2:0 JPEG | 8 | 50 (30–75) | 85 | 30 | 70 (60–80) | 89 (88–92) |
-| text | 6 | 70 (50–88) | 85 (75–94) | 45 (30–70) | 75 (55–88) | 98 (80–98) |
-| drawing | 6 | 57.5 (30–75) | 85 (60–88) | 30 (30–55) | 75 (55–80) | 90 (70–94) |
-| screenshot | 1 | 75 | 88 | 40 | 85 | 98 |
+| photo | 10 | 75 (30–85) | 85 (75–90) | 35 (30–80) | **85** (55–88) | 95 (80–98) |
+| camera, noisy PNG | 8 | 50 (30–75) | **86.5** (80–92) | 30 | **77.5** (50–92) | 98 (98–100) |
+| camera, after a q92 4:2:0 JPEG | 8 | 50 (30–75) | 85 | 30 | **72.5** (60–85) | 89 (88–92) |
+| text | 6 | 70 (50–88) | 85 (75–94) | 45 (30–70) | 75 (65–88) | 98 (80–98) |
+| drawing | 6 | 57.5 (30–75) | **86.5** (60–96) | 30 (30–55) | **80** (55–96) | 90 (70–94) |
+| screenshot | 1 | 75 | **90** | 40 | **90** | 98 |
 | gradient | 5 | 30 | 85 (30–85) | 30 | 65 (30–70) | 88 (30–100) |
+
+Policies `medafold-guard-3-balanced` / `-compact` (with the faint-detail guard below). Medians that moved
+are in bold; before the faint-detail guard (`guard-2`) they were:
+
+| Category | Balanced: guard-2 → guard-3 | Small: guard-2 → guard-3 |
+|---|---|---|
+| photo | 85 → 85 | **75 → 85** |
+| camera, noisy PNG | **77.5 → 86.5** | **50 → 77.5** |
+| camera, after a q92 4:2:0 JPEG | 85 → 85 | **70 → 72.5** |
+| text | 85 → 85 | 75 → 75 |
+| drawing | **85 → 86.5** | **75 → 80** |
+| screenshot | **88 → 90** | **85 → 90** |
+| gradient | 85 → 85 | 65 → 65 |
+
+Strict verdicts are identical on all 748 calibration rows and all detail rows.
 
 How the limits were set:
 - **PSNR alone accepts visible damage.** At 35 dB the text and drawing images pass at q50–75, where 3× crops showed blurred 9–11 px labels. Gradients pass at q30 with obvious 8×8 blocks in contrast-stretched views. The policies add guards that PSNR does not measure.
@@ -159,6 +176,36 @@ How the limits were set:
 - **Blocking guard.** For smooth tiles it compares the error step across 8×8 block boundaries (B) with the step inside blocks (I), as (B − I) / (1 + I), and applies only with at least 64 smooth tiles. Balanced allows 0.30 and Compact 0.45. It sets the Balanced floor on gradients (q85) and stops most same-size re-encodes of already-compressed JPEGs.
 - Visual checks of 3× crops: text and CAD labels are clean from about q80–85. Noisy crops lose grain below about q85, which Balanced (q60–90 on noisy camera images) and Compact (q40–75) accept, so expect softened grain in those profiles. Gradients show 8×8 blocking at q40–60, which motivated the blocking guard.
 - The policies are engineering checks calibrated on this set, not a perceptual model or a guarantee for measurement images. Strict (`medafold-guard-1`) is unchanged.
+
+### Faint-detail guard (guard-3)
+
+The guard-2 policies missed faint detail on smooth or near-black backgrounds (see the validation below):
+linear-light SSIM compresses dark values, and a +10 scratch or +6 text is far below every error limit.
+guard-3 adds one metric with two limits, the same for Balanced and Compact.
+
+- **Domain.** CIELAB L\* of the BT.709 luminance, so near-black steps keep their weight (about 0.55 L\*
+  per code value at code 23, 0.37 at code 150). The cube root comes from a Newton-built table, so native and
+  WASM compute identical values.
+- **Detail.** 3×3 high-pass H = L\* − mean of the 3×3 neighbourhood. In each 8×8 tile, σ = 1.4826 ×
+  median |H_ref|. A pixel is detail if |H_ref| ≥ max(1.25 L\*, 2σ) and at least two of its 8 neighbours are
+  detail of the same sign (lines, strokes and blobs; isolated noise rarely qualifies).
+- **Contrast masking.** Only tiles with σ ≤ 1.5 L\* take part. Detail inside texture or strong grain is
+  masked by it and left to the error and edge guards.
+- **Loss.** Per 32×32 region with at least 16 detail pixels: Σ(H_ref − H_cand)² / ΣH_ref² (0 kept,
+  1 gone). Limits: worst region ≤ **0.50**; worst region with mean L\* ≤ 15 (about code 40) ≤ **0.30**.
+- **Margins.** Scratch: 0.61 at q88 and 0.51 at q89 (rejected), 0.32 at q90 (accepted). Dark detail:
+  0.37 at q87 and 0.33 at q88 (rejected by the dark limit), 0.22 at q89 (accepted). With a dark limit of
+  0.45 the dense ladder exposed q87 passing at 0.74 retention; the general limit cannot be raised to 0.6,
+  because the scratch's q87 (0.59) would then pass at 0.80 retention.
+- **What it moves and why.** In the Small calibration rows that moved, the general limit fires on faint
+  whiskers, building and window edges, the phantom's low-contrast ellipse rims and lunar speckle (all
+  genuine faint detail). The dark limit fires on the shadows of the noisy camera images: their grain is
+  2× upscaled and therefore coherent, which at this sensitivity cannot be told apart from 6-level text.
+  Every variant that ignored that grain (k = 2.5, ≥ 3 neighbours, ≥ 32 pixels per region) also lost the
+  dark-detail case (back to q40–60). This is the price of the ≥ 0.85 retention target on Small.
+- **Cost.** About +0.09 s per 5 MP trial (encode + decode + every metric: 0.24 → 0.33 s, native),
+  mostly the reference's L\* being recomputed for every candidate; caching it per search would remove
+  about half. The corpus benchmark above was measured with guard-2 and has not been re-run.
 
 ## Engineering-detail validation
 
@@ -169,21 +216,33 @@ the original difference. 1.0 means the feature is intact, 0.5 half its contrast,
 the quality each preset's search would settle on (lowest quality from which every higher quality passes
 the policy's guards and the preset PSNR, never below the policy floor) and the retention there.
 
-| Feature | Retention at q100 | Strict guards (38 dB) | **Balanced** (floor 60) | **Small** (floor 40) |
-|---|---:|---|---|---|
-| 1 px crack, −18 levels, gravel texture | 0.99 | q96, 1.00 | q65, 0.95 | q50, 0.92 |
-| 1 px crack, −14 levels, brick texture | 0.98 | q96, 0.99 | q65, 0.90 | q40, 0.79 |
-| 1 px scratch, +10 levels, brushed metal | 0.94 | q96, 0.96 | q60, **0.52** | q40, **0.41** |
-| 9 px serial number on a photograph | 0.98 | q98, 0.98 | q88, 0.96 | q75, 0.88 |
-| 10 px measurement label on a noisy photo | 0.99 | q100, 0.99 | q85, 0.98 | q65, 0.92 |
-| 1 px coloured wires on a dark noisy cabinet | 0.98 | q94, 0.99 | q85, 0.97 | q75, 0.95 |
-| 3×3 px pit, −30 levels, in a 12 MP photo | 0.98 | q100, 0.98 | q75, 0.87 | q50, 0.99 |
-| Near-black text and line, +6–8 levels at code ~20 | 0.93 | q40, **0.18** | q60, **0.72** | q40, **0.18** |
+Qualities 40–75 in steps, then every quality 80–100 (the search bisects, so it can land between steps).
+guard-2 is the policy before the faint-detail guard.
 
-- Most features survive Balanced at 0.87 or more and Small at 0.79 or more.
-- **Low-contrast features in smooth or dark areas are not protected.** Balanced halves the scratch, and no guard notices the near-black detail: every policy accepts q40 there, Strict included. That gap is inherited from `medafold-guard-1`, which this PR does not change.
-- Balanced and Small are therefore **not suitable for inspection or measurement evidence**. Use Detail (lossless), which keeps every DCT coefficient or sample.
-- A guard for low-contrast or dark-region detail (local contrast in a perceptual domain, for example) is follow-up work. It would need its own calibration against this set.
+| Feature | Retention at q100 | Strict guards (38 dB) | Balanced guard-2 | **Balanced guard-3** (floor 60) | Small guard-2 | **Small guard-3** (floor 40) |
+|---|---:|---|---|---|---|---|
+| 1 px crack, −18 levels, gravel texture | 0.99 | q96, 1.00 | q65, 0.95 | q70, 0.97 | q50, 0.92 | q70, 0.97 |
+| 1 px crack, −14 levels, brick texture | 0.98 | q96, 0.99 | q65, 0.90 | q80, 0.94 | q40, 0.79 | q80, 0.94 |
+| 1 px scratch, +10 levels, brushed metal | 0.94 | q95, 0.94 | q60, 0.52 | **q90, 0.84** | q40, 0.41 | **q90, 0.84** |
+| 9 px serial number on a photograph | 0.98 | q97, 0.98 | q87, 0.96 | q87, 0.96 | q75, 0.88 | q87, 0.96 |
+| 10 px measurement label on a noisy photo | 0.99 | q99, 0.99 | q81, 0.97 | q81, 0.97 | q65, 0.92 | q80, 0.96 |
+| 1 px coloured wires on a dark noisy cabinet | 0.98 | q93, 0.99 | q84, 0.97 | q84, 0.97 | q75, 0.95 | q75, 0.95 |
+| 3×3 px pit, −30 levels, in a 12 MP photo | 0.98 | q99, 0.98 | q75, 0.87 | q75, 0.87 | q50, 0.99 | q50, 0.99 |
+| Near-black text and line, +6–8 levels at code ~20 | 0.93 | q40, 0.18 | q60, 0.72 | **q89, 0.92** | q40, 0.18 | **q89, 0.92** |
+
+(guard-2 columns at qualities 80–100 are from the same dense ladder, so they can differ by one step from
+the earlier coarse-ladder table.)
+
+- With guard-3 every feature keeps at least 0.84 of its contrast in both presets: the scratch 0.84 at q90
+  (0.83 at q89 and 0.80 at q88 are rejected), the near-black detail 0.92 at q89. The crack on brick rises
+  from 0.79 to 0.94 in Small.
+- **Strict is unchanged** and still accepts the near-black detail at q40 (0.18): guard-1 has no faint-detail
+  guard and is versioned separately. Use Balanced or Small for that protection, or Detail.
+- **Still not inspection or measurement evidence.** The validation covers 8 synthetic features. 0.84–0.92 is
+  still loss. Grain finer than the guard's sensitivity, and detail inside texture, rely on the guard-2
+  checks. And Balanced and Small **resize** to 2560 / 1920 px before encoding, while every guard compares with
+  the resized reference: a 1 px feature in a larger photo is attenuated by the resize itself, which no
+  JPEG guard can see. Use Detail (lossless) for evidence.
 
 ## Results of PR #2 (the `deployment` baseline above)
 
