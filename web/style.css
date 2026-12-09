@@ -32,3 +32,5 @@
 .media img { dynamic-range-limit: standard; }
 
 #file-info ul.trials{margin:0;padding-left:1.1em;font-size:.92em;overflow-wrap:anywhere}
+.label-note{font-weight:400;color:var(--muted)}
+#file-info details{margin-top:10px}#file-info details summary{cursor:pointer;font-size:12px;font-weight:600}
