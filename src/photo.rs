@@ -85,7 +85,10 @@ fn png_nonstandard_color(bytes: &[u8]) -> bool {
 }
 /// `target` is the resolved output format; `orient` normalizes EXIF orientation
 /// physically (explicit conversions) or keeps it as metadata (format-preserving Auto).
-pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool)->Result<Source>{
+/// `drop_aux`: the caller (Auto re-encode) has already listed multi-picture
+/// auxiliary images and gain maps (including an HDR-base one) as dropped, so
+/// they need no separate approximation permission.
+pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,drop_aux:bool)->Result<Source>{
     let is_heic=matches!(ext,"heic"|"heif"|"hif");
     if is_heic {
         let info=heic_rs::probe(bytes).map_err(err)?;
@@ -135,10 +138,10 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool)->
     if icc.as_deref().is_some_and(icc_hdr) {return Err("PQ/HLG HDR ICC profile requires a tone mapper. Original retained.".into());}
     if format==image::ImageFormat::Jpeg {
         let aux=jpeg_aux(bytes);
-        if aux.direction()==Some(Direction::Hdr) && !s.allow_color_loss {
+        if aux.direction()==Some(Direction::Hdr) && !s.allow_color_loss && !drop_aux {
             return Err("JPEG explicitly declares an HDR-base gain map. Its SDR reconstruction is not available for this color encoding. Original retained; enable color approximation only if the base rendering is acceptable.".into());
         }
-        if aux.multi_picture && !aux.gain_map && !s.allow_color_loss {
+        if aux.multi_picture && !aux.gain_map && !s.allow_color_loss && !drop_aux {
             return Err("Multi-picture JPEG without a recognized gain map. Original retained to protect auxiliary images.".into());
         }
         if aux.gain_map {
@@ -150,8 +153,13 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool)->
             // Never preserve a dangling gain-map or container directory packet.
             if xmp.is_some() {xmp=None;notes.push("JPEG XMP containing auxiliary-image references was omitted; EXIF and ICC remain eligible for preservation.".into());}
         } else if aux.multi_picture {
-            notes.push("Multi-picture JPEG: only the primary image is converted with explicit approximation enabled.".into());
+            notes.push("Multi-picture JPEG: only the primary image is converted; auxiliary images are not copied.".into());
             if xmp.is_some() {xmp=None;notes.push("Auxiliary-image XMP omitted.".into());}
+        }
+        // Motion-photo / container XMP locates data appended after the image,
+        // which a re-encode never copies: do not write a dangling directory.
+        if xmp.as_deref().is_some_and(|x|[&b"MotionPhoto"[..],b"MicroVideo",b"Container:Directory"].iter().any(|k|x.windows(k.len()).any(|w|w==*k))) {
+            xmp=None;notes.push("Motion-photo XMP omitted: the appended video it points to is not copied.".into());
         }
     }
     if format==image::ImageFormat::Png {
@@ -245,7 +253,7 @@ fn source_reference(src: &Source) -> Result<Vec<u8>> {
 pub(crate) fn reference_preview(bytes: &[u8], ext: &str, settings: &Settings) -> Result<Vec<u8>> {
     let mut cfg=settings.clone();
     cfg.photo_format="png".into();
-    source_reference(&decode(bytes,ext,&cfg,"png",true)?)
+    source_reference(&decode(bytes,ext,&cfg,"png",true,false)?)
 }
 
 /// Bounded TIFF/EXIF IFD reader for common provenance attributes.
@@ -352,7 +360,7 @@ pub(crate) fn trial_summary(trials:&[crate::QualityTrial])->String{
 pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mut dyn FnMut(&str),reference:Option<&mut dyn FnMut(&[u8])>)->Result<Output>{
     use crate::photo_opt::{search, policy};
     progress("Decoding source image");
-    let mut src=decode(bytes,ext,s,plan.target,plan.orient)?;
+    let mut src=decode(bytes,ext,s,plan.target,plan.orient,plan.intent=="optimize_adaptive")?;
     progress("Checking source dimensions and color profile");
     if let Some(profile)=&src.icc{
         let expected=if src.image.color().has_color(){&b"RGB "[..]}else{&b"GRAY"[..]};
@@ -387,7 +395,6 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
     // dimensions, resolutions and subject coordinates, or omit/refuse.
     // Only blocks that will be written are checked (metadata preservation on).
     if s.preserve_metadata && (resized || src.transform!=Some(1)) {
-        let adaptive=plan.intent=="optimize_adaptive";
         if let Some(e)=src.exif.take(){
             let (sw,sh)=if matches!(src.transform,Some(5..=8)){(h,w)}else{(w,h)};
             let g=crate::photo_opt::exif::Geometry{stored_w:sw,stored_h:sh,transform:src.transform,out_w:nw,out_h:nh};
@@ -398,12 +405,10 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
                     if !u.removed.is_empty(){src.notes.push(format!("EXIF {} removed: the coordinate frame after the HEIF transform is not known.",u.removed.join(", ")));}
                     src.exif=Some(updated);
                 }
-                Err(m) if adaptive=>return Err(format!("EXIF geometry could not be updated for the resized image ({m}). Original retained.")),
                 Err(m)=>src.notes.push(format!("EXIF omitted: its dimension/resolution fields could not be updated safely ({m}).")),
             }
         }
         if resized && src.xmp.as_deref().is_some_and(crate::photo_opt::exif::xmp_has_geometry){
-            if adaptive {return Err("XMP describes image dimensions or resolution and cannot be updated for the resized image. Original retained.".into());}
             src.xmp=None;src.notes.push("XMP omitted: it describes image dimensions or resolution that no longer apply after resizing.".into());
         }
     }

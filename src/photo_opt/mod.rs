@@ -7,7 +7,10 @@
 //! * `OptimizeAdaptive` (Auto with an edge cap and/or guarded JPEG
 //!   re-encoding allowed): format preserved. Larger images are resized (JPEG
 //!   through the guarded quality search) after a container check, and kept
-//!   only if smaller. Images within the cap get the exact treatment; with
+//!   only if smaller. Content the re-encode cannot carry (appended data,
+//!   auxiliary images, unrecognized segments, metadata blocks) is dropped and
+//!   listed on the result; only animation retains the original. Images within the cap
+//!   get the exact treatment; with
 //!   `jpeg_reencode` a JPEG may then also be re-encoded at its own size through
 //!   the guarded search, which replaces the exact result (or the original)
 //!   only if it is at least `policy::MIN_LOSSY_GAIN` smaller.
@@ -272,7 +275,16 @@ fn exact(bytes: &[u8], id: &Identity, intent: Intent, preserve: bool, progress: 
                 return Ok(out);
             }
             Ok(_) => {}
-            Err(err) => return decide_failure(bytes, id, intent, err).map(|o| metadata_off_note(o, preserve)),
+            Err(OptError::Corrupt(m)) => return decide_failure(bytes, id, intent, OptError::Corrupt(m)),
+            // Metadata could not be removed safely: the verified exact result
+            // (or the original) still stands, with its metadata and the reason.
+            Err(err) => {
+                let why = format!("Metadata preservation is off, but optional metadata was not removed: {err}.");
+                return match optimized {
+                    Some(e) => Ok(with_note(exact_output(bytes, id, intent, e), why)),
+                    None => decide_failure(bytes, id, intent, OptError::NoGain).map(|o| with_note(o, why)),
+                };
+            }
         }
     }
     match optimized {
@@ -290,129 +302,142 @@ fn metadata_off_note(mut o: Output, preserve: bool) -> Output {
     o
 }
 
-/// Before any automatic re-encode (Auto with a size cap), make sure the
-/// container holds nothing that would be silently lost. Corrupt input is an
-/// error; unsupported or non-transferable content retains the original.
-fn container_gate(bytes: &[u8], id: &Identity, s: &Settings, resizing: bool) -> Result<Option<Output>> {
+/// Outcome of the container check before an automatic re-encode.
+enum Gate {
+    /// The result would be a different kind of image (an animation would
+    /// become a still), or the WebP has no still image: retain the original.
+    Retain(Box<Output>),
+    /// Proceed. Lists the content a re-encode cannot carry and drops (appended
+    /// data, unrecognized or signed segments, auxiliary images, metadata
+    /// blocks); reported on the result, never silently.
+    Proceed(Vec<String>),
+}
+
+fn push_unique(v: &mut Vec<String>, k: String) { if !v.contains(&k) { v.push(k); } }
+
+/// Before any automatic re-encode (Auto with a size cap, or guarded JPEG
+/// re-encoding), find what the re-encode cannot carry. Choosing a profile that
+/// re-encodes is the permission to drop it; it is listed on the result. Only
+/// animation retains the original. Corrupt input is an error.
+fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Gate> {
     let intent = Intent::OptimizeAdaptive;
-    let keep = |code: &str, msg: String, lim: Vec<String>| Ok(Some(retained(bytes, id, intent, code, msg, lim)));
-    let structural = |e: OptError| -> Result<Option<Output>> {
-        match e {
-            OptError::Corrupt(m) => Err(format!("Invalid or damaged image ({m}). Original retained; nothing was written.")),
-            other => keep("unsupported_structure", format!("Auto will not re-encode this file because content would be lost ({}).", other), vec![other.to_string()]),
-        }
-    };
+    let keep = |code: &str, msg: String, lim: Vec<String>| Ok(Gate::Retain(Box::new(retained(bytes, id, intent, code, msg, lim))));
+    let corrupt = |m: String| -> Result<Gate> { Err(format!("Invalid or damaged image ({m}). Original retained; nothing was written.")) };
+    let mut dropped: Vec<String> = Vec::new();
     match id.format {
         SourceFormat::Jpeg => {
             // Every APPn/COM segment in the file, including any between the
-            // scans of a progressive JPEG.
-            let segments = match jpeg::container_check(bytes).and_then(|(v, t)| jpeg::appended(t).map(|()| v)) { Ok(v) => v, Err(e) => return structural(e) };
+            // scans of a progressive JPEG, and the bytes after EOI.
+            let (segments, trailer) = match jpeg::container_check(bytes) { Ok(v) => v, Err(e) => return corrupt(e.to_string()) };
             let aux = crate::gainmap::jpeg_aux(bytes);
-            if aux.gain_map || aux.multi_picture {
-                return keep("auxiliary_images", "this JPEG carries a gain map or auxiliary images that Auto will not discard. Choose explicit JPEG output to convert the primary image with the documented limitations.".into(), vec!["Gain-map / multi-picture JPEG".into()]);
-            }
-            if jpeg::header_metadata(bytes).is_none() {
-                return keep("metadata_unreadable", "its embedded metadata could not be inspected, so Auto cannot tell what a re-encode would drop.".into(), vec![]);
-            }
-            let mut dropped: Vec<String> = Vec::new();
+            if aux.direction() == Some(crate::gainmap::Direction::Hdr) { push_unique(&mut dropped, "HDR gain map (the base image, stored as the HDR rendition, is kept; its SDR appearance may differ)".into()); }
+            else if aux.gain_map || aux.iso_gain_map { push_unique(&mut dropped, "HDR gain map (the SDR image is kept)".into()); }
+            if aux.multi_picture && !aux.gain_map { push_unique(&mut dropped, "multi-picture (MPF) auxiliary images".into()); }
             for (m, payload, after_scan) in segments {
                 match jpeg::classify(m, payload) {
-                    // Unrecognized or signature-bearing segments block regardless of the metadata setting.
-                    Err(reason) => return keep("unsupported_structure", format!("Auto will not re-encode this file ({reason})."), vec![reason]),
-                    // Segments after the first scan are never carried by the encoder.
-                    Ok(kind) if after_scan => { let k = format!("{kind} after the first scan"); if !dropped.contains(&k) { dropped.push(k); } }
-                    Ok(kind) if !policy::TRANSFERABLE_JPEG_METADATA.contains(&kind) && !dropped.iter().any(|d| d == kind) => dropped.push(kind.to_string()),
+                    // Carried by the encoder only before the first scan.
+                    Ok(kind) if after_scan => push_unique(&mut dropped, format!("{kind} after the first scan")),
+                    Ok(kind) if !policy::TRANSFERABLE_JPEG_METADATA.contains(&kind) => push_unique(&mut dropped, kind.to_string()),
                     Ok(_) => {}
+                    Err(_) if m == 0xeb => push_unique(&mut dropped, "content credentials / JUMBF (APP11); their signatures would not match a re-encoded image".into()),
+                    Err(_) if m == 0xe2 => {} // MPF / ISO gain map: reported from `aux` above
+                    Err(_) => push_unique(&mut dropped, format!("unrecognized APP{} segment", m.wrapping_sub(0xe0))),
                 }
             }
-            if let Some(j) = jfif(bytes) {
-                if j.units == 0 && j.x != j.y { return keep("metadata_not_transferable", "the JFIF header declares non-square pixels, which a re-encode cannot keep faithfully.".into(), vec!["non-square JFIF pixel aspect".into()]); }
-                if j.units != 0 && j.x != j.y { return keep("metadata_not_transferable", "the JFIF header declares different horizontal and vertical densities, which a re-encode cannot keep faithfully.".into(), vec!["anisotropic JFIF density".into()]); }
-            }
-            if s.preserve_metadata && orientation_of(bytes) > 1 && photo::jpeg_xmp(bytes).is_some() {
-                return keep("metadata_not_transferable", "re-encoding rotates the pixels upright, and the XMP packet (which may repeat orientation and dimensions) cannot be updated, so it would be dropped. Turn off metadata preservation to allow it.".into(), vec!["XMP with EXIF orientation".into()]);
-            }
-            if resizing && s.preserve_metadata && photo::jpeg_xmp(bytes).is_some_and(|x| exif::xmp_has_geometry(&x)) {
-                return keep("metadata_not_transferable", "its XMP describes image dimensions or resolution, which Medafold cannot update for a resized image. Turn off metadata preservation to allow it.".into(), vec!["XMP geometry".into()]);
-            }
-            if s.preserve_metadata && !dropped.is_empty() {
-                return keep("metadata_not_transferable", format!("re-encoding the JPEG would drop embedded metadata ({}). Turn off metadata preservation to allow it, or choose explicit JPEG output.", dropped.join(", ")), dropped);
+            if !trailer.is_empty() && !jpeg::is_padding(trailer) {
+                let xmp = photo::jpeg_xmp(bytes);
+                push_unique(&mut dropped, match jpeg::classify_trailer(trailer, xmp.as_deref()) {
+                    Ok(kind) => format!("{kind} ({} bytes)", trailer.len()),
+                    Err(_) => format!("{} bytes of data after the JPEG end-of-image marker", trailer.len()),
+                });
             }
         }
         SourceFormat::Png => {
-            let parsed = match png::chunks::parse(bytes) { Ok(p) => p, Err(e) => return structural(e) };
-            // Conservative allowlist: only chunks the re-encode carries,
-            // updates, or (with preservation off) may drop.
-            let mut dropped: Vec<String> = Vec::new();
-            for c in &parsed.chunks {
-                let k = c.name();
-                let data = &bytes[c.data.0..c.data.1];
-                let blocks = match &c.kind {
-                    b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"tRNS" | b"iCCP" | b"sRGB" | b"gAMA" | b"cHRM" => false,
-                    b"eXIf" => false, // carried while preservation is on; dropped on request
-                    // Physical density is rescaled; non-square pixels cannot be resized faithfully.
-                    b"pHYs" => data.len() != 9 || data[0..4] != data[4..8],
-                    b"tEXt" | b"zTXt" | b"iTXt" | b"tIME" => s.preserve_metadata,
-                    _ => true, // sBIT, bKGD, sCAL, pCAL, oFFs, hIST, sPLT, HDR and unknown chunks
-                };
-                if blocks && !dropped.contains(&k) { dropped.push(k); }
+            let (chunks, trailing) = match png_chunks(bytes) { Ok(v) => v, Err(e) => return corrupt(e.to_string()) };
+            for (k, (a, b)) in &chunks {
+                let data = &bytes[*a..*b];
+                let name = String::from_utf8_lossy(k).into_owned();
+                match k {
+                    b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"tRNS" | b"iCCP" | b"sRGB" | b"gAMA" | b"cHRM" | b"eXIf" => {}
+                    b"acTL" | b"fcTL" | b"fdAT" => return keep("animated", "this is an animated PNG; a re-encode would keep only its first frame.".into(), vec!["animated PNG (APNG)".into()]),
+                    // Physical density and pixel aspect are carried (`carry_density`).
+                    b"pHYs" if data.len() == 9 => {}
+                    // Text/time are optional metadata: listed only while preservation is on.
+                    b"tEXt" | b"zTXt" | b"iTXt" | b"tIME" => if s.preserve_metadata { push_unique(&mut dropped, name) },
+                    // sBIT, bKGD, sCAL, pCAL, oFFs, hIST, sPLT, cICP, dSIG and
+                    // application chunks are not carried by the encoder.
+                    _ => push_unique(&mut dropped, name),
+                }
             }
-            if !dropped.is_empty() {
-                return keep("metadata_not_transferable", format!("resizing would re-encode the PNG and lose information in chunks it cannot carry or update ({}). Choose an explicit output format to convert it anyway.", dropped.join(", ")), dropped);
-            }
+            if trailing > 0 { push_unique(&mut dropped, format!("{trailing} bytes of data after the PNG IEND chunk")); }
         }
         SourceFormat::WebP => {
-            let chunks = match webp_chunks(bytes) { Ok(c) => c, Err(e) => return structural(e) };
-            // Conservative allowlist: image data, alpha, ICC and EXIF are
-            // carried by the re-encode; XMP only when it may be dropped.
-            // Animation and unknown (application) chunks retain the original.
-            let mut dropped: Vec<String> = Vec::new();
+            let (chunks, trailing) = match webp_chunks(bytes) {
+                Ok(c) => c,
+                Err(OptError::Corrupt(m)) => return corrupt(m),
+                Err(e) => return keep("unsupported_structure", format!("Auto cannot re-encode this WebP ({e})."), vec![e.to_string()]),
+            };
             for (k, _) in &chunks {
-                let blocks = match k {
-                    b"VP8 " | b"VP8L" | b"VP8X" | b"ALPH" | b"ICCP" | b"EXIF" => false,
-                    b"XMP " => s.preserve_metadata,
-                    _ => true,
-                };
                 let name = String::from_utf8_lossy(k).trim_end().to_string();
-                if blocks && !dropped.contains(&name) { dropped.push(name); }
+                match k {
+                    // Carried by the re-encode.
+                    b"VP8 " | b"VP8L" | b"VP8X" | b"ALPH" | b"ICCP" | b"EXIF" => {}
+                    b"ANIM" | b"ANMF" => return keep("animated", "this is an animated WebP; a re-encode would keep only one frame.".into(), vec!["animated WebP".into()]),
+                    b"XMP " => if s.preserve_metadata { push_unique(&mut dropped, name) },
+                    _ => push_unique(&mut dropped, name),
+                }
             }
-            if !dropped.is_empty() {
-                return keep("metadata_not_transferable", format!("resizing would re-encode the WebP and lose chunks it cannot carry ({}). Choose an explicit output format to convert it anyway.", dropped.join(", ")), dropped);
-            }
+            if trailing > 0 { push_unique(&mut dropped, format!("{trailing} bytes of data after the WebP container")); }
         }
         _ => {}
     }
-    // EXIF that will be carried must be updatable for the new geometry
-    // (dimensions, resolutions, subject coordinates); otherwise retain.
-    if s.preserve_metadata {
-        if let Some(tiff) = source_exif(bytes) {
-            let t = orientation_of(bytes);
-            let (uw, uh) = if (5..=8).contains(&t) { (id.height, id.width) } else { (id.width, id.height) };
-            let (ow, oh) = crate::dimensions(uw, uh, s.photo_max_edge);
-            if let Err(e) = exif::check(&tiff, &exif::Geometry { stored_w: id.width, stored_h: id.height, transform: Some(t), out_w: ow, out_h: oh }) {
-                return keep("metadata_not_transferable", format!("its EXIF dimension/resolution fields could not be updated for the re-encoded image ({e}); Auto does not write contradictory measurement metadata. Turn off metadata preservation to allow it."), vec!["EXIF geometry".into()]);
-            }
-        }
-    }
-    Ok(None)
+    Ok(Gate::Proceed(dropped))
 }
 
-/// EXIF (TIFF stream, without the `Exif\0\0` prefix) as the existing decoder exposes it.
-fn source_exif(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut d = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
-    let mut v = d.exif_metadata().ok().flatten()?;
-    if v.starts_with(b"Exif\0\0") { v.drain(..6); }
-    Some(v)
+/// Report what the re-encode dropped on the delivered result.
+fn note_dropped(out: &mut Output, dropped: &[String], preserve: bool) {
+    if dropped.is_empty() { return; }
+    let why = if preserve { "Metadata preservation is on, but a re-encode cannot carry" } else { "A re-encode cannot carry" };
+    out.info.notes.push(format!("{why} the following, so it is not in the new file (the original is unchanged; keep it if you need them): {}.", dropped.join("; ")));
+    if let Some(a) = out.info.photo_audit.as_mut() {
+        for d in dropped { a.limitations.push(format!("Dropped by re-encode: {d}")); }
+    }
+}
+
+/// Chunk types with payload ranges, and the number of bytes after the container.
+type Chunks = (Vec<([u8; 4], (usize, usize))>, usize);
+
+/// Lenient PNG chunk walk for the re-encode gate: lengths and CRCs must be
+/// valid up to IEND (otherwise `Corrupt`); chunk semantics are left to the
+/// caller. Returns the chunk types with payload ranges, and the number of
+/// bytes after IEND.
+fn png_chunks(b: &[u8]) -> std::result::Result<Chunks, OptError> {
+    let bad = |m: &str| OptError::Corrupt(format!("PNG: {m}"));
+    if b.get(..8) != Some(&png::chunks::SIGNATURE[..]) { return Err(bad("missing signature")); }
+    let mut p = 8usize;
+    let mut out = Vec::new();
+    loop {
+        let h = b.get(p..p + 8).ok_or_else(|| bad("missing IEND"))?;
+        let n = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize;
+        let k: [u8; 4] = [h[4], h[5], h[6], h[7]];
+        if !k.iter().all(u8::is_ascii_alphabetic) { return Err(bad("invalid chunk type")); }
+        let end = (p + 8).checked_add(n).and_then(|e| e.checked_add(4)).filter(|&e| e <= b.len()).ok_or_else(|| bad("truncated chunk"))?;
+        let data = &b[p + 8..end - 4];
+        if png::chunks::crc32(&[&k, data]) != u32::from_be_bytes([b[end - 4], b[end - 3], b[end - 2], b[end - 1]]) { return Err(bad("chunk CRC mismatch")); }
+        out.push((k, (p + 8, end - 4)));
+        p = end;
+        if &k == b"IEND" { return Ok((out, b.len() - p)); }
+    }
 }
 
 /// Strict RIFF/WebP chunk walk: every chunk must fit, odd sizes are padded,
 /// and the container must end exactly at the declared size. Returns the
-/// chunk FourCCs and payload ranges.
-fn webp_chunks(b: &[u8]) -> std::result::Result<Vec<([u8; 4], (usize, usize))>, OptError> {
+/// chunk FourCCs and payload ranges, and the number of bytes after the
+/// container.
+fn webp_chunks(b: &[u8]) -> std::result::Result<Chunks, OptError> {
     if b.len() < 12 || &b[..4] != b"RIFF" || &b[8..12] != b"WEBP" { return Err(OptError::Corrupt("WebP: missing RIFF/WEBP header".into())); }
     let declared = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize + 8;
     if declared > b.len() { return Err(OptError::Corrupt("WebP: truncated RIFF container".into())); }
-    if declared < b.len() { return Err(OptError::Unsupported("data follows the WebP RIFF container".into())); }
     let mut p = 12usize;
     let mut out = Vec::new();
     while p < declared {
@@ -425,7 +450,7 @@ fn webp_chunks(b: &[u8]) -> std::result::Result<Vec<([u8; 4], (usize, usize))>, 
     }
     if p != declared { return Err(OptError::Corrupt("WebP: chunk padding extends past the container".into())); }
     if !out.iter().any(|(k, _)| k == b"VP8 " || k == b"VP8L") { return Err(OptError::Unsupported("WebP without a still-image bitstream".into())); }
-    Ok(out)
+    Ok((out, b.len() - declared))
 }
 
 struct Jfif { units: u8, x: u16, y: u16 }
@@ -436,14 +461,19 @@ fn jfif(b: &[u8]) -> Option<Jfif> {
 }
 fn scale_density(d: u32, ratio: f64) -> u32 { ((f64::from(d) * ratio).round() as u32).max(1) }
 
-/// Carry physical density through a resize: the density scales with the
-/// pixel count per edge, so the physical size stays the same.
+/// Carry physical density and pixel aspect through a resize: densities scale
+/// with the pixel count per edge, so the physical size stays the same, and
+/// the axes swap when pixels were rotated by 90°.
 fn carry_density(src: &[u8], format: SourceFormat, out: &mut Output, ratio: f64) -> Option<String> {
+    let swap = (5..=8).contains(&orientation_of(src));
     match format {
         SourceFormat::Jpeg => {
             let j = jfif(src)?;
-            if j.units == 0 { return None; }
-            let d = scale_density(u32::from(j.x), ratio).min(65535) as u16;
+            if j.units == 0 && j.x == j.y { return None; }
+            let (mut x, mut y) = (u32::from(j.x), u32::from(j.y));
+            if swap { std::mem::swap(&mut x, &mut y); }
+            let (nx, ny) = if j.units == 0 { (x, y) } else { (scale_density(x, ratio), scale_density(y, ratio)) };
+            let (nx, ny) = (nx.min(65535) as u16, ny.min(65535) as u16);
             // Find the encoder's JFIF APP0 by walking real segment boundaries.
             let b = &mut out.bytes;
             let mut p = 2usize;
@@ -451,29 +481,32 @@ fn carry_density(src: &[u8], format: SourceFormat, out: &mut Output, ratio: f64)
                 let len = usize::from(u16::from_be_bytes([b[p + 2], b[p + 3]]));
                 if b[p + 1] == 0xe0 && len >= 16 && b.get(p + 4..p + 9) == Some(b"JFIF\0") {
                     b[p + 11] = j.units;
-                    b[p + 12..p + 14].copy_from_slice(&d.to_be_bytes());
-                    b[p + 14..p + 16].copy_from_slice(&d.to_be_bytes());
-                    return Some(format!("JFIF density rescaled {} → {} per {} so the physical size is unchanged.", j.x, d, if j.units == 1 { "inch" } else { "cm" }));
+                    b[p + 12..p + 14].copy_from_slice(&nx.to_be_bytes());
+                    b[p + 14..p + 16].copy_from_slice(&ny.to_be_bytes());
+                    return Some(if j.units == 0 { format!("JFIF pixel aspect {nx}:{ny} carried.") }
+                        else { format!("JFIF density rescaled {}×{} → {nx}×{ny} per {} so the physical size is unchanged.", j.x, j.y, if j.units == 1 { "inch" } else { "cm" }) });
                 }
                 p += 2 + len;
             }
             None
         }
         SourceFormat::Png => {
-            let parsed = png::chunks::parse(src).ok()?;
-            let c = parsed.chunks.iter().find(|c| &c.kind == b"pHYs")?;
-            let p = &src[c.data.0..c.data.1];
+            let (chunks, _) = png_chunks(src).ok()?;
+            let (_, (a, b)) = chunks.into_iter().find(|(k, _)| k == b"pHYs")?;
+            let p = &src[a..b];
+            if p.len() != 9 { return None; }
             let unit = p[8];
-            let x = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+            let (mut x, mut y) = (u32::from_be_bytes([p[0], p[1], p[2], p[3]]), u32::from_be_bytes([p[4], p[5], p[6], p[7]]));
+            if swap { std::mem::swap(&mut x, &mut y); }
+            let (nx, ny) = if unit == 1 { (scale_density(x, ratio), scale_density(y, ratio)) } else { (x, y) };
             let mut data = p.to_vec();
-            let v = if unit == 1 { scale_density(x, ratio) } else { x };
-            data[0..4].copy_from_slice(&v.to_be_bytes());
-            data[4..8].copy_from_slice(&v.to_be_bytes());
+            data[0..4].copy_from_slice(&nx.to_be_bytes());
+            data[4..8].copy_from_slice(&ny.to_be_bytes());
             // Insert right after IHDR (8-byte signature + 25-byte IHDR chunk).
             let mut chunk = Vec::new();
             png::chunks::write_chunk(&mut chunk, b"pHYs", &data);
             out.bytes.splice(33..33, chunk);
-            Some(if unit == 1 { format!("pHYs density rescaled {x} → {v} pixels per metre.") } else { "pHYs pixel aspect ratio carried.".into() })
+            Some(if unit == 1 { format!("pHYs density rescaled {x}×{y} → {nx}×{ny} pixels per metre.") } else { "pHYs pixel aspect ratio carried.".into() })
         }
         _ => None,
     }
@@ -518,10 +551,13 @@ fn reencode(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
             f64::from(id.width) * f64::from(id.height) / 1e6, estimate >> 20, budget::REENCODE_LIMIT >> 20)));
     }
     progress("Checking container before re-encoding");
-    if let Some(r) = container_gate(bytes, id, s, false)? {
-        let why = r.info.notes.first().map(|n| n.trim_start_matches("Original retained: ").to_string()).unwrap_or_default();
-        return Ok(with_note(base, format!("Guarded re-encode not attempted: {why}")));
-    }
+    let mut dropped = match container_gate(bytes, id, s)? {
+        Gate::Retain(r) => {
+            let why = r.info.notes.first().map(|n| n.trim_start_matches("Original retained: ").to_string()).unwrap_or_default();
+            return Ok(with_note(base, format!("Guarded re-encode not attempted: {why}")));
+        }
+        Gate::Proceed(d) => d,
+    };
     let plan = photo::Plan { target: "jpg", orient: true, intent: intent.code() };
     let mut out = match photo::transform(bytes, ext, s, &plan, progress, None) {
         Ok(o) if o.info.skipped => {
@@ -533,7 +569,7 @@ fn reencode(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
     };
     if let Some(n) = carry_density(bytes, id.format, &mut out, 1.0) { out.info.notes.push(n); }
     if jfif(bytes).is_some_and(|j| j.units != 0) && !out.info.notes.iter().any(|n| n.starts_with("JFIF density")) {
-        return Ok(with_note(base, "Guarded re-encode not used: the JFIF physical density could not be carried.".into()));
+        push_unique(&mut dropped, "JFIF physical density".into());
     }
     let q = out.info.photo_audit.as_ref().and_then(|a| a.actual_jpeg_quality).unwrap_or(0);
     let gain = 1.0 - out.bytes.len() as f64 / base_len as f64;
@@ -554,6 +590,7 @@ fn reencode(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
         }
         a.limitations.push("Lossy re-encode of a JPEG at its own size: decoded pixels differ from the original within the recorded guards.".into());
     }
+    note_dropped(&mut out, &dropped, s.preserve_metadata);
     Ok(out)
 }
 
@@ -573,7 +610,7 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
         _ => return exact(bytes, id, intent, s.preserve_metadata, progress),
     };
     progress("Checking container before resizing");
-    if let Some(r) = container_gate(bytes, id, s, true)? { return Ok(r); }
+    let mut dropped = match container_gate(bytes, id, s)? { Gate::Retain(r) => return Ok(*r), Gate::Proceed(d) => d };
     // Pixels are physically rotated to upright, so orientation never depends
     // on metadata that may be omitted.
     let plan = photo::Plan { target, orient: true, intent: intent.code() };
@@ -587,7 +624,7 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
     let ratio = f64::from(out.info.width.max(out.info.height)) / f64::from(id.width.max(id.height));
     if let Some(n) = carry_density(bytes, id.format, &mut out, ratio) { out.info.notes.push(n); }
     if id.format == SourceFormat::Jpeg && jfif(bytes).is_some_and(|j| j.units != 0) && !out.info.notes.iter().any(|n| n.starts_with("JFIF density")) {
-        return Ok(retained(bytes, id, intent, "metadata_not_transferable", "the JFIF physical density could not be carried into the resized file.".into(), vec!["JFIF density".into()]));
+        push_unique(&mut dropped, "JFIF physical density".into());
     }
     if out.bytes.len() >= bytes.len() {
         let mut r = retained(bytes, id, intent, "no_size_benefit",
@@ -598,6 +635,7 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
         if let Some(q) = q { r.info.notes.push(format!("The smallest resized candidate that passed the quality guards needed JPEG quality {q}; see the trials.")); }
         return Ok(keep_attempt(r, out.info.photo_audit.take(), "not_smaller_than_source", "original", bytes.len() as u64, None));
     }
+    note_dropped(&mut out, &dropped, s.preserve_metadata);
     Ok(out)
 }
 
