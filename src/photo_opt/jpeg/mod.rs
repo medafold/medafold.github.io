@@ -409,7 +409,8 @@ pub(crate) fn classify(marker: u8, payload: &[u8]) -> Result<&'static str, Strin
 /// payload, found after the first scan), including segments between the
 /// scans of progressive JPEGs, and the bytes after EOI (empty when the file
 /// ends there). Callers that would drop or orphan those bytes (re-encode,
-/// metadata removal) must refuse anything but padding: see `appended`.
+/// metadata removal) must refuse or report anything but padding: see
+/// `appended` and the re-encode gate (`container_gate`).
 pub(crate) type Container<'a> = (Vec<(u8, &'a [u8], bool)>, &'a [u8]);
 pub(crate) fn container_check(b: &[u8]) -> Result<Container<'_>, OptError> {
     if b.get(..2) != Some(&[0xff, 0xd8][..]) { return Err(bad("missing SOI")); }
@@ -499,7 +500,7 @@ pub(crate) fn check_exact_metadata(b: &[u8], p: &Parsed) -> Result<Vec<String>, 
     Ok(kinds)
 }
 
-fn is_padding(t: &[u8]) -> bool { t.iter().all(|&x| x == 0) || t.iter().all(|&x| x == 0xff) }
+pub(crate) fn is_padding(t: &[u8]) -> bool { t.iter().all(|&x| x == 0) || t.iter().all(|&x| x == 0xff) }
 
 /// Samsung trailer: data blocks followed by an `SEFH` directory and an
 /// 8-byte tail (directory length, little-endian, then `SEFT`). Each entry
