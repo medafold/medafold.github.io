@@ -86,7 +86,8 @@ fn png_nonstandard_color(bytes: &[u8]) -> bool {
 /// `target` is the resolved output format; `orient` normalizes EXIF orientation
 /// physically (explicit conversions) or keeps it as metadata (format-preserving Auto).
 /// `drop_aux`: the caller (Auto re-encode) has already listed multi-picture
-/// auxiliary images as dropped, so they need no separate approximation permission.
+/// auxiliary images and gain maps (including an HDR-base one) as dropped, so
+/// they need no separate approximation permission.
 pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,drop_aux:bool)->Result<Source>{
     let is_heic=matches!(ext,"heic"|"heif"|"hif");
     if is_heic {
@@ -137,7 +138,7 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
     if icc.as_deref().is_some_and(icc_hdr) {return Err("PQ/HLG HDR ICC profile requires a tone mapper. Original retained.".into());}
     if format==image::ImageFormat::Jpeg {
         let aux=jpeg_aux(bytes);
-        if aux.direction()==Some(Direction::Hdr) && !s.allow_color_loss {
+        if aux.direction()==Some(Direction::Hdr) && !s.allow_color_loss && !drop_aux {
             return Err("JPEG explicitly declares an HDR-base gain map. Its SDR reconstruction is not available for this color encoding. Original retained; enable color approximation only if the base rendering is acceptable.".into());
         }
         if aux.multi_picture && !aux.gain_map && !s.allow_color_loss && !drop_aux {

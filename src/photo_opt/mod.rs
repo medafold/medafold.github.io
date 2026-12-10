@@ -9,8 +9,7 @@
 //!   through the guarded quality search) after a container check, and kept
 //!   only if smaller. Content the re-encode cannot carry (appended data,
 //!   auxiliary images, unrecognized segments, metadata blocks) is dropped and
-//!   listed on the result; only changes to the image itself (animation,
-//!   non-square pixels, HDR base) retain the original. Images within the cap
+//!   listed on the result; only animation retains the original. Images within the cap
 //!   get the exact treatment; with
 //!   `jpeg_reencode` a JPEG may then also be re-encoded at its own size through
 //!   the guarded search, which replaces the exact result (or the original)
@@ -305,8 +304,8 @@ fn metadata_off_note(mut o: Output, preserve: bool) -> Output {
 
 /// Outcome of the container check before an automatic re-encode.
 enum Gate {
-    /// The re-encoded image itself would differ in a way the user did not ask
-    /// for (animation, non-square pixels, HDR base): retain the original.
+    /// The result would be a different kind of image (an animation would
+    /// become a still), or the WebP has no still image: retain the original.
     Retain(Box<Output>),
     /// Proceed. Lists the content a re-encode cannot carry and drops (appended
     /// data, unrecognized or signed segments, auxiliary images, metadata
@@ -319,8 +318,7 @@ fn push_unique(v: &mut Vec<String>, k: String) { if !v.contains(&k) { v.push(k);
 /// Before any automatic re-encode (Auto with a size cap, or guarded JPEG
 /// re-encoding), find what the re-encode cannot carry. Choosing a profile that
 /// re-encodes is the permission to drop it; it is listed on the result. Only
-/// content whose loss would change how the image itself looks retains the
-/// original. Corrupt input is an error.
+/// animation retains the original. Corrupt input is an error.
 fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Gate> {
     let intent = Intent::OptimizeAdaptive;
     let keep = |code: &str, msg: String, lim: Vec<String>| Ok(Gate::Retain(Box::new(retained(bytes, id, intent, code, msg, lim))));
@@ -332,10 +330,8 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Gate> {
             // scans of a progressive JPEG, and the bytes after EOI.
             let (segments, trailer) = match jpeg::container_check(bytes) { Ok(v) => v, Err(e) => return corrupt(e.to_string()) };
             let aux = crate::gainmap::jpeg_aux(bytes);
-            if aux.direction() == Some(crate::gainmap::Direction::Hdr) && !s.allow_color_loss {
-                return keep("hdr_base_gain_map", "this JPEG stores its HDR rendition as the base image; a re-encode would keep only that base, which looks different without the gain map. Enable color approximation to allow it, or keep the original.".into(), vec!["HDR-base gain-map JPEG".into()]);
-            }
-            if aux.gain_map || aux.iso_gain_map { push_unique(&mut dropped, "HDR gain map (the SDR image is kept)".into()); }
+            if aux.direction() == Some(crate::gainmap::Direction::Hdr) { push_unique(&mut dropped, "HDR gain map (the base image, stored as the HDR rendition, is kept; its SDR appearance may differ)".into()); }
+            else if aux.gain_map || aux.iso_gain_map { push_unique(&mut dropped, "HDR gain map (the SDR image is kept)".into()); }
             if aux.multi_picture && !aux.gain_map { push_unique(&mut dropped, "multi-picture (MPF) auxiliary images".into()); }
             for (m, payload, after_scan) in segments {
                 match jpeg::classify(m, payload) {
@@ -355,10 +351,6 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Gate> {
                     Err(_) => format!("{} bytes of data after the JPEG end-of-image marker", trailer.len()),
                 });
             }
-            if let Some(j) = jfif(bytes) {
-                if j.units == 0 && j.x != j.y { return keep("non_square_pixels", "the JFIF header declares non-square pixels; a re-encode writes square pixels, so the image would display with a different aspect ratio.".into(), vec!["non-square JFIF pixel aspect".into()]); }
-                if j.units != 0 && j.x != j.y { return keep("non_square_pixels", "the JFIF header declares different horizontal and vertical densities (non-square pixels); a re-encode writes square pixels, so the image would display with a different aspect ratio.".into(), vec!["anisotropic JFIF density".into()]); }
-            }
         }
         SourceFormat::Png => {
             let (chunks, trailing) = match png_chunks(bytes) { Ok(v) => v, Err(e) => return corrupt(e.to_string()) };
@@ -368,12 +360,10 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Gate> {
                 match k {
                     b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"tRNS" | b"iCCP" | b"sRGB" | b"gAMA" | b"cHRM" | b"eXIf" => {}
                     b"acTL" | b"fcTL" | b"fdAT" => return keep("animated", "this is an animated PNG; a re-encode would keep only its first frame.".into(), vec!["animated PNG (APNG)".into()]),
-                    // Physical density is rescaled; non-square pixels cannot be.
-                    b"pHYs" if data.len() == 9 && data[0..4] == data[4..8] => {}
-                    b"pHYs" => return keep("non_square_pixels", "its pHYs chunk declares non-square pixels; a re-encode writes square pixels, so the image would display with a different aspect ratio.".into(), vec!["non-square pHYs".into()]),
+                    // Physical density and pixel aspect are carried (`carry_density`).
+                    b"pHYs" if data.len() == 9 => {}
                     // Text/time are optional metadata: listed only while preservation is on.
                     b"tEXt" | b"zTXt" | b"iTXt" | b"tIME" => if s.preserve_metadata { push_unique(&mut dropped, name) },
-                    _ if k[0].is_ascii_uppercase() => return keep("unsupported_structure", format!("it contains the unknown critical chunk {name}, which a decoder cannot interpret, so the re-encoded image could differ."), vec![name]),
                     // sBIT, bKGD, sCAL, pCAL, oFFs, hIST, sPLT, cICP, dSIG and
                     // application chunks are not carried by the encoder.
                     _ => push_unique(&mut dropped, name),
@@ -471,14 +461,19 @@ fn jfif(b: &[u8]) -> Option<Jfif> {
 }
 fn scale_density(d: u32, ratio: f64) -> u32 { ((f64::from(d) * ratio).round() as u32).max(1) }
 
-/// Carry physical density through a resize: the density scales with the
-/// pixel count per edge, so the physical size stays the same.
+/// Carry physical density and pixel aspect through a resize: densities scale
+/// with the pixel count per edge, so the physical size stays the same, and
+/// the axes swap when pixels were rotated by 90°.
 fn carry_density(src: &[u8], format: SourceFormat, out: &mut Output, ratio: f64) -> Option<String> {
+    let swap = (5..=8).contains(&orientation_of(src));
     match format {
         SourceFormat::Jpeg => {
             let j = jfif(src)?;
-            if j.units == 0 { return None; }
-            let d = scale_density(u32::from(j.x), ratio).min(65535) as u16;
+            if j.units == 0 && j.x == j.y { return None; }
+            let (mut x, mut y) = (u32::from(j.x), u32::from(j.y));
+            if swap { std::mem::swap(&mut x, &mut y); }
+            let (nx, ny) = if j.units == 0 { (x, y) } else { (scale_density(x, ratio), scale_density(y, ratio)) };
+            let (nx, ny) = (nx.min(65535) as u16, ny.min(65535) as u16);
             // Find the encoder's JFIF APP0 by walking real segment boundaries.
             let b = &mut out.bytes;
             let mut p = 2usize;
@@ -486,9 +481,10 @@ fn carry_density(src: &[u8], format: SourceFormat, out: &mut Output, ratio: f64)
                 let len = usize::from(u16::from_be_bytes([b[p + 2], b[p + 3]]));
                 if b[p + 1] == 0xe0 && len >= 16 && b.get(p + 4..p + 9) == Some(b"JFIF\0") {
                     b[p + 11] = j.units;
-                    b[p + 12..p + 14].copy_from_slice(&d.to_be_bytes());
-                    b[p + 14..p + 16].copy_from_slice(&d.to_be_bytes());
-                    return Some(format!("JFIF density rescaled {} → {} per {} so the physical size is unchanged.", j.x, d, if j.units == 1 { "inch" } else { "cm" }));
+                    b[p + 12..p + 14].copy_from_slice(&nx.to_be_bytes());
+                    b[p + 14..p + 16].copy_from_slice(&ny.to_be_bytes());
+                    return Some(if j.units == 0 { format!("JFIF pixel aspect {nx}:{ny} carried.") }
+                        else { format!("JFIF density rescaled {}×{} → {nx}×{ny} per {} so the physical size is unchanged.", j.x, j.y, if j.units == 1 { "inch" } else { "cm" }) });
                 }
                 p += 2 + len;
             }
@@ -500,16 +496,17 @@ fn carry_density(src: &[u8], format: SourceFormat, out: &mut Output, ratio: f64)
             let p = &src[a..b];
             if p.len() != 9 { return None; }
             let unit = p[8];
-            let x = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+            let (mut x, mut y) = (u32::from_be_bytes([p[0], p[1], p[2], p[3]]), u32::from_be_bytes([p[4], p[5], p[6], p[7]]));
+            if swap { std::mem::swap(&mut x, &mut y); }
+            let (nx, ny) = if unit == 1 { (scale_density(x, ratio), scale_density(y, ratio)) } else { (x, y) };
             let mut data = p.to_vec();
-            let v = if unit == 1 { scale_density(x, ratio) } else { x };
-            data[0..4].copy_from_slice(&v.to_be_bytes());
-            data[4..8].copy_from_slice(&v.to_be_bytes());
+            data[0..4].copy_from_slice(&nx.to_be_bytes());
+            data[4..8].copy_from_slice(&ny.to_be_bytes());
             // Insert right after IHDR (8-byte signature + 25-byte IHDR chunk).
             let mut chunk = Vec::new();
             png::chunks::write_chunk(&mut chunk, b"pHYs", &data);
             out.bytes.splice(33..33, chunk);
-            Some(if unit == 1 { format!("pHYs density rescaled {x} → {v} pixels per metre.") } else { "pHYs pixel aspect ratio carried.".into() })
+            Some(if unit == 1 { format!("pHYs density rescaled {x}×{y} → {nx}×{ny} pixels per metre.") } else { "pHYs pixel aspect ratio carried.".into() })
         }
         _ => None,
     }

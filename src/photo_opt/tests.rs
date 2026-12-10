@@ -120,11 +120,15 @@ fn j04_j07_unsupported_jpeg_features_are_retained() {
     let app9 = insert_after_soi(&src, &segment(0xe9, b"vendor"));
     let mut trailer = src.clone();
     trailer.extend_from_slice(b"\0\0\0\x18ftypmp42");
-    // Detail (exact, original size) never drops anything: retained.
-    for b in [&mpf, &iso, &app9, &trailer] {
+    // Detail keeps every segment and trailer byte for byte around the
+    // optimized scan. A malformed MPF index cannot be updated: retained.
+    for b in [&iso, &app9, &trailer] {
         let o = convert_native(b, "x.jpg", &auto()).unwrap();
-        assert!(o.info.skipped && o.bytes.is_empty(), "{:?}", o.info.notes);
+        if !o.info.skipped { jpeg::verify_coefficients(b, &o.bytes).unwrap(); }
+        assert!(o.info.skipped || audit(&o).quality_kind == "exact_coefficients");
     }
+    let o = convert_native(&mpf, "x.jpg", &auto()).unwrap();
+    assert!(o.info.skipped && o.bytes.is_empty(), "{:?}", o.info.notes);
     // A resize re-encodes: the content it cannot carry is dropped and listed.
     for b in [&mpf, &iso] {
         let o = convert_native(b, "x.jpg", &Settings { photo_max_edge: 32, ..auto() }).unwrap();
@@ -275,13 +279,57 @@ fn exact_route_carries_position_independent_data_after_eoi() {
     let o = convert_native(&[insert_after_soi(&jpeg(600, 300, 95), &xmp), video.clone()].concat(), "t.jpg", &s).unwrap();
     assert!(!o.info.skipped && crate::photo::jpeg_xmp(&o.bytes).is_none(), "{:?}", o.info.notes);
     assert!(audit(&o).limitations.iter().any(|l| l.contains("motion-photo video")), "{:?}", audit(&o).limitations);
-    // Unrecognized trailers and MPF (which addresses appended images by
-    // absolute offset) are still refused, each with its own reason.
-    let o = convert_native(&[base.clone(), b"appended".to_vec()].concat(), "t.jpg", &auto()).unwrap();
-    assert!(o.info.skipped && o.info.notes[0].contains("unrecognized data after the JPEG end-of-image marker"), "{:?}", o.info.notes);
+    // Unrecognized trailers are kept right after the image.
+    let src = [base.clone(), b"appended".to_vec()].concat();
+    let o = convert_native(&src, "t.jpg", &auto()).unwrap();
+    assert!(!o.info.skipped && o.bytes.ends_with(b"appended"), "{:?}", o.info.notes);
+    // MPF without a readable index cannot be updated: retained, with the reason.
     let mpf = [insert_after_soi(&base, &segment(0xe2, b"MPF\0MM\0*\0\0\0\x08\0\0")), base.clone()].concat();
     let o = convert_native(&mpf, "t.jpg", &auto()).unwrap();
     assert!(o.info.skipped && o.info.notes[0].contains("MPF"), "{:?}", o.info.notes);
+}
+
+/// A multi-picture JPEG as cameras and Ultra HDR phones write it: an APP2
+/// MPF index (little-endian here) whose entries give the primary image's size
+/// and the appended image's offset from the MPF TIFF header.
+fn with_mpf(primary: &[u8], aux: &[u8]) -> Vec<u8> {
+    let mut t = b"II*\0\x08\0\0\0".to_vec();
+    t.extend_from_slice(&3u16.to_le_bytes());
+    for (tag, typ, count, val) in [(0xb000u16, 7u16, 4u32, u32::from_le_bytes(*b"0100")), (0xb001, 4, 1, 2), (0xb002, 7, 32, 50)] {
+        t.extend_from_slice(&tag.to_le_bytes()); t.extend_from_slice(&typ.to_le_bytes());
+        t.extend_from_slice(&count.to_le_bytes()); t.extend_from_slice(&val.to_le_bytes());
+    }
+    t.extend_from_slice(&[0; 4]);
+    assert_eq!(t.len(), 50);
+    let seg_len = 2 + 2 + 4 + t.len() + 32;
+    let total = primary.len() + seg_len;
+    for (attr, size, off) in [(0x2003_0000u32, total as u32, 0u32), (0, aux.len() as u32, (total - 10) as u32)] {
+        t.extend_from_slice(&attr.to_le_bytes()); t.extend_from_slice(&size.to_le_bytes());
+        t.extend_from_slice(&off.to_le_bytes()); t.extend_from_slice(&[0; 4]);
+    }
+    let seg = segment(0xe2, &[b"MPF\0".as_slice(), &t].concat());
+    assert_eq!(seg.len(), seg_len);
+    [insert_after_soi(primary, &seg), aux.to_vec()].concat()
+}
+
+#[test]
+fn exact_route_updates_mpf_offsets_for_multi_picture_jpegs() {
+    let aux = jpeg(64, 48, 80);
+    let src = with_mpf(&jpeg(200, 150, 92), &aux);
+    assert!(crate::gainmap::jpeg_aux(&src).multi_picture);
+    let o = convert_native(&src, "m.jpg", &auto()).unwrap();
+    assert!(!o.info.skipped, "{:?}", o.info.notes);
+    assert_eq!(audit(&o).quality_kind, "exact_coefficients");
+    assert!(o.bytes.len() < src.len() && o.bytes.ends_with(&aux));
+    jpeg::verify_coefficients(&src, &o.bytes).unwrap();
+    // Read the rewritten entries back: primary size and aux offset match the new layout.
+    let at = o.bytes.windows(4).position(|w| w == b"MPF\0").unwrap();
+    let e = at + 4 + 50;
+    let rd = |p: usize| u32::from_le_bytes(o.bytes[p..p + 4].try_into().unwrap()) as usize;
+    let primary = o.bytes.len() - aux.len();
+    assert_eq!(rd(e + 4), primary);
+    assert_eq!(at + 4 + rd(e + 16 + 8), primary, "aux offset points at the appended image");
+    assert_eq!(rd(e + 16 + 4), aux.len());
 }
 
 #[test]
@@ -440,8 +488,11 @@ fn auto_resize_png_uses_a_conservative_chunk_allowlist() {
             let o = convert_native(&p, "c.png", &Settings { photo_max_edge: 256, preserve_metadata: preserve, ..auto() }).unwrap();
             let name = String::from_utf8_lossy(k).into_owned();
             if k == b"pHYs" {
-                // Non-square pixels would change the displayed aspect ratio.
-                assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "non_square_pixels"));
+                // Non-square pixels: both axes rescaled and carried.
+                assert!(!o.info.skipped);
+                let (c, _) = png_chunks(&o.bytes).unwrap();
+                let (_, (a, b)) = c.into_iter().find(|(k, _)| k == b"pHYs").expect("pHYs carried");
+                assert_eq!(&o.bytes[a..b], &[0, 0, 5, 5, 0, 0, 2, 131, 1], "3012×1506 px/m scaled by 256/600 → 1285×643");
             } else {
                 assert!(!o.info.skipped, "{name}");
                 assert!(audit(&o).limitations.iter().any(|l| l == &format!("Dropped by re-encode: {name}")), "{:?}", audit(&o).limitations);
@@ -466,9 +517,12 @@ fn auto_resize_jpeg_keeps_physical_density_and_refuses_lossy_metadata_cases() {
     assert!(!o.info.skipped);
     let f = jfif(&o.bytes).unwrap();
     assert_eq!((f.units, f.x, f.y), (1, 128, 128));
-    for (u, x, y) in [(0u8, 1u16, 2u16), (1, 300, 200)] {
+    // Non-square pixel aspect and anisotropic density are carried per axis.
+    for (u, x, y, ex, ey) in [(0u8, 1u16, 2u16, 1u16, 2u16), (1, 300, 200, 128, 85)] {
         let o = convert_native(&with_jfif_density(jpeg(600, 300, 95), u, x, y), "n.jpg", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
-        assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "non_square_pixels"));
+        assert!(!o.info.skipped, "{:?}", o.info.notes);
+        let f = jfif(&o.bytes).unwrap();
+        assert_eq!((f.units, f.x, f.y), (u, ex, ey));
     }
     // XMP cannot be updated when pixels are rotated upright: omitted with a note.
     let j = insert_after_soi(&insert_after_soi(&jpeg(600, 300, 95), &segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x/>")), &segment(0xe1, &exif_orientation6()));
@@ -768,11 +822,11 @@ fn guarded_reencode_respects_the_container_gate_and_other_formats() {
     let o = convert_native(&motion, "m.jpg", &balanced()).unwrap();
     assert_eq!(audit(&o).reason_code, "guarded_reencode_smaller");
     assert!(audit(&o).limitations.iter().any(|l| l.contains("after the JPEG end-of-image marker")), "{:?}", audit(&o).limitations);
-    // Non-square pixels still keep the exact result, with the reason.
+    // Non-square pixels are carried, not a reason to skip.
     let n = with_jfif_density(jpeg(320, 200, 97), 0, 1, 2);
     let o = convert_native(&n, "n.jpg", &balanced()).unwrap();
-    assert_ne!(audit(&o).quality_kind, "perceptual_checked");
-    assert!(o.info.notes.iter().any(|n| n.starts_with("Guarded re-encode not attempted") && n.contains("non-square")), "{:?}", o.info.notes);
+    assert_eq!(audit(&o).reason_code, "guarded_reencode_smaller");
+    assert_eq!(jfif(&o.bytes).map(|f| (f.x, f.y)), Some((1, 2)));
     // PNG within the limit stays exact (no lossy path for PNG).
     let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(200, 120, photo(200, 120)).unwrap());
     let p = png_bytes(&im, CompressionType::Fast, FilterType::NoFilter);
@@ -852,4 +906,15 @@ fn adaptive_starting_estimates_below_the_policy_floor_start_at_the_floor() {
     assert!(r.trials.iter().all(|t| t.quality >= 40), "{:?}", r.trials);
     assert_eq!(r.trials[0].quality, 40);
     assert!(o.info.notes.iter().any(|n| n.contains("below the medafold-guard-2-compact search floor")) || audit(&o).reason_code != "guarded_reencode_smaller", "{:?}", o.info.notes);
+}
+
+#[test]
+fn auto_resize_keeps_animation_and_reports_undecodable_png() {
+    // An unknown critical chunk makes the PNG undecodable (per the spec): an error, never a silent retain.
+    let p = png_with(600, 300, &[(b"ZZZZ", b"vendor".to_vec())]);
+    assert!(convert_native(&p, "c.png", &Settings { photo_max_edge: 256, ..auto() }).err().is_some_and(|e| e.contains("critical chunk")));
+    // Re-encoding an animation would turn it into a still image: retained.
+    let a = png_with(600, 300, &[(b"acTL", vec![0, 0, 0, 1, 0, 0, 0, 0])]);
+    let o = convert_native(&a, "a.png", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
+    assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "animated"));
 }
