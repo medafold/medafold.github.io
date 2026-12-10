@@ -15,7 +15,7 @@ fn main() {
         .unwrap_or_else(|| vec![30, 40, 50, 55, 60, 65, 70, 75, 80, 85, 88, 90, 92, 94, 96, 98, 100]);
     let manifest = std::fs::read_to_string(&a[1]).unwrap();
     let mut out = std::fs::File::create(&a[2]).unwrap();
-    let keys = ["psnr", "ssimMean", "worstTileSsim", "tileSsimP1", "p99Error", "maxError", "worstTileRmse", "tileRmseP99", "edgeError", "worstTileEdgeError", "tileEdgeErrorP99", "smoothRmse", "smoothRmseP99", "smoothBlocking"];
+    let keys = ["psnr", "ssimMean", "worstTileSsim", "tileSsimP1", "p99Error", "maxError", "worstTileRmse", "tileRmseP99", "edgeError", "worstTileEdgeError", "tileEdgeErrorP99", "smoothRmse", "smoothRmseP99", "smoothBlocking", "detailLoss", "darkDetailLoss"];
     writeln!(out, "id,category,width,height,quality,bytes,bpp,{},strict,balanced,compact", keys.join(",")).unwrap();
     for line in manifest.lines().skip(1) {
         let f: Vec<&str> = line.splitn(3, ',').collect();
