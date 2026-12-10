@@ -19,19 +19,23 @@
 //! matters is the size after Huffman optimization, which the encoder output
 //! does not bound.
 //!
-//! The existing pure-Rust pixel encoder (`image::codecs::jpeg::JpegEncoder`)
-//! is used as a compatibility primitive. Each candidate is decoded by the
-//! independent decoder and must pass every guard against the prepared
-//! reference. Every passing candidate then goes through the in-house entropy
+//! Candidates come from the in-house baseline encoder (`jpeg::encoder`),
+//! which writes 4:2:0 or 4:4:4 chroma. Colour images try 4:2:0 first at each
+//! quality, and 4:4:4 at the same quality only when 4:2:0 fails a guard; at
+//! or below the highest quality where 4:2:0 failed, only 4:4:4 is tried (the
+//! same monotonicity assumption as the planner's, so it can cost size, never
+//! fidelity). Grey images are written as one-component JPEG. Each candidate
+//! is decoded by the independent decoder and must pass every guard against
+//! the prepared reference. Every passing candidate then goes through the in-house entropy
 //! optimizer, which changes Huffman coding alone and verifies every DCT
 //! coefficient against the candidate, so the decoded pixels that passed the
 //! guards are exactly the pixels written; candidates are ranked by that final
 //! size. Work depends only on settings and image size, never on elapsed time.
 use super::{budget, jpeg, quality};
-use crate::photo::{encode, Source};
+use crate::photo::{encode_jpeg, Source};
 use crate::{QualityTrial, SearchReport, Settings};
-use image::codecs::png::CompressionType;
 use image::GenericImageView;
+use jpeg::encoder::Sampling;
 
 /// No candidate was accepted. `report` holds every trial when the search ran.
 pub(crate) struct SearchError { pub message: String, pub report: Option<Box<SearchReport>> }
@@ -47,6 +51,8 @@ pub(crate) struct SearchOutcome {
     pub entropy_optimized: bool,
     pub policy_version: &'static str,
     pub mode: Mode,
+    /// Chroma sampling of the accepted candidate (`None` for grey output).
+    pub sampling: Option<Sampling>,
     pub report: SearchReport,
 }
 
@@ -122,7 +128,7 @@ pub(crate) fn drive<T, E>(plan: &Plan, mut eval: impl FnMut(u8) -> Result<Evalua
     Ok((tried, best))
 }
 
-struct Candidate { bytes: Vec<u8>, metrics: quality::Metrics, entropy_optimized: bool }
+struct Candidate { bytes: Vec<u8>, metrics: quality::Metrics, entropy_optimized: bool, sampling: Option<Sampling> }
 
 pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut(&str)) -> Result<SearchOutcome, SearchError> {
     let im = &src.image;
@@ -144,38 +150,54 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
     let plan = Plan::new(mode, s.jpeg_quality, fidelity, budget::adaptive_trials(w, h));
     let mut trials: Vec<QualityTrial> = Vec::new();
     let mut last_failure = String::new();
+    let a = quality::Image { width: w as usize, height: h as usize, channels, data: &reference };
+    // Highest quality whose 4:2:0 candidate failed a guard.
+    let mut fail420: Option<u8> = None;
     let result = drive(&plan, |q| -> Result<Evaluated<Candidate>, String> {
-        progress(&format!("Encoding JPG · quality {q}"));
-        let bytes = encode(im, "jpg", q, src, s, CompressionType::Default)?;
-        progress(&format!("Decoding JPEG candidate · quality {q}"));
-        let decoded = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-        if decoded.dimensions() != (w, h) { return Err("Decoded JPEG candidate has unexpected dimensions.".into()); }
-        // Moves the buffer when the decoder already produced this layout.
-        let cand = if color { decoded.into_rgb8().into_raw() } else { decoded.into_luma8().into_raw() };
-        progress(&format!("Comparing pixels · quality {q}"));
-        let a = quality::Image { width: w as usize, height: h as usize, channels, data: &reference };
-        let b = quality::Image { width: w as usize, height: h as usize, channels, data: &cand };
-        let metrics = quality::evaluate(&a, &b)?;
-        drop(cand);
-        let verdict = quality::check(&metrics, &thresholds);
-        let encoder_bytes = bytes.len() as u64;
-        let (bytes, entropy_optimized) = if verdict.is_ok() {
-            // The size that is delivered decides: optimize every passing candidate.
-            progress(&format!("Optimizing Huffman coding · quality {q}"));
-            match jpeg::optimize(&bytes) { Ok(o) if o.bytes.len() < bytes.len() => (o.bytes, true), _ => (bytes, false) }
-        } else { (bytes, false) };
-        let final_bytes = bytes.len() as u64;
-        trials.push(QualityTrial { quality: q, bytes: final_bytes, encoder_bytes, passed: verdict.is_ok(), psnr: metrics.psnr, ssim: metrics.ssim_mean,
-            detail: verdict.clone().err().unwrap_or_else(|| "all guards passed".into()) });
-        if let Err(e) = &verdict { last_failure = format!("{e} at JPEG quality {q}"); }
-        Ok(Evaluated { passed: verdict.is_ok(), final_bytes, value: Candidate { bytes, metrics, entropy_optimized } })
+        let samplings: &[Option<Sampling>] = if !color { &[None] }
+            else if fail420.is_some_and(|f| q <= f) { &[Some(Sampling::S444)] }
+            else { &[Some(Sampling::S420), Some(Sampling::S444)] };
+        let mut last = None;
+        for &sampling in samplings {
+            let tag = sampling.map_or(String::new(), |x| format!(" {}", x.code()));
+            progress(&format!("Encoding JPG · quality {q}{tag}"));
+            let bytes = encode_jpeg(&reference, w, h, channels, q, sampling.unwrap_or(Sampling::S444), src, s)?;
+            progress(&format!("Decoding JPEG candidate · quality {q}{tag}"));
+            let decoded = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+            if decoded.dimensions() != (w, h) { return Err("Decoded JPEG candidate has unexpected dimensions.".into()); }
+            // Moves the buffer when the decoder already produced this layout.
+            let cand = if color { decoded.into_rgb8().into_raw() } else { decoded.into_luma8().into_raw() };
+            progress(&format!("Comparing pixels · quality {q}{tag}"));
+            let b = quality::Image { width: w as usize, height: h as usize, channels, data: &cand };
+            let metrics = quality::evaluate(&a, &b)?;
+            drop(cand);
+            let verdict = quality::check(&metrics, &thresholds);
+            let encoder_bytes = bytes.len() as u64;
+            let (bytes, entropy_optimized) = if verdict.is_ok() {
+                // The size that is delivered decides: optimize every passing candidate.
+                progress(&format!("Optimizing Huffman coding · quality {q}{tag}"));
+                match jpeg::optimize(&bytes) { Ok(o) if o.bytes.len() < bytes.len() => (o.bytes, true), _ => (bytes, false) }
+            } else { (bytes, false) };
+            let final_bytes = bytes.len() as u64;
+            trials.push(QualityTrial { quality: q, bytes: final_bytes, encoder_bytes, passed: verdict.is_ok(), psnr: metrics.psnr, ssim: metrics.ssim_mean,
+                detail: verdict.clone().err().unwrap_or_else(|| "all guards passed".into()), sampling: Some(sampling.map_or("grayscale", Sampling::code).into()) });
+            let passed = verdict.is_ok();
+            if let Err(e) = &verdict {
+                last_failure = format!("{e} at JPEG quality {q}{tag}");
+                if sampling == Some(Sampling::S420) { fail420 = fail420.max(Some(q)); }
+            }
+            last = Some(Evaluated { passed, final_bytes, value: Candidate { bytes, metrics, entropy_optimized, sampling } });
+            // A pass ends this quality: 4:4:4 at the same quality is larger.
+            if passed { break; }
+        }
+        Ok(last.expect("at least one sampling per quality"))
     })?;
     let (_, best) = result;
     let mut report = SearchReport {
         policy_version: fidelity.policy_version().into(), jpeg_search: mode.code().into(),
         selected_quality: s.jpeg_quality, start_quality: plan.start, quality_floor: plan.floor,
         requested_min_psnr: s.min_psnr, thresholds, trials: trials.clone(),
-        best_quality: None, best_bytes: None, best_metrics: None, outcome: "no_candidate_passed".into(),
+        best_quality: None, best_bytes: None, best_metrics: None, best_sampling: None, outcome: "no_candidate_passed".into(),
         baseline_bytes: None, baseline: None, required_saving_pct: None,
     };
     match best {
@@ -184,7 +206,8 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
             report.best_bytes = Some(e.final_bytes);
             report.best_metrics = Some(e.value.metrics.clone());
             report.outcome = "accepted".into();
-            Ok(SearchOutcome { bytes: e.value.bytes, quality: q, metrics: e.value.metrics, thresholds, trials, entropy_optimized: e.value.entropy_optimized, policy_version: fidelity.policy_version(), mode, report })
+            report.best_sampling = e.value.sampling.map(|x| x.code().into());
+            Ok(SearchOutcome { bytes: e.value.bytes, quality: q, metrics: e.value.metrics, thresholds, trials, entropy_optimized: e.value.entropy_optimized, policy_version: fidelity.policy_version(), mode, sampling: e.value.sampling, report })
         }
         None => Err(SearchError { message: format!("Quality guard: {last_failure}; no tried JPEG quality passed every fidelity check. Original retained."), report: Some(Box::new(report)) }),
     }
