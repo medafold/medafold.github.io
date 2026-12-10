@@ -485,7 +485,7 @@ fn with_note(mut o: Output, note: String) -> Output { o.info.notes.push(note); o
 /// Moves the record of a lossy attempt whose result was not delivered onto
 /// the delivered result's audit: every trial, the thresholds, the best
 /// passing candidate, and why it lost (`outcome`) against what (`baseline`).
-fn keep_attempt(mut kept: Output, attempt: Option<PhotoAudit>, outcome: &str, baseline: &str, baseline_bytes: u64) -> Output {
+fn keep_attempt(mut kept: Output, attempt: Option<PhotoAudit>, outcome: &str, baseline: &str, baseline_bytes: u64, required_saving_pct: Option<f64>) -> Output {
     let Some(from) = attempt else { return kept };
     if let Some(to) = kept.info.photo_audit.as_mut() {
         to.trials = from.trials;
@@ -493,6 +493,7 @@ fn keep_attempt(mut kept: Output, attempt: Option<PhotoAudit>, outcome: &str, ba
             r.outcome = outcome.into();
             r.baseline = Some(baseline.into());
             r.baseline_bytes = Some(baseline_bytes);
+            r.required_saving_pct = required_saving_pct;
             to.search = Some(r);
         }
     }
@@ -525,7 +526,7 @@ fn reencode(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
     let mut out = match photo::transform(bytes, ext, s, &plan, progress, None) {
         Ok(o) if o.info.skipped => {
             let b = with_note(base, format!("Guarded re-encode not used: {}", o.info.notes.join(" ")));
-            return Ok(keep_attempt(b, o.info.photo_audit, "no_candidate_passed", base_name, base_len as u64));
+            return Ok(keep_attempt(b, o.info.photo_audit, "no_candidate_passed", base_name, base_len as u64, Some(policy::MIN_LOSSY_GAIN * 100.0)));
         }
         Ok(o) => o,
         Err(e) => return Ok(with_note(base, format!("Guarded re-encode not used: {e}"))),
@@ -541,11 +542,16 @@ fn reencode(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
         let b = with_note(base, format!("Guarded re-encode at JPEG quality {q} passed every fidelity guard but {effect} than the {base_name} ({} vs {} bytes); at least {:.0} % smaller is required to accept generation loss, so the {base_name} is kept.",
             out.bytes.len(), base_len, policy::MIN_LOSSY_GAIN * 100.0));
         // Keep the evidence of what was tried.
-        return Ok(keep_attempt(b, out.info.photo_audit.take(), "below_minimum_gain", base_name, base_len as u64));
+        return Ok(keep_attempt(b, out.info.photo_audit.take(), "below_minimum_gain", base_name, base_len as u64, Some(policy::MIN_LOSSY_GAIN * 100.0)));
     }
     out.info.notes.push(format!("Guarded re-encode at the original size: {:.1} % smaller than the {base_name}. This is JPEG generation loss within the selected fidelity guards; choose Detail (no re-encoding) for lossless optimization only.", gain * 100.0));
     if let Some(a) = out.info.photo_audit.as_mut() {
         a.reason_code = "guarded_reencode_smaller".into();
+        if let Some(r) = a.search.as_mut() {
+            r.baseline = Some(base_name.into());
+            r.baseline_bytes = Some(base_len as u64);
+            r.required_saving_pct = Some(policy::MIN_LOSSY_GAIN * 100.0);
+        }
         a.limitations.push("Lossy re-encode of a JPEG at its own size: decoded pixels differ from the original within the recorded guards.".into());
     }
     Ok(out)
@@ -576,7 +582,7 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
         // No resized candidate passed every quality guard.
         let r = retained(bytes, id, intent, "quality_guards_failed",
             format!("no resized JPEG candidate passed every quality guard ({}).", out.info.notes.join(" ")), vec![]);
-        return Ok(keep_attempt(r, out.info.photo_audit.take(), "no_candidate_passed", "original", bytes.len() as u64));
+        return Ok(keep_attempt(r, out.info.photo_audit.take(), "no_candidate_passed", "original", bytes.len() as u64, None));
     }
     let ratio = f64::from(out.info.width.max(out.info.height)) / f64::from(id.width.max(id.height));
     if let Some(n) = carry_density(bytes, id.format, &mut out, ratio) { out.info.notes.push(n); }
@@ -590,7 +596,7 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
         // Keep the evidence: which qualities were tried and why the accepted one was needed.
         let q = out.info.photo_audit.as_ref().and_then(|a| a.actual_jpeg_quality);
         if let Some(q) = q { r.info.notes.push(format!("The smallest resized candidate that passed the quality guards needed JPEG quality {q}; see the trials.")); }
-        return Ok(keep_attempt(r, out.info.photo_audit.take(), "not_smaller_than_source", "original", bytes.len() as u64));
+        return Ok(keep_attempt(r, out.info.photo_audit.take(), "not_smaller_than_source", "original", bytes.len() as u64, None));
     }
     Ok(out)
 }
@@ -608,7 +614,7 @@ fn compatibility(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, intent: I
     if out.info.skipped {
         let r = retained(bytes, id, intent, "quality_guards_failed",
             format!("no JPEG candidate of the {} conversion passed every quality guard ({}).", id.format.name(), out.info.notes.join(" ")), vec![]);
-        return Ok(keep_attempt(r, out.info.photo_audit.take(), "no_candidate_passed", "original", bytes.len() as u64));
+        return Ok(keep_attempt(r, out.info.photo_audit.take(), "no_candidate_passed", "original", bytes.len() as u64, None));
     }
     let to = if out.info.extension == "png" { "lossless PNG" } else { "JPEG" };
     out.info.notes.insert(0, format!("Auto converts {} to {to} for compatibility; there is no format-preserving {} optimizer. Keep the original if you need the {} file itself.", id.format.name(), id.format.name(), id.format.name()));

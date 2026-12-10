@@ -449,7 +449,7 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
             audit.metrics=Some(r.metrics);
             if r.quality!=s.jpeg_quality {src.notes.push(match r.mode {
                 search::Mode::Floor=>format!("JPEG quality raised to {} (selected minimum {}) because a fidelity guard failed below it; all guards passed on the final decoded file.",r.quality,s.jpeg_quality),
-                search::Mode::Adaptive=>format!("Adaptive search selected JPEG quality {} (starting estimate {}): the smallest tried candidate that passed every {} guard on the final decoded file.",r.quality,s.jpeg_quality,r.policy_version),
+                search::Mode::Adaptive=>format!("Adaptive search selected JPEG quality {} (starting estimate {}): the smallest tested candidate that passed every {} guard on the final decoded file.",r.quality,s.jpeg_quality,r.policy_version),
             });}
             (r.bytes,psnr)
         }

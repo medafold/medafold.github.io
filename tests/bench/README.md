@@ -242,7 +242,10 @@ the earlier coarse-ladder table.)
   still loss. Grain finer than the guard's sensitivity, and detail inside texture, rely on the guard-2
   checks. And Balanced and Small **resize** to 2560 / 1920 px before encoding, while every guard compares with
   the resized reference: a 1 px feature in a larger photo is attenuated by the resize itself, which no
-  JPEG guard can see. Use Detail (lossless) for evidence.
+  JPEG guard can see. Always retain the original files as authoritative engineering evidence. Detail
+  provides lossless optimization for supported JPEG and PNG files (every DCT coefficient or sample is
+  kept). HEIC compatibility conversions in Auto, Detail included, are lossy JPEG conversions and may
+  introduce generation loss.
 
 ## Results of PR #2 (the `deployment` baseline above)
 

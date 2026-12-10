@@ -32,3 +32,7 @@
 .media img { dynamic-range-limit: standard; }
 
 #file-info ul.trials{margin:0;padding-left:1.1em;font-size:.92em;overflow-wrap:anywhere}
+.label-note{font-weight:400;color:var(--muted)}
+#file-info details{margin-top:10px}#file-info details summary{cursor:pointer;font-size:12px;font-weight:600}
+.comparison{grid-template-rows:minmax(0,1fr);grid-auto-rows:auto}
+.result-notice{grid-column:1/-1;margin:0;padding:7px 11px;font-size:11px;line-height:1.4;color:#5b4a1f;background:#f6efd9;border-top:1px solid #e3d6ad;max-height:6.5em;overflow:auto}
