@@ -359,7 +359,7 @@ pub(crate) fn convert_with_progress(bytes:&[u8],ext:&str,s:&Settings,progress:&m
 pub(crate) struct Plan<'a> { pub target:&'a str, pub orient:bool, pub intent:&'static str }
 /// Compact one-line account of quality trials for notes and errors.
 pub(crate) fn trial_summary(trials:&[crate::QualityTrial])->String{
-    trials.iter().map(|t|format!("q{} {} B{} {}",t.quality,t.bytes,t.psnr.map(|p|format!(" {p:.1} dB")).unwrap_or_default(),if t.passed{"passed".to_string()}else{format!("failed ({})",t.detail)})).collect::<Vec<_>>().join("; ")
+    trials.iter().map(|t|format!("q{}{} {} B{} {}",t.quality,t.sampling.as_deref().filter(|x|*x!="grayscale").map(|x|format!(" {x}")).unwrap_or_default(),t.bytes,t.psnr.map(|p|format!(" {p:.1} dB")).unwrap_or_default(),if t.passed{"passed".to_string()}else{format!("failed ({})",t.detail)})).collect::<Vec<_>>().join("; ")
 }
 pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mut dyn FnMut(&str),reference:Option<&mut dyn FnMut(&[u8])>)->Result<Output>{
     use crate::photo_opt::{search, policy};

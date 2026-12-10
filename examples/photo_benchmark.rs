@@ -13,7 +13,7 @@ use image::GenericImageView;
 use medafold::{convert_native, Settings};
 use std::{env, fs, io::Write, process::Command, time::Instant};
 
-const COLUMNS: &str = "id,category,source_sha256,source_format,source_dimensions,bit_depth,source_bytes,original_or_prepared_reference,settings,intent,engine_revision,method,decision,reason_code,output_format,output_dimensions,emitted_bytes,output_sha256,effective_retained_bytes,savings_pct,exact_native_samples,exact_coefficients,alpha_equal,metadata_status,actual_jpeg_quality,jpeg_sampling,jpeg_content,psnr_db,ssim_mean,worst_tile_ssim,p99_rgb_error,worst_tile_rmse,max_rgb_error,edge_error,gradient_error,trial_count,elapsed_ms,elapsed_min_ms,peak_memory_bytes,independent_decode_ok,notes,platform,build_profile";
+const COLUMNS: &str = "id,category,source_sha256,source_format,source_dimensions,bit_depth,source_bytes,original_or_prepared_reference,settings,intent,engine_revision,method,decision,reason_code,output_format,output_dimensions,emitted_bytes,output_sha256,effective_retained_bytes,savings_pct,exact_native_samples,exact_coefficients,alpha_equal,metadata_status,actual_jpeg_quality,jpeg_sampling,psnr_db,ssim_mean,worst_tile_ssim,p99_rgb_error,worst_tile_rmse,max_rgb_error,edge_error,gradient_error,trial_count,elapsed_ms,elapsed_min_ms,peak_memory_bytes,independent_decode_ok,notes,platform,build_profile";
 
 fn settings(profile: &str) -> Settings {
     let d = Settings::default();
@@ -113,7 +113,7 @@ fn one(id: &str, category: &str, path: &str, profile: &str) {
             let effective = if info.skipped { src.len() } else { out.bytes.len() };
             for (k, v) in [("source_format", g("sourceFormat")), ("bit_depth", g("nativeBitDepth")), ("intent", g("intent")),
                 ("method", g("method")), ("decision", g("decision")), ("reason_code", g("reasonCode")), ("metadata_status", g("metadataStatus")),
-                ("actual_jpeg_quality", g("actualJpegQuality")), ("jpeg_sampling", g("jpegSampling")), ("jpeg_content", g("jpegContent")), ("psnr_db", gm("psnr")), ("ssim_mean", gm("ssimMean")),
+                ("actual_jpeg_quality", g("actualJpegQuality")), ("jpeg_sampling", g("jpegSampling")), ("psnr_db", gm("psnr")), ("ssim_mean", gm("ssimMean")),
                 ("worst_tile_ssim", gm("worstTileSsim")), ("p99_rgb_error", gm("p99Error")), ("worst_tile_rmse", gm("worstTileRmse")),
                 ("max_rgb_error", gm("maxError")), ("edge_error", gm("edgeError")), ("gradient_error", gm("smoothRmse")),
                 ("trial_count", audit.get("trials").and_then(|t| t.as_array()).map(|t| t.len().into()).unwrap_or(0.into()))] { r.insert(k.into(), v); }
