@@ -25,7 +25,11 @@ pub(crate) fn jpeg(b: &[u8], orientation: u8) -> Result<Stripped, OptError> {
     // Metadata can also sit after the first scan (between progressive scans or
     // before EOI). It is never silently left in a file reported as reduced:
     // such files are refused, and the caller retains the untouched original.
-    for (m, payload, after_scan) in jpeg::container_check(b)? {
+    let (segments, trailer) = jpeg::container_check(b)?;
+    // Data after EOI (a Samsung trailer, a motion-photo video located through
+    // the XMP that is removed here) is neither removed nor kept consistent.
+    jpeg::appended(trailer)?;
+    for (m, payload, after_scan) in segments {
         if after_scan && !matches!(jpeg::classify(m, payload), Ok("JFIF" | "ICC" | "Adobe")) {
             return Err(OptError::Unsupported(format!("optional metadata (APP{}/COM) found after the first scan cannot be removed safely", m.wrapping_sub(0xe0))));
         }

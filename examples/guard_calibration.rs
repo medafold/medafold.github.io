@@ -6,8 +6,7 @@
 //! 8-bit RGB, encoded with the production JPEG encoder at every listed quality
 //! and chroma sampling (default 444 and 420), decoded independently and
 //! compared. One CSV row per image, sampling and quality with every fidelity
-//! metric and each policy's verdict (without a PSNR limit), plus the search's
-//! content class for the image (`photo` or `graphic`, and the flat-pair share).
+//! metric and each policy's verdict (without a PSNR limit).
 use std::io::Write;
 
 fn main() {
@@ -19,18 +18,17 @@ fn main() {
     let manifest = std::fs::read_to_string(&a[1]).unwrap();
     let mut out = std::fs::File::create(&a[2]).unwrap();
     let keys = ["psnr", "ssimMean", "worstTileSsim", "tileSsimP1", "p99Error", "maxError", "worstTileRmse", "tileRmseP99", "edgeError", "worstTileEdgeError", "tileEdgeErrorP99", "smoothRmse", "smoothRmseP99", "smoothBlocking"];
-    writeln!(out, "id,category,content,flat_permille,width,height,sampling,quality,bytes,bpp,{},strict,balanced,compact", keys.join(",")).unwrap();
+    writeln!(out, "id,category,width,height,sampling,quality,bytes,bpp,{},strict,balanced,compact", keys.join(",")).unwrap();
     for line in manifest.lines().skip(1) {
         let f: Vec<&str> = line.splitn(3, ',').collect();
         let im = image::open(f[2]).unwrap().to_rgb8();
         let (w, h) = im.dimensions();
-        let (class, flat) = medafold::calibration_content(im.as_raw(), w, h);
         for sampling in &samplings { for &q in &qs {
             let (bytes, json, verdicts) = medafold::calibration_jpeg_metrics(im.as_raw(), w, h, q, sampling).unwrap();
             let m: serde_json::Value = serde_json::from_str(&json).unwrap();
             let vals: Vec<String> = keys.iter().map(|k| match &m[*k] { serde_json::Value::Null => String::new(), v => v.to_string() }).collect();
             let v: Vec<String> = verdicts.iter().map(|(_, v)| format!("\"{}\"", v.replace('"', "'"))).collect();
-            writeln!(out, "{},{},{class},{flat},{w},{h},{sampling},{q},{bytes},{:.4},{},{}", f[0], f[1], bytes as f64 * 8.0 / f64::from(w * h), vals.join(","), v.join(",")).unwrap();
+            writeln!(out, "{},{},{w},{h},{sampling},{q},{bytes},{:.4},{},{}", f[0], f[1], bytes as f64 * 8.0 / f64::from(w * h), vals.join(","), v.join(",")).unwrap();
         } }
         eprintln!("{}", f[0]);
     }

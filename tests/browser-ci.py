@@ -46,6 +46,13 @@ with sync_playwright() as p:
         assert page.locator('.pane.output').is_visible()
         page.locator('button[data-tab=file]').click()
         assert page.locator('#file-info').get_by_text('Embedded metadata').is_visible()
+        # JPEG search diagnostics are collapsed by default and stay open across re-renders.
+        details = page.locator('#search-details')
+        expect(details).not_to_have_attribute('open', '')
+        assert not page.locator('#search-details dl').is_visible()
+        details.locator('summary').click()
+        expect(details).to_contain_text('Quality trials')
+        assert page.locator('#search-details dl').is_visible()
         page.locator('button[data-tab=quality]').click()
         with page.expect_download() as download:
             page.locator('#start').click()
@@ -55,6 +62,7 @@ with sync_playwright() as p:
         assert hashlib.sha256(data).hexdigest() == before, 'Preview and saved output must be bit-identical'
         assert download.value.suggested_filename.startswith('fixture_fold_')
         expect(page.locator('#start')).to_be_disabled(timeout=60000)
+        expect(page.locator('#search-details')).to_have_attribute('open', '')
         return data
     jpeg = compress()
     # A version-only ISO marker must not be mistaken for an HDR-base declaration.
@@ -85,11 +93,11 @@ with sync_playwright() as p:
     ap.goto(url)
     ap.locator('#engine.ready').wait_for(timeout=60000)
     expect(ap.locator('#photoFormat option[value=auto]')).to_have_text('Auto · preserve format')
-    expect(ap.locator('#profile-hint')).to_have_text('Full resolution; lossless optimization in Auto. JPEGs are never re-encoded.')
+    expect(ap.locator('#profile-hint')).to_have_text('Full resolution. Lossless in Auto where supported; HEIC/TIFF are converted, and HEIC to JPEG is lossy. JPEGs are not re-encoded.')
     ap.locator('button[data-profile=balanced]').click()
     assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr','photoFidelity','jpegSearch')] == ['85','2560','35','balanced','adaptive'], 'Balanced preset values'
     assert ap.locator('#jpegReencode').is_checked()
-    expect(ap.locator('#jpegRole')).to_have_text('starting estimate')
+    expect(ap.locator('#jpegRole')).to_have_text('starting point')
     expect(ap.locator('#profile-hint')).to_contain_text('2560 px')
     ap.locator('button[data-profile=compact]').click()
     assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr','photoFidelity','jpegSearch')] == ['75','1920','30','compact','adaptive']
@@ -114,13 +122,36 @@ with sync_playwright() as p:
     ap.locator('#clear').click()
     n = len(downloads)
     ap.locator('#files').set_input_files({'name':'already.jpg','mimeType':'image/jpeg','buffer':jpeg})
-    expect(ap.locator('#result-media')).to_contain_text('Original retained', timeout=60000)
+    expect(ap.locator('#result-label')).to_have_text('ORIGINAL RETAINED', timeout=60000)
+    ap.locator('#result-media img').wait_for(timeout=60000)
+    expect(ap.locator('#result-notice')).to_contain_text('original is kept unchanged')
+    same_reference = """async () => {
+        const [a, b] = ['#source-media img', '#result-media img'].map(s => document.querySelector(s));
+        if (!a?.complete || !b?.complete || !a.naturalWidth || !b.naturalWidth) return false;
+        const bytes = async img => new Uint8Array(await (await fetch(img.src)).arrayBuffer()).join();
+        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        return a.naturalWidth === b.naturalWidth && a.naturalHeight === b.naturalHeight
+            && Math.abs(ra.width - rb.width) < 1.5 && Math.abs(ra.height - rb.height) < 1.5
+            && await bytes(a) === await bytes(b);
+    }"""
+    # The notice sits below both panes, so both viewports keep the same height (widths differ only by the 1px divider).
+    assert ap.evaluate("() => { const [a, b] = [...document.querySelectorAll('#comparison .media')].map(m => m.getBoundingClientRect()); return Math.abs(a.width - b.width) < 1.5 && Math.abs(a.height - b.height) < 0.5; }")
+    ap.wait_for_function(same_reference, timeout=60000)
     expect(ap.locator('#file-savings')).to_have_text('0%')
     ap.locator('#start').click()
     expect(ap.locator('#selected-subtitle')).to_contain_text('Original retained', timeout=60000)
     ap.wait_for_timeout(500)
     assert len(downloads) == n, 'A retained original must not be downloaded'
     expect(ap.locator('#start')).to_be_disabled()
+    # Reselecting a processed retained photo must not show the full-size original
+    # before the bounded SDR reference shared with the source pane is ready.
+    ap.locator('#files').set_input_files({'name':'other.png','mimeType':'image/png','buffer':stored})
+    ap.locator('.queue-select[title="other.png"]').click()
+    expect(ap.locator('#selected-name')).to_have_text('other.png')
+    ap.locator('.queue-select[title="already.jpg"]').click()
+    assert ap.evaluate("() => !document.querySelector('#result-media img') || !!document.querySelector('#source-media img')"), 'Retained pane bypassed the SDR reference'
+    expect(ap.locator('#result-label')).to_have_text('ORIGINAL RETAINED', timeout=60000)
+    ap.wait_for_function(same_reference, timeout=60000)
     auto.close()
     assert not errors, errors
     # A deliberately stalled worker must time out without relaxing CSP or

@@ -73,10 +73,6 @@ pub struct PhotoAudit {
     /// `grayscale`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jpeg_sampling: Option<String>,
-    /// Content class that chose the sampling candidates (`photo`: 4:2:0 only;
-    /// `graphic`: 4:2:0, then 4:4:4 where 4:2:0 fails a guard).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub jpeg_content: Option<String>,
     pub resized: bool,
     pub source_bytes: u64,
     pub accepted_bytes: Option<u64>,
@@ -85,16 +81,60 @@ pub struct PhotoAudit {
     pub metrics: Option<photo_opt::quality::Metrics>,
     pub thresholds: Option<photo_opt::quality::Thresholds>,
     pub policy_version: Option<String>,
+    /// The guarded JPEG search, also when its candidate was not used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search: Option<SearchReport>,
     pub metadata_status: String,
     pub limitations: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QualityTrial {
-    pub quality: u8, pub bytes: u64, pub passed: bool, pub detail: String,
-    /// Chroma sampling of this candidate.
+    pub quality: u8,
+    /// Size this candidate would be delivered at: after Huffman optimization
+    /// for a candidate that passed, the encoder output for one that failed.
+    pub bytes: u64,
+    /// Encoder output before Huffman optimization.
+    pub encoder_bytes: u64,
+    pub passed: bool,
+    pub psnr: Option<f64>,
+    /// Mean linear-luma SSIM of the decoded candidate.
+    pub ssim: f64,
+    /// "all guards passed", or the first guard that rejected the candidate.
+    pub detail: String,
+    /// Chroma sampling of this candidate (`4:2:0`, `4:4:4` or `grayscale`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sampling: Option<String>,
+}
+/// Everything the guarded JPEG search did, kept whether or not its result was
+/// used: the requested limits, every trial, the best passing candidate and
+/// why it was or was not delivered.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchReport {
+    pub policy_version: String,
+    pub jpeg_search: String,
+    pub selected_quality: u8,
+    pub start_quality: u8,
+    pub quality_floor: u8,
+    pub requested_min_psnr: f64,
+    pub thresholds: photo_opt::quality::Thresholds,
+    pub trials: Vec<QualityTrial>,
+    pub best_quality: Option<u8>,
+    pub best_bytes: Option<u64>,
+    pub best_metrics: Option<photo_opt::quality::Metrics>,
+    /// Chroma sampling of the best passing candidate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_sampling: Option<String>,
+    /// `accepted`, `no_candidate_passed`, `not_smaller_than_source`,
+    /// `below_minimum_gain` or `not_attempted`.
+    pub outcome: String,
+    /// Size the result had to beat (source or exact result), when there was one.
+    pub baseline_bytes: Option<u64>,
+    pub baseline: Option<String>,
+    /// Saving over `baseline` a candidate must reach to replace it, in percent
+    /// (same-size re-encode only).
+    pub required_saving_pct: Option<f64>,
 }
 /// Embedded metadata audit. Values describe the actual output, not a promise
 /// that every vendor-specific tag survived.
@@ -225,11 +265,4 @@ pub fn calibration_jpeg(rgb: &[u8], w: u32, h: u32, q: u8, sampling: &str) -> Re
     use photo_opt::jpeg::encoder::{encode, Meta, Sampling};
     let sampling = match sampling { "444" => Sampling::S444, "422" => Sampling::S422, "420" => Sampling::S420, _ => return Err("sampling must be 444, 422 or 420".into()) };
     encode(rgb, w, h, 3, q, sampling, &Meta::default())
-}
-/// Calibration hook: the search's content class for 8-bit RGB pixels and the
-/// flat-pair share (per mille) it is based on.
-#[doc(hidden)]
-pub fn calibration_content(rgb: &[u8], w: u32, h: u32) -> (&'static str, u32) {
-    use photo_opt::search::{content, flat_permille};
-    (content(rgb, w as usize, h as usize).code(), flat_permille(rgb, w as usize, h as usize))
 }

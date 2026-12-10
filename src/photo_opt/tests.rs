@@ -82,15 +82,11 @@ fn u04_unsupported_formats_are_retained_not_converted() {
     let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(40, 30, photo(40, 30)).unwrap());
     let mut webp = Vec::new();
     im.write_to(&mut Cursor::new(&mut webp), image::ImageFormat::WebP).unwrap();
-    let mut tiff = Vec::new();
-    im.write_to(&mut Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
-    for (b, name, ext) in [(&webp, "a.webp", "webp"), (&tiff, "a.tif", "tiff")] {
-        for edge in [0u32, 1920] {
-            let o = convert_native(b, name, &Settings { photo_max_edge: edge, ..auto() }).unwrap();
-            assert!(o.info.skipped && o.bytes.is_empty(), "{name}");
-            assert_eq!(o.info.extension, ext);
-            assert_eq!(audit(&o).reason_code, "unsupported_format");
-        }
+    for edge in [0u32, 1920] {
+        let o = convert_native(&webp, "a.webp", &Settings { photo_max_edge: edge, ..auto() }).unwrap();
+        assert!(o.info.skipped && o.bytes.is_empty());
+        assert_eq!(o.info.extension, "webp");
+        assert_eq!(audit(&o).reason_code, "unsupported_format");
     }
     // Extension lies: detected format wins.
     let src = jpeg(32, 32, 80);
@@ -226,6 +222,75 @@ fn auto_resize_never_discards_trailing_or_unknown_content() {
     let mut p = png_bytes(&im, CompressionType::Default, FilterType::Adaptive); p.extend_from_slice(b"trailer");
     let o = convert_native(&p, "p.png", &Settings { photo_max_edge: 256, ..auto() }).unwrap();
     assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "unsupported_structure"));
+}
+
+#[test]
+fn exact_route_carries_position_independent_data_after_eoi() {
+    let base = jpeg(200, 150, 92);
+    let xmp = segment(0xe1, &[b"http://ns.adobe.com/xap/1.0/\0".as_slice(), br#"<x:xmpmeta><rdf:Description GCamera:MotionPhoto="1"/></x:xmpmeta>"#].concat());
+    let video = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom\0\0\0\x08free".to_vec();
+    let cases = [
+        ([base.clone(), vec![0; 2048]].concat(), vec![0u8; 2048], "padding after EOI"),
+        ([base.clone(), jpeg::tests::sef_trailer()].concat(), jpeg::tests::sef_trailer(), "Samsung SEF trailer after EOI"),
+        ([insert_after_soi(&base, &xmp), video.clone()].concat(), video.clone(), "motion-photo video after EOI"),
+    ];
+    for (src, trailer, kind) in &cases {
+        let o = convert_native(src, "t.jpg", &auto()).unwrap();
+        assert!(!o.info.skipped, "{kind}: {}", o.info.notes.join(" "));
+        assert_eq!(audit(&o).quality_kind, "exact_coefficients");
+        assert!(o.bytes.len() < src.len() && o.bytes.ends_with(trailer), "{kind}");
+        assert!(o.info.notes.iter().any(|n| n.contains(kind)), "{kind}: {:?}", o.info.notes);
+        jpeg::verify_coefficients(src, &o.bytes).unwrap();
+    }
+    // Metadata removal: padding is harmless; a SEF trailer (metadata) or a
+    // motion-photo video (located through the removed XMP) is not removed or
+    // kept consistent, so the original is retained.
+    let off = Settings { preserve_metadata: false, ..auto() };
+    assert!(!convert_native(&cases[0].0, "t.jpg", &off).unwrap().info.skipped);
+    for (src, _, _) in &cases[1..] {
+        let o = convert_native(src, "t.jpg", &off).unwrap();
+        assert!(o.info.skipped && o.info.notes[0].contains("after the JPEG end-of-image marker"), "{:?}", o.info.notes);
+    }
+    // Resizing re-encodes: padding may go, anything else retains the original.
+    let big = |t: &[u8]| [jpeg(600, 300, 95), t.to_vec()].concat();
+    let s = Settings { photo_max_edge: 256, ..auto() };
+    assert!(!convert_native(&big(&[0; 64]), "t.jpg", &s).unwrap().info.skipped);
+    let o = convert_native(&big(&jpeg::tests::sef_trailer()), "t.jpg", &s).unwrap();
+    assert_eq!((o.info.skipped, audit(&o).reason_code.as_str()), (true, "unsupported_structure"));
+    // Unrecognized trailers and MPF (which addresses appended images by
+    // absolute offset) are still refused, each with its own reason.
+    let o = convert_native(&[base.clone(), b"appended".to_vec()].concat(), "t.jpg", &auto()).unwrap();
+    assert!(o.info.skipped && o.info.notes[0].contains("unrecognized data after the JPEG end-of-image marker"), "{:?}", o.info.notes);
+    let mpf = [insert_after_soi(&base, &segment(0xe2, b"MPF\0MM\0*\0\0\0\x08\0\0")), base.clone()].concat();
+    let o = convert_native(&mpf, "t.jpg", &auto()).unwrap();
+    assert!(o.info.skipped && o.info.notes[0].contains("MPF"), "{:?}", o.info.notes);
+}
+
+#[test]
+fn auto_converts_formats_without_a_format_preserving_path() {
+    // TIFF (like HEIF) is converted, not retained: lossless PNG, at original
+    // size and with a cap, even when the result is larger.
+    let im = DynamicImage::ImageRgb8(image::RgbImage::from_raw(300, 200, photo(300, 200)).unwrap());
+    let mut tiff = Vec::new();
+    im.write_to(&mut Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
+    for (edge, size) in [(0u32, (300, 200)), (1920, (300, 200)), (150, (150, 100))] {
+        let o = convert_native(&tiff, "a.tif", &Settings { photo_max_edge: edge, ..auto() }).unwrap();
+        assert!(!o.info.skipped && !o.bytes.is_empty(), "{:?}", o.info.notes);
+        assert_eq!((o.info.extension.as_str(), o.info.width, o.info.height), ("png", size.0, size.1));
+        assert!(o.info.notes[0].starts_with("Auto converts TIFF to lossless PNG"));
+        assert_eq!(audit(&o).source_format, "TIFF");
+        if edge != 150 { assert_eq!(image::load_from_memory(&o.bytes).unwrap().to_rgb8().as_raw(), im.as_bytes()); }
+    }
+    // The HEIF target: JPEG through the guarded search, PNG when transparent.
+    let plan = crate::photo::Plan { target: "auto", orient: true, intent: "optimize_exact" };
+    let opaque = png_bytes(&im, CompressionType::Default, FilterType::Adaptive);
+    let o = crate::photo::transform(&opaque, "png", &auto(), &plan, &mut |_| {}, None).unwrap();
+    assert_eq!((o.info.extension.as_str(), audit(&o).quality_kind.as_str()), ("jpg", "perceptual_checked"));
+    let mut rgba = im.to_rgba8();
+    for (i, p) in rgba.pixels_mut().enumerate() { p[3] = (i % 256) as u8; }
+    let alpha = png_bytes(&DynamicImage::ImageRgba8(rgba), CompressionType::Default, FilterType::Adaptive);
+    let o = crate::photo::transform(&alpha, "png", &auto(), &plan, &mut |_| {}, None).unwrap();
+    assert_eq!(o.info.extension, "png");
 }
 
 #[test]
@@ -627,7 +692,7 @@ fn guarded_reencode_compresses_a_jpeg_that_needs_no_resize() {
         assert!(a.trials.iter().any(|t| t.passed && t.quality == q));
         assert!(a.metrics.as_ref().unwrap().psnr.unwrap() >= s.min_psnr);
         assert!(a.trials.iter().all(|t| t.quality >= quality::Fidelity::parse(&s.photo_fidelity).unwrap().search_floor()));
-        // Smallest passing candidate (trial bytes are before Huffman optimization).
+        // Smallest tested passing candidate (trial bytes of passing candidates are after Huffman optimization).
         let min_pass = a.trials.iter().filter(|t| t.passed).map(|t| t.bytes).min().unwrap();
         assert_eq!(a.trials.iter().find(|t| t.quality == q).unwrap().bytes, min_pass);
         assert!(image::load_from_memory(&o.bytes).is_ok());
@@ -698,22 +763,66 @@ fn invalid_policy_settings_are_rejected() {
 }
 
 #[test]
-fn a_failing_candidate_that_is_already_too_large_stops_the_search() {
-    // Unreachable PSNR, and a q95 re-encode of a q8 JPEG is larger than the source.
+fn failed_searches_keep_the_full_report() {
+    // Unreachable PSNR: every candidate fails. File size no longer ends the
+    // search, so the whole bounded plan runs and every trial is reported.
     let j = jpeg(600, 300, 8);
     let s = Settings { photo_max_edge: 590, jpeg_quality: 95, min_psnr: 60.0, ..auto() };
     let o = convert_native(&j, "s.jpg", &s).unwrap();
     assert!(o.info.skipped && o.bytes.is_empty(), "retained, not an error");
     let a = audit(&o);
-    assert_eq!(a.reason_code, "no_size_benefit");
-    assert_eq!(a.trials.len(), 1, "no higher quality is tried: {:?}", a.trials);
-    assert!(o.info.notes.iter().any(|n| n.contains("too large to be useful")), "{:?}", o.info.notes);
-    // Same-size re-encode: the exact result stands, with the trial recorded.
+    assert_eq!(a.reason_code, "quality_guards_failed");
+    let r = a.search.as_ref().expect("search report on a retained original");
+    assert_eq!(r.outcome, "no_candidate_passed");
+    assert_eq!((r.requested_min_psnr, r.policy_version.as_str(), r.jpeg_search.as_str()), (60.0, "medafold-guard-1", "floor"));
+    assert!(r.trials.len() > 1 && r.trials.iter().all(|t| !t.passed && t.psnr.is_some() && t.detail.contains("PSNR")), "{:?}", r.trials);
+    assert_eq!(r.trials.last().unwrap().quality, 100);
+    // Same-size re-encode: the exact result stands, with the full report.
     let o = convert_native(&j, "s.jpg", &Settings { min_psnr: 60.0, ..balanced() }).unwrap();
-    assert_eq!(audit(&o).quality_kind, "exact_coefficients");
-    assert!(!audit(&o).trials.is_empty());
-    // Explicit conversions have no size limit: their error semantics are
-    // covered by v04_failed_guards_at_every_quality_return_an_error.
+    let a = audit(&o);
+    assert_eq!(a.quality_kind, "exact_coefficients");
+    let r = a.search.as_ref().unwrap();
+    // At q100 the blocky q8 source can reach 60 dB, but that candidate is far
+    // larger than the exact result.
+    assert_eq!((r.outcome.as_str(), r.baseline.as_deref(), r.baseline_bytes), ("below_minimum_gain", Some("exact result"), Some(o.bytes.len() as u64)));
+    assert!(r.best_bytes.unwrap() > o.bytes.len() as u64 && r.best_metrics.as_ref().unwrap().psnr.unwrap() >= 60.0, "{r:?}");
+    assert_eq!((r.policy_version.as_str(), r.requested_min_psnr, r.quality_floor), ("medafold-guard-2-balanced", 60.0, 60));
+    assert_eq!(r.required_saving_pct, Some(5.0));
+    assert!(r.trials.iter().all(|t| t.ssim > 0.0 && t.ssim <= 1.0), "{:?}", r.trials);
+    // Explicit conversions report failure as an error that lists the trials.
+    let e = convert_native(&j, "s.jpg", &Settings { photo_format: "jpg".into(), photo_max_edge: 590, jpeg_quality: 95, min_psnr: 60.0, ..auto() }).err().unwrap();
+    assert!(e.contains("Trials: q95") && e.contains("dB failed"), "{e}");
+}
+
+#[test]
+fn search_reports_final_sizes_and_selects_the_smallest_optimized_candidate() {
+    let j = jpeg(480, 320, 97);
+    let o = convert_native(&j, "a.jpg", &compact()).unwrap();
+    let a = audit(&o);
+    assert_eq!(a.reason_code, "guarded_reencode_smaller");
+    let r = a.search.as_ref().unwrap();
+    assert_eq!(r.outcome, "accepted");
+    let passed: Vec<_> = r.trials.iter().filter(|t| t.passed).collect();
+    assert!(passed.len() > 1, "{:?}", r.trials);
+    // Each passing size is the Huffman-optimized size; the output is the
+    // smallest of them.
+    assert!(passed.iter().all(|t| t.bytes <= t.encoder_bytes));
+    assert!(passed.iter().any(|t| t.bytes < t.encoder_bytes));
+    assert_eq!(o.bytes.len() as u64, passed.iter().map(|t| t.bytes).min().unwrap());
+    assert_eq!(r.best_bytes, Some(o.bytes.len() as u64));
+    assert_eq!((r.baseline.as_deref(), r.required_saving_pct), (Some("exact result"), Some(5.0)));
+    assert_eq!(Some(r.best_quality.unwrap()), a.actual_jpeg_quality);
+}
+
+#[test]
+fn adaptive_starting_estimates_below_the_policy_floor_start_at_the_floor() {
+    let j = jpeg(320, 200, 97);
+    let o = convert_native(&j, "a.jpg", &Settings { jpeg_quality: 10, ..compact() }).unwrap();
+    let r = audit(&o).search.as_ref().unwrap();
+    assert_eq!((r.selected_quality, r.start_quality, r.quality_floor), (10, 40, 40));
+    assert!(r.trials.iter().all(|t| t.quality >= 40), "{:?}", r.trials);
+    assert_eq!(r.trials[0].quality, 40);
+    assert!(o.info.notes.iter().any(|n| n.contains("below the medafold-guard-2-compact search floor")) || audit(&o).reason_code != "guarded_reencode_smaller", "{:?}", o.info.notes);
 }
 
 /// Camera-like content (photo pattern plus deterministic sensor-like noise).
@@ -741,20 +850,6 @@ fn png_rgb(w: u32, h: u32, px: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
-fn content_classifier_separates_flat_synthetic_content_from_photographs() {
-    use search::{content, flat_permille, Content};
-    let (w, h) = (128usize, 64usize);
-    assert_eq!(content(&photo(w as u32, h as u32), w, h), Content::Photo);
-    assert_eq!(content(&noisy_photo(w as u32, h as u32), w, h), Content::Photo);
-    assert_eq!(content(&coloured_text(w as u32, h as u32), w, h), Content::Graphic);
-    assert_eq!(flat_permille(&vec![7u8; w * h * 3], w, h), 1000);
-    // Degenerate shapes never panic and default to photo.
-    assert_eq!(content(&[1, 2, 3], 1, 1), Content::Photo);
-    assert_eq!(content(&[1, 2, 3, 1, 2, 3], 1, 2), Content::Photo);
-    assert_eq!(flat_permille(&[0; 6], 2, 1), 1000);
-}
-
-#[test]
 fn same_size_reencode_of_a_420_phone_jpeg_uses_420_candidates() {
     let j = phone_jpeg(480, 320);
     assert_eq!(jpeg::parse(&j).unwrap().sampling(), "4:2:0");
@@ -763,11 +858,12 @@ fn same_size_reencode_of_a_420_phone_jpeg_uses_420_candidates() {
         let o = convert_native(&j, "a.jpg", &s).unwrap();
         let a = audit(&o);
         assert_eq!(a.reason_code, "guarded_reencode_smaller", "{:?} {:?}", o.info.notes, a.trials);
-        assert_eq!((a.jpeg_sampling.as_deref(), a.jpeg_content.as_deref()), (Some("4:2:0"), Some("photo")));
+        assert_eq!(a.jpeg_sampling.as_deref(), Some("4:2:0"));
+        assert_eq!(a.search.as_ref().unwrap().best_sampling.as_deref(), Some("4:2:0"));
         assert_eq!(jpeg::parse(&o.bytes).unwrap().sampling(), "4:2:0");
         assert!(o.bytes.len() as f64 <= exact_len as f64 * (1.0 - policy::MIN_LOSSY_GAIN), "{} vs exact {exact_len}", o.bytes.len());
         assert!(a.trials.iter().all(|t| t.sampling.is_some()));
-        assert!(o.info.notes.iter().any(|n| n.starts_with("Chroma subsampled 4:2:0 (photographic")), "{:?}", o.info.notes);
+        assert!(o.info.notes.iter().any(|n| n.starts_with("Chroma subsampled 4:2:0;")), "{:?}", o.info.notes);
         assert_eq!(image::load_from_memory(&o.bytes).unwrap().to_rgb8().dimensions(), (480, 320));
     }
 }
@@ -780,13 +876,12 @@ fn coloured_text_keeps_full_resolution_chroma_and_records_the_failed_420_trials(
         let s = Settings { photo_format: "jpg".into(), jpeg_quality: q, min_psnr: psnr, photo_fidelity: fid.into(), jpeg_search: "adaptive".into(), ..auto() };
         let o = convert_native(&src, "t.png", &s).unwrap();
         let a = audit(&o);
-        assert_eq!(a.jpeg_content.as_deref(), Some("graphic"));
         let accepted = a.actual_jpeg_quality.unwrap();
         assert_eq!(a.jpeg_sampling.as_deref(), Some("4:4:4"), "{fid}: {:?}", a.trials);
         assert_eq!(jpeg::parse(&o.bytes).unwrap().sampling(), "4:4:4");
         // A 4:2:0 candidate at or above the accepted quality failed a guard.
         assert!(a.trials.iter().any(|t| t.sampling.as_deref() == Some("4:2:0") && !t.passed && t.quality >= accepted), "{fid}: {:?}", a.trials);
-        assert!(o.info.notes.iter().any(|n| n.starts_with("Chroma kept at full resolution (4:4:4, text")), "{:?}", o.info.notes);
+        assert!(o.info.notes.iter().any(|n| n.starts_with("Chroma kept at full resolution (4:4:4)")), "{:?}", o.info.notes);
         assert!(image::load_from_memory(&o.bytes).is_ok());
     }
 }
@@ -798,18 +893,17 @@ fn grey_input_is_written_as_grayscale_without_a_sampling_choice() {
     let src = png_bytes(&DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, grey).unwrap()), CompressionType::Default, FilterType::Adaptive);
     let o = convert_native(&src, "g.png", &Settings { photo_format: "jpg".into(), min_psnr: 0.0, ..auto() }).unwrap();
     let a = audit(&o);
-    assert_eq!((a.jpeg_sampling.as_deref(), a.jpeg_content.as_deref()), (Some("grayscale"), None));
+    assert_eq!(a.jpeg_sampling.as_deref(), Some("grayscale"));
     assert_eq!(jpeg::parse(&o.bytes).unwrap().sampling(), "grayscale");
     assert!(a.trials.iter().all(|t| t.sampling.as_deref() == Some("grayscale")));
 }
 
 #[test]
-fn photographs_fall_back_to_444_when_420_cannot_pass() {
+fn noisy_chroma_falls_back_to_444_when_420_cannot_pass() {
     // Pixel-scale chroma noise under the strict policy at quality 100:
     // subsampling alone fails the guards, 4:4:4 near-lossless passes.
     let (w, h) = (64u32, 64u32);
     let px: Vec<u8> = (0..w * h * 3).map(|i| ((i * 47 + i / 17) % 256) as u8).collect();
-    assert_eq!(search::content(&px, w as usize, h as usize), search::Content::Photo);
     let o = convert_native(&png_rgb(w, h, px), "n.png", &Settings { photo_format: "jpg".into(), jpeg_quality: 100, min_psnr: 0.0, ..auto() }).unwrap();
     let a = audit(&o);
     assert_eq!((a.actual_jpeg_quality, a.jpeg_sampling.as_deref()), (Some(100), Some("4:4:4")), "{:?}", a.trials);

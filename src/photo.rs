@@ -227,6 +227,7 @@ pub(crate) fn encode(im:&DynamicImage,fmt:&str,q:u8,src:&Source,s:&Settings,png_
 /// JPEG through the in-house encoder (`photo_opt::jpeg::encoder`): 8-bit grey
 /// (`channels` 1) or RGB samples, the given chroma sampling, ICC always and
 /// EXIF/XMP when metadata is preserved (same segments and order as before).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_jpeg(px:&[u8],w:u32,h:u32,channels:usize,q:u8,sampling:crate::photo_opt::jpeg::encoder::Sampling,src:&Source,s:&Settings)->Result<Vec<u8>>{
     use crate::photo_opt::jpeg::encoder;
     let meta=encoder::Meta{exif:if s.preserve_metadata{src.exif.as_deref()}else{None},icc:src.icc.as_deref()};
@@ -353,10 +354,13 @@ pub(crate) fn convert_with_progress(bytes:&[u8],ext:&str,s:&Settings,progress:&m
     crate::photo_opt::convert(bytes,ext,s,progress,reference)
 }
 /// Conversion through decoded pixels: explicit format selection, or a
-/// format-preserving Auto resize. `target` is the resolved output format.
-/// `size_limit`: Auto only; a JPEG candidate at least this large is useless, so
-/// the quality search does not climb past a failing candidate of that size.
-pub(crate) struct Plan<'a> { pub target:&'a str, pub orient:bool, pub intent:&'static str, pub size_limit:Option<u64> }
+/// format-preserving Auto resize. `target` is the resolved output format, or
+/// "auto" for the compatibility conversion: JPEG, or PNG when transparent.
+pub(crate) struct Plan<'a> { pub target:&'a str, pub orient:bool, pub intent:&'static str }
+/// Compact one-line account of quality trials for notes and errors.
+pub(crate) fn trial_summary(trials:&[crate::QualityTrial])->String{
+    trials.iter().map(|t|format!("q{} {} B{} {}",t.quality,t.bytes,t.psnr.map(|p|format!(" {p:.1} dB")).unwrap_or_default(),if t.passed{"passed".to_string()}else{format!("failed ({})",t.detail)})).collect::<Vec<_>>().join("; ")
+}
 pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mut dyn FnMut(&str),reference:Option<&mut dyn FnMut(&[u8])>)->Result<Output>{
     use crate::photo_opt::{search, policy};
     progress("Decoding source image");
@@ -380,7 +384,7 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
         Some(rgba)=>rgba.pixels().any(|p|p[3]!=255),
         None=>src.image.to_rgba8().pixels().any(|p|p[3]!=255),
     };
-    let fmt=plan.target;
+    let fmt=match plan.target {"auto"=>if alpha {"png"} else {"jpg"},t=>t};
     if alpha&&fmt=="jpg"{return Err("JPEG has no transparency. Choose PNG or WebP.".into());}
     let resized=(nw,nh)!=(w,h);
     if resized{progress("Resizing image");}
@@ -425,15 +429,19 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
         source_width:Some(w),source_height:Some(h),native_bit_depth:Some(native_depth),resized,source_bytes:bytes.len() as u64,..Default::default()};
     let (out,score)=match fmt {
         "jpg"=>{
-            let r=match search::adaptive_jpeg(&src,s,plan.size_limit,progress) {
+            let r=match search::adaptive_jpeg(&src,s,progress) {
                 Ok(r)=>r,
-                Err(search::SearchError::Failed(e))=>return Err(e),
-                // Auto only (a size limit was given): nothing useful exists.
-                // Report it as a skipped result with the trials; the caller
-                // keeps the original or the exact result.
-                Err(search::SearchError::TooLarge{message,trials})=>{
-                    audit.decision="retained_original".into();audit.reason_code="no_size_benefit".into();audit.method="jpeg_adaptive_search".into();
-                    audit.quality_kind="not_verified".into();audit.candidate_count=trials.len() as u32;audit.trials=trials;
+                // An explicit conversion reports the failure as an error, with
+                // the trials in the message; Auto reports a skipped result that
+                // carries the full search report, and the caller keeps the
+                // original or the exact result.
+                Err(search::SearchError{message,report:None})=>return Err(message),
+                Err(search::SearchError{message,report:Some(report)})=>{
+                    if plan.intent=="explicit_transform" {return Err(format!("{message} Trials: {}.",trial_summary(&report.trials)));}
+                    audit.decision="retained_original".into();audit.reason_code="quality_guards_failed".into();audit.method="jpeg_adaptive_search".into();
+                    audit.quality_kind="not_verified".into();audit.candidate_count=report.trials.len() as u32;audit.trials=report.trials.clone();
+                    audit.thresholds=Some(report.thresholds);audit.policy_version=Some(report.policy_version.clone());audit.jpeg_search=Some(report.jpeg_search.clone());
+                    audit.search=Some(*report);
                     return Ok(Output{bytes:Vec::new(),info:Info{extension:fmt.into(),width:nw,height:nh,notes:vec![message],psnr:None,skipped:true,metadata:None,photo_audit:Some(audit)}});
                 }
             };
@@ -443,23 +451,21 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
             audit.quality_kind="perceptual_checked".into();
             audit.actual_jpeg_quality=Some(r.quality);
             audit.jpeg_sampling=Some(r.sampling.map_or("grayscale",|x|x.code()).into());
-            audit.jpeg_content=r.content.map(|c|c.code().into());
-            if let (Some(c),Some(x))=(r.content,r.sampling) {
-                let what=if c==search::Content::Graphic{"text, drawing or screenshot-like"}else{"photographic"};
-                src.notes.push(if x==crate::photo_opt::jpeg::encoder::Sampling::S444 {
-                    format!("Chroma kept at full resolution (4:4:4, {what} content): 4:2:0 failed a guard at this quality or a higher one, and this was the smallest passing candidate.")
-                } else {format!("Chroma subsampled {} ({what} content); every guard was checked on the decoded file.",x.code())});
-            }
+            if let Some(x)=r.sampling {src.notes.push(if x==crate::photo_opt::jpeg::encoder::Sampling::S444 {
+                "Chroma kept at full resolution (4:4:4): 4:2:0 failed a guard at this quality or a higher one.".into()
+            } else {format!("Chroma subsampled {}; every guard was checked on the decoded file.",x.code())});}
             audit.candidate_count=r.trials.len() as u32;
             audit.trials=r.trials;
             audit.thresholds=Some(r.thresholds);
             audit.policy_version=Some(r.policy_version.into());
             audit.jpeg_search=Some(r.mode.code().into());
+            if r.report.start_quality!=s.jpeg_quality {src.notes.push(format!("Starting estimate {} is below the {} search floor; the search started at {}.",s.jpeg_quality,r.policy_version,r.report.start_quality));}
+            audit.search=Some(r.report);
             let psnr=Some(r.metrics.psnr.unwrap_or(99.0));
             audit.metrics=Some(r.metrics);
             if r.quality!=s.jpeg_quality {src.notes.push(match r.mode {
                 search::Mode::Floor=>format!("JPEG quality raised to {} (selected minimum {}) because a fidelity guard failed below it; all guards passed on the final decoded file.",r.quality,s.jpeg_quality),
-                search::Mode::Adaptive=>format!("Adaptive search selected JPEG quality {} (starting estimate {}): the smallest tried candidate that passed every {} guard on the final decoded file.",r.quality,s.jpeg_quality,r.policy_version),
+                search::Mode::Adaptive=>format!("Adaptive search selected JPEG quality {} (starting estimate {}): the smallest tested candidate that passed every {} guard on the final decoded file.",r.quality,s.jpeg_quality,r.policy_version),
             });}
             (r.bytes,psnr)
         }
