@@ -340,6 +340,7 @@ pub(crate) fn update(tiff: &mut Vec<u8>, g: &Geometry) -> Result<Updated, String
 }
 
 /// Dry run on a copy.
+#[cfg(test)]
 pub(crate) fn check(tiff: &[u8], g: &Geometry) -> Result<Updated, String> {
     let mut copy = tiff.to_vec();
     update(&mut copy, g)

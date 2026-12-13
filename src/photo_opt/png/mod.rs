@@ -21,18 +21,54 @@ pub(crate) struct PngOptimized {
     pub strategy: String,
     pub candidates: u32,
     pub chunk_names: Vec<String>,
+    /// The source was Adam7-interlaced; the result is not.
+    pub deinterlaced: bool,
 }
 
-/// Decompress and reverse the filters. Returns raw rows (height * stride),
-/// the original per-row filter types, and the parsed container.
+/// Adam7 passes: (x0, y0, dx, dy).
+const ADAM7: [(usize, usize, usize, usize); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+
+/// Size of the filtered (pre-DEFLATE) image data as stored, interlaced or not.
+fn stored_len(h: &Header) -> Option<usize> {
+    if h.interlace == 0 { return h.stride()?.checked_add(1)?.checked_mul(h.height as usize); }
+    let (w, ht) = (h.width as usize, h.height as usize);
+    let mut n = 0usize;
+    for (x0, y0, dx, dy) in ADAM7 {
+        let (pw, ph) = (w.saturating_sub(x0).div_ceil(dx), ht.saturating_sub(y0).div_ceil(dy));
+        if pw == 0 || ph == 0 { continue; }
+        let stride = (pw as u64 * u64::from(h.bits_per_pixel())).div_ceil(8) as usize;
+        n = n.checked_add(stride.checked_add(1)?.checked_mul(ph)?)?;
+    }
+    Some(n)
+}
+
+/// Unfilter `rows` filtered rows of `stride` bytes in place (filter byte
+/// first); returns the filter types.
+fn unfilter_rows(buf: &mut [u8], rows: usize, stride: usize, bpp: usize) -> Result<Vec<u8>, OptError> {
+    let mut types = Vec::with_capacity(rows);
+    let zero = vec![0u8; stride];
+    for y in 0..rows {
+        let base = y * (stride + 1);
+        let kind = buf[base];
+        types.push(kind);
+        let (head, tail) = buf.split_at_mut(base + 1);
+        let row = &mut tail[..stride];
+        let prev = if y == 0 { &zero[..] } else { &head[base - stride..base] };
+        if !filters::unfilter(kind, row, prev, bpp) { return Err(OptError::Corrupt(format!("PNG row {y} has invalid filter type {kind}"))); }
+    }
+    Ok(types)
+}
+
+/// Decompress and reverse the filters. Returns raw rows (height * stride,
+/// never interlaced: Adam7 passes are reassembled), the original per-row
+/// filter types (all None for an interlaced source), and the parsed container.
 pub(crate) fn decode_raw(bytes: &[u8]) -> Result<(Parsed, Vec<u8>, Vec<u8>), OptError> {
     let parsed = chunks::parse(bytes)?;
     let h = parsed.header;
-    if h.interlace != 0 { return Err(OptError::Unsupported("interlaced (Adam7) PNG".into())); }
     budget::check_dimensions(h.width, h.height)?;
     let stride = h.stride().ok_or_else(|| OptError::Corrupt("PNG row size overflow".into()))?;
     let rows = h.height as usize;
-    let filtered_len = stride.checked_add(1).and_then(|s| s.checked_mul(rows)).ok_or_else(|| OptError::Corrupt("PNG image size overflow".into()))?;
+    let filtered_len = stored_len(&h).ok_or_else(|| OptError::Corrupt("PNG image size overflow".into()))?;
     budget::check_png_raw(filtered_len)?;
     let mut z = Vec::new();
     for c in &parsed.chunks[parsed.first_idat..=parsed.last_idat] {
@@ -42,22 +78,36 @@ pub(crate) fn decode_raw(bytes: &[u8]) -> Result<(Parsed, Vec<u8>, Vec<u8>), Opt
     let mut buf = inflate::inflate_zlib(&z, filtered_len)?;
     drop(z);
     let bpp = h.bpp();
-    let mut types = Vec::with_capacity(rows);
-    // Unfilter in place, then compact by dropping the filter bytes.
-    for y in 0..rows {
-        let base = y * (stride + 1);
-        let kind = buf[base];
-        types.push(kind);
-        let (head, tail) = buf.split_at_mut(base + 1);
-        let row = &mut tail[..stride];
-        let ok = if y == 0 {
-            filters::unfilter(kind, row, &vec![0u8; stride], bpp)
-        } else {
-            let prev = &head[base - stride..base];
-            filters::unfilter(kind, row, prev, bpp)
-        };
-        if !ok { return Err(OptError::Corrupt(format!("PNG row {y} has invalid filter type {kind}"))); }
+    if h.interlace != 0 {
+        let bits = h.bits_per_pixel() as usize;
+        let mut raw = vec![0u8; rows * stride];
+        let mut at = 0usize;
+        for (x0, y0, dx, dy) in ADAM7 {
+            let (pw, ph) = ((h.width as usize).saturating_sub(x0).div_ceil(dx), rows.saturating_sub(y0).div_ceil(dy));
+            if pw == 0 || ph == 0 { continue; }
+            let ps = (pw * bits).div_ceil(8);
+            let pass = &mut buf[at..at + (ps + 1) * ph];
+            unfilter_rows(pass, ph, ps, bpp)?;
+            for py in 0..ph {
+                let src = &pass[py * (ps + 1) + 1..(py + 1) * (ps + 1)];
+                let dst = &mut raw[(y0 + py * dy) * stride..(y0 + py * dy + 1) * stride];
+                for px in 0..pw {
+                    let x = x0 + px * dx;
+                    if bits >= 8 {
+                        let n = bits / 8;
+                        dst[x * n..(x + 1) * n].copy_from_slice(&src[px * n..(px + 1) * n]);
+                    } else {
+                        let mask = (1u8 << bits) - 1;
+                        let v = (src[px * bits / 8] >> (8 - bits - px * bits % 8)) & mask;
+                        dst[x * bits / 8] |= v << (8 - bits - x * bits % 8);
+                    }
+                }
+            }
+            at += (ps + 1) * ph;
+        }
+        return Ok((parsed, raw, vec![0; rows]));
     }
+    let types = unfilter_rows(&mut buf, rows, stride, bpp)?;
     for y in 0..rows {
         let src = y * (stride + 1) + 1;
         buf.copy_within(src..src + stride, y * stride);
@@ -66,10 +116,23 @@ pub(crate) fn decode_raw(bytes: &[u8]) -> Result<(Parsed, Vec<u8>, Vec<u8>), Opt
     Ok((parsed, buf, types))
 }
 
+/// The IHDR chunk with interlacing turned off (unchanged when not interlaced).
+fn noninterlaced_ihdr(bytes: &[u8], parsed: &Parsed) -> Vec<u8> {
+    let c = &parsed.chunks[0];
+    if parsed.header.interlace == 0 { return bytes[c.start..c.end].to_vec(); }
+    let mut data = bytes[c.data.0..c.data.1].to_vec();
+    data[12] = 0;
+    let mut out = Vec::new();
+    chunks::write_chunk(&mut out, b"IHDR", &data);
+    out
+}
+
 fn assemble(bytes: &[u8], parsed: &Parsed, zlib: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(chunks::SIGNATURE);
     for (i, c) in parsed.chunks.iter().enumerate() {
+        // Adam7 is not reproduced: the new image data is written row by row.
+        if i == 0 { out.extend_from_slice(&noninterlaced_ihdr(bytes, parsed)); continue; }
         if i == parsed.first_idat {
             for piece in zlib.chunks(1 << 20) { chunks::write_chunk(&mut out, b"IDAT", piece); }
             if zlib.is_empty() { chunks::write_chunk(&mut out, b"IDAT", &[]); }
@@ -89,9 +152,9 @@ pub(crate) fn optimize(bytes: &[u8], progress: &mut dyn FnMut(&str)) -> Result<P
     progress("Inspecting PNG structure");
     let parsed = chunks::parse(bytes)?;
     let h = parsed.header;
-    if h.interlace != 0 { return Err(OptError::Unsupported("interlaced (Adam7) PNG".into())); }
     budget::check_dimensions(h.width, h.height)?;
     let stride = h.stride().ok_or_else(|| OptError::Corrupt("PNG row size overflow".into()))?;
+    // Size of the new (never interlaced) filtered stream.
     let filtered_len = stride.checked_add(1).and_then(|s| s.checked_mul(h.height as usize)).ok_or_else(|| OptError::Corrupt("PNG image size overflow".into()))?;
     budget::check_png_raw(filtered_len)?;
     let idat_len: usize = parsed.chunks[parsed.first_idat..=parsed.last_idat].iter().map(|c| c.data.1 - c.data.0).sum();
@@ -123,7 +186,7 @@ fn existing_encoder(bytes: &[u8], parsed: &Parsed, filtered_len: usize, idat_len
     PngEncoder::new_with_quality(&mut enc_out, CompressionType::Default, FilterType::Adaptive)
         .write_image(&buf, w, hgt, color.into()).map_err(|e| OptError::Unsupported(format!("encoder: {e}")))?;
     let enc = chunks::parse(&enc_out).map_err(|e| OptError::Verify(format!("encoder output: {e}")))?;
-    let ihdr = |p: &Parsed, b: &[u8]| { let c = &p.chunks[0]; b[c.data.0..c.data.1].to_vec() };
+    let ihdr = |p: &Parsed, b: &[u8]| { let c = &p.chunks[0]; let mut v = b[c.data.0..c.data.1].to_vec(); v[12] = 0; v };
     if ihdr(&enc, &enc_out) != ihdr(parsed, bytes) { return Err(OptError::Unsupported("decoder expands this sample layout".into())); }
     let mut zlib = Vec::new();
     for c in &enc.chunks[enc.first_idat..=enc.last_idat] { zlib.extend_from_slice(&enc_out[c.data.0..c.data.1]); }
@@ -137,7 +200,7 @@ fn existing_encoder(bytes: &[u8], parsed: &Parsed, filtered_len: usize, idat_len
     let orig = verify::DecodedDigest { width: w, height: hgt, color: format!("{color:?}"), digest: verify::sha256(&buf), icc, exif };
     if cand != orig { return Err(OptError::Verify("independent decoder disagrees on samples or metadata".into())); }
     verify_chunks(parsed, bytes, &out)?;
-    Ok(PngOptimized { bytes: out, header: parsed.header, strategy: "existing encoder, adaptive filters".into(), candidates: 1, chunk_names: parsed.chunks.iter().map(|c| c.name()).collect() })
+    Ok(PngOptimized { bytes: out, header: parsed.header, strategy: "existing encoder, adaptive filters".into(), candidates: 1, chunk_names: parsed.chunks.iter().map(|c| c.name()).collect(), deinterlaced: parsed.header.interlace != 0 })
 }
 
 /// Fallback for palette / low-bit layouts: in-house DEFLATE on the original
@@ -167,14 +230,15 @@ fn own_encoder(bytes: &[u8], parsed: &Parsed, filtered_len: usize, idat_len: usi
     progress("Verifying exact PNG samples and chunks");
     verify_exact(parsed, bytes, &raw, &out)?;
     verify::independent_equal(bytes, &out)?;
-    Ok(PngOptimized { bytes: out, header: h, strategy: format!("in-house deflate, {}", strategy.name()), candidates: list.len() as u32, chunk_names: parsed.chunks.iter().map(|c| c.name()).collect() })
+    Ok(PngOptimized { bytes: out, header: h, strategy: format!("in-house deflate, {}", strategy.name()), candidates: list.len() as u32, chunk_names: parsed.chunks.iter().map(|c| c.name()).collect(), deinterlaced: h.interlace != 0 })
 }
 
 fn verify_chunks(orig: &Parsed, orig_bytes: &[u8], cand: &[u8]) -> Result<(), OptError> {
     let p = chunks::parse(cand).map_err(|e| OptError::Verify(format!("candidate does not parse: {e}")))?;
-    if p.header != orig.header { return Err(OptError::Verify("IHDR differs".into())); }
+    // Only the interlace method may differ (Adam7 → none).
+    if p.header != (Header { interlace: 0, ..orig.header }) { return Err(OptError::Verify("IHDR differs".into())); }
     let keep = |ps: &Parsed, b: &[u8]| -> Vec<Vec<u8>> {
-        ps.chunks.iter().enumerate().filter(|(i, _)| *i < ps.first_idat || *i > ps.last_idat).map(|(_, c)| b[c.start..c.end].to_vec()).collect()
+        ps.chunks.iter().enumerate().filter(|(i, _)| *i != 0 && (*i < ps.first_idat || *i > ps.last_idat)).map(|(_, c)| b[c.start..c.end].to_vec()).collect()
     };
     if keep(orig, orig_bytes) != keep(&p, cand) || orig.first_idat != p.first_idat {
         return Err(OptError::Verify("non-IDAT chunks or their order differ".into()));
@@ -291,10 +355,75 @@ pub(crate) mod tests {
         let mut interlaced = ok.clone(); interlaced[8 + 8 + 12] = 1;
         let crc = chunks::crc32(&[&interlaced[12..29]]);
         interlaced[29..33].copy_from_slice(&crc.to_be_bytes());
-        assert!(matches!(optimize(&interlaced, &mut |_| {}), Err(OptError::Unsupported(_))));
+        // Flagged as Adam7 but stored as plain rows: the data length is wrong.
+        assert!(matches!(optimize(&interlaced, &mut |_| {}), Err(OptError::Corrupt(_))));
         let mut damaged = ok.clone(); let n = damaged.len(); damaged[n - 30] ^= 1;
         assert!(matches!(optimize(&damaged, &mut |_| {}), Err(OptError::Corrupt(_))));
         assert!(matches!(optimize(&ok[..ok.len() - 5], &mut |_| {}), Err(OptError::Corrupt(_))));
+    }
+
+    /// Deliberately inefficient Adam7 PNG (filter None, stored DEFLATE).
+    pub(crate) fn make_interlaced(w: u32, h: u32, depth: u8, color: u8, raw: &[u8], extra: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let hd = Header { width: w, height: h, bit_depth: depth, color_type: color, interlace: 1 };
+        let (stride, bits) = (hd.stride().unwrap(), hd.bits_per_pixel() as usize);
+        let get = |x: usize, y: usize| -> Vec<u8> {
+            let row = &raw[y * stride..(y + 1) * stride];
+            if bits >= 8 { row[x * bits / 8..(x + 1) * bits / 8].to_vec() } else { vec![(row[x * bits / 8] >> (8 - bits - x * bits % 8)) & ((1 << bits) - 1)] }
+        };
+        let mut f = Vec::new();
+        for (x0, y0, dx, dy) in ADAM7 {
+            let (pw, ph) = ((w as usize).saturating_sub(x0).div_ceil(dx), (h as usize).saturating_sub(y0).div_ceil(dy));
+            if pw == 0 || ph == 0 { continue; }
+            for py in 0..ph {
+                f.push(0);
+                let mut row = vec![0u8; (pw * bits).div_ceil(8)];
+                for px in 0..pw {
+                    let v = get(x0 + px * dx, y0 + py * dy);
+                    if bits >= 8 { row[px * bits / 8..(px + 1) * bits / 8].copy_from_slice(&v); }
+                    else { row[px * bits / 8] |= v[0] << (8 - bits - px * bits % 8); }
+                }
+                f.extend_from_slice(&row);
+            }
+        }
+        let mut out = chunks::SIGNATURE.to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[depth, color, 0, 0, 1]);
+        write_chunk(&mut out, b"IHDR", &ihdr);
+        for (k, v) in extra { write_chunk(&mut out, k, v); }
+        write_chunk(&mut out, b"IDAT", &stored_zlib(&f));
+        write_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn interlaced_pngs_are_deinterlaced_with_identical_samples() {
+        let mut r = rng(7);
+        // (w, h, depth, color, palette entries)
+        for (w, h, depth, color) in [(13u32, 7u32, 8u8, 2u8), (1, 1, 8, 6), (3, 2, 16, 6), (37, 21, 1, 0), (19, 9, 4, 3), (64, 40, 8, 0)] {
+            let hd = Header { width: w, height: h, bit_depth: depth, color_type: color, interlace: 0 };
+            let stride = hd.stride().unwrap();
+            let bits = hd.bits_per_pixel() as usize;
+            // Smooth-ish samples so that compression can gain; padding bits stay zero.
+            let mut raw = vec![0u8; stride * h as usize];
+            for y in 0..h as usize { for x in 0..(w as usize * bits).div_ceil(8) { raw[y * stride + x] = ((x / 3 + y) as u8).wrapping_mul(17) ^ (r() & 1); } }
+            if bits < 8 { let pad = (w as usize * bits) % 8; if pad > 0 { for y in 0..h as usize { raw[y * stride + stride - 1] &= !((1u8 << (8 - pad)) - 1); } } }
+            let extra: Vec<(&[u8; 4], Vec<u8>)> = if color == 3 { vec![(b"PLTE", (0..48u8).collect())] } else { vec![] };
+            let png = make_interlaced(w, h, depth, color, &raw, &extra);
+            let (_, got, _) = decode_raw(&png).unwrap();
+            assert_eq!(got, raw, "{w}x{h} depth {depth} color {color}: Adam7 reassembly");
+            match optimize(&png, &mut |_| {}) {
+                Ok(o) => {
+                    assert!(o.deinterlaced && o.bytes.len() < png.len());
+                    let p = chunks::parse(&o.bytes).unwrap();
+                    assert_eq!(p.header.interlace, 0);
+                    assert_eq!(decode_raw(&o.bytes).unwrap().1, raw);
+                    assert_eq!(image_decode(&png).as_bytes(), image_decode(&o.bytes).as_bytes());
+                }
+                Err(e) => assert!(matches!(e, OptError::NoGain), "{w}x{h} depth {depth} color {color}: {e:?}"),
+            }
+        }
     }
 
     #[test]

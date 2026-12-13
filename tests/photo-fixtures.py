@@ -1,9 +1,10 @@
 """Independent verification of strict-Auto photo results on committed fixtures.
 
 The production WASM in dist/ converts each fixture; this script then checks the
-emitted bytes with its own standard-library PNG and baseline-JPEG decoders
+emitted bytes with its own standard-library PNG and JPEG decoders
 (no Rust code involved): PNG samples and ancillary chunks must be identical;
-JPEG DCT coefficients, quantization tables and non-entropy segments must be
+JPEG DCT coefficients (baseline, extended or progressive source and output),
+the frame header, quantization tables and APPn/COM segments must be
 identical. Run after scripts/build.sh."""
 import base64, json, pathlib, struct, subprocess, sys, zlib
 root = pathlib.Path(__file__).resolve().parents[1]
@@ -60,14 +61,39 @@ def png_samples(b):
     meta = [(t, d) for t, d in ch if t != b'IDAT']
     return ihdr, bytes(out), meta
 
-# ---------- baseline JPEG ----------
+# ---------- JPEG (baseline, extended sequential, progressive) ----------
 ZZ = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+class R:
+    """MSB-first bit reader over entropy-coded data (0xFF00 unstuffing)."""
+    def __init__(s, b, p): s.d, s.p, s.acc, s.n = b, p, 0, 0
+    def bit(s):
+        if s.n == 0:
+            x = s.d[s.p]; s.p += 1
+            if x == 0xff:
+                if s.d[s.p] == 0: s.p += 1
+                else: raise EOFError('marker inside entropy data')
+            s.acc, s.n = x, 8
+        s.n -= 1; return (s.acc >> s.n) & 1
+    def get(s, k):
+        v = 0
+        for _ in range(k): v = (v << 1) | s.bit()
+        return v
+    def restart(s):
+        s.n = 0
+        assert s.d[s.p] == 0xff and 0xd0 <= s.d[s.p+1] <= 0xd7, 'RST'
+        s.p += 2
+def ext(v, s): return v - (1 << s) + 1 if s and v < (1 << (s - 1)) else v
 def jpeg_coefficients(b):
+    """Every in-image quantized coefficient (natural order) per component,
+    the kept segments (DQT, APPn, COM) in order, and the SOF payload."""
     assert b[:2] == b'\xff\xd8'
-    o, segs, dht, dqt, comps, dri = 2, [], {}, {}, None, 0
+    o, dht, keep, dri, sof, prog, comps, coef = 2, {}, [], 0, None, False, None, None
     while True:
         while b[o] == 0xff and b[o+1] == 0xff: o += 1
-        m = b[o+1]; n, = struct.unpack('>H', b[o+2:o+4]); d = b[o+4:o+2+n]
+        assert b[o] == 0xff, 'marker expected'
+        m = b[o+1]
+        if m == 0xd9: break
+        n, = struct.unpack('>H', b[o+2:o+4]); d = b[o+4:o+2+n]
         if m == 0xc4:
             p = 0
             while p < len(d):
@@ -77,66 +103,103 @@ def jpeg_coefficients(b):
                     for _ in range(counts[ln-1]): table[(ln, code)] = vals[k]; k += 1; code += 1
                     code <<= 1
                 dht[tc] = table; p += 17 + tot
-        else:
-            segs.append((m, d))
-        if m == 0xdb: dqt[len(dqt)] = d
-        if m == 0xdd: dri, = struct.unpack('>H', d[:2])
-        if m == 0xc0:
+        elif m in (0xc0, 0xc1, 0xc2):
+            sof, prog = d, m == 0xc2
             _, h, w, nc = struct.unpack('>BHHB', d[:6])
-            comps = [dict(id=d[6+3*i], h=d[7+3*i] >> 4, v=d[7+3*i] & 15, tq=d[8+3*i]) for i in range(nc)]
-        if m in (0xc1, 0xc2, 0xc3): raise ValueError('not baseline')
+            comps = [dict(id=d[6+3*i], h=d[7+3*i] >> 4, v=d[7+3*i] & 15) for i in range(nc)]
+            hmax = max(c['h'] for c in comps); vmax = max(c['v'] for c in comps)
+            mcux, mcuy = -(-w // (8 * hmax)), -(-h // (8 * vmax))
+            for c in comps:
+                c['bw'], c['bh'] = mcux * c['h'], mcuy * c['v']
+                c['cw'] = -(-(-(-w * c['h'] // hmax)) // 8); c['ch'] = -(-(-(-h * c['v'] // vmax)) // 8)
+            coef = [[[0] * 64 for _ in range(c['bw'] * c['bh'])] for c in comps]
+        elif m in (0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf):
+            raise ValueError('unsupported JPEG process')
+        elif m == 0xdd:
+            dri, = struct.unpack('>H', d[:2])
+        elif m == 0xda:
+            o = scan(b, o + 2 + n, d, comps, coef, dht, dri, prog, mcux, mcuy); continue
+        else:
+            keep.append((m, d))
         o += 2 + n
-        if m == 0xda: break
-    ns = d[0]; sc = [(d[1+2*i], d[2+2*i] >> 4, d[2+2*i] & 15) for i in range(ns)]
-    # Entropy-coded data with byte stuffing and RST markers.
-    end = b.rindex(b'\xff\xd9'); data = b[o:end]
-    bits, pos, acc, nacc = [], 0, 0, 0
-    class R:
-        def __init__(s, data): s.d, s.p, s.acc, s.n = data, 0, 0, 0
-        def bit(s):
-            if s.n == 0:
-                x = s.d[s.p]; s.p += 1
-                if x == 0xff:
-                    nx = s.d[s.p]
-                    if nx == 0: s.p += 1
-                    else: raise EOFError('marker')
-                s.acc, s.n = x, 8
-            s.n -= 1; return (s.acc >> s.n) & 1
-        def get(s, k):
-            v = 0
-            for _ in range(k): v = (v << 1) | s.bit()
-            return v
-        def restart(s):
-            s.n = 0
-            assert s.d[s.p] == 0xff and 0xd0 <= s.d[s.p+1] <= 0xd7, 'RST'
-            s.p += 2
-    r = R(data)
+    inside = [[tuple(coef[i][by * c['bw'] + bx]) for by in range(c['ch']) for bx in range(c['cw'])] for i, c in enumerate(comps)]
+    return inside, keep, sof
+def scan(b, start, d, comps, coef, dht, dri, prog, mcux, mcuy):
+    ns = d[0]
+    sc = []
+    for i in range(ns):
+        ci = next(j for j, c in enumerate(comps) if c['id'] == d[1+2*i])
+        sc.append((ci, d[2+2*i] >> 4, d[2+2*i] & 15))
+    ss, se, ah, al = d[1+2*ns], d[2+2*ns], d[3+2*ns] >> 4, d[3+2*ns] & 15
+    r = R(b, start)
     def huff(t):
         code, ln = 0, 0
         while True:
             code = (code << 1) | r.bit(); ln += 1
             if (ln, code) in t: return t[(ln, code)]
             assert ln < 16, 'bad code'
-    def ext(v, s): return v - (1 << s) + 1 if s and v < (1 << (s - 1)) else v
-    info = {c['id']: c for c in comps}
-    hmax = max(c['h'] for c in comps); vmax = max(c['v'] for c in comps)
-    if ns == 1: c = info[sc[0][0]]; mcux = -(-((w * c['h'] + hmax - 1) // hmax) // 8); mcuy = -(-((h * c['v'] + vmax - 1) // vmax) // 8); units = [(sc[0], 1, 1)]
-    else: mcux = -(-w // (8 * hmax)); mcuy = -(-h // (8 * vmax)); units = [(s, info[s[0]]['h'], info[s[0]]['v']) for s in sc]
-    pred = {s[0]: 0 for s in sc}; out = []
-    for mcu in range(mcux * mcuy):
-        if dri and mcu and mcu % dri == 0:
-            r.restart(); pred = {s[0]: 0 for s in sc}
-        for (cid, td, ta), hh, vv in units:
-            for _ in range(hh * vv):
-                blk = [0] * 64; s = huff(dht[td]); pred[cid] += ext(r.get(s), s); blk[0] = pred[cid]; k = 1
+    if ns == 1:
+        ci, td, ta = sc[0]; c = comps[ci]
+        mcus = [[(ci, td, ta, by * c['bw'] + bx)] for by in range(c['ch']) for bx in range(c['cw'])]
+    else:
+        mcus = [[(ci, td, ta, (my * comps[ci]['v'] + y) * comps[ci]['bw'] + mx * comps[ci]['h'] + x)
+                 for ci, td, ta in sc for y in range(comps[ci]['v']) for x in range(comps[ci]['h'])]
+                for my in range(mcuy) for mx in range(mcux)]
+    pred = [0] * len(comps); eobrun = 0
+    for mi, units in enumerate(mcus):
+        if dri and mi and mi % dri == 0:
+            r.restart(); pred = [0] * len(comps); eobrun = 0
+        for ci, td, ta, bi in units:
+            blk = coef[ci][bi]
+            if not prog:
+                s = huff(dht[td]); pred[ci] += ext(r.get(s), s); blk[0] = pred[ci]; k = 1
                 while k < 64:
                     rs = huff(dht[16 | ta]); run, s = rs >> 4, rs & 15
                     if s == 0:
                         if run == 15: k += 16; continue
                         break
                     k += run; blk[ZZ[k]] = ext(r.get(s), s); k += 1
-                out.append(tuple(blk))
-    return out, [s for s in segs if s[0] != 0xda] + [(0xda, d)], comps
+            elif ss == 0:
+                if ah == 0:
+                    s = huff(dht[td]); pred[ci] += ext(r.get(s), s); blk[0] = pred[ci] << al
+                elif r.bit():
+                    blk[0] |= 1 << al
+            elif ah == 0:
+                if eobrun: eobrun -= 1; continue
+                k = ss
+                while k <= se:
+                    rs = huff(dht[16 | ta]); run, s = rs >> 4, rs & 15
+                    if s == 0:
+                        if run < 15: eobrun = (1 << run) + r.get(run) - 1; break
+                        k += 16; continue
+                    k += run; blk[ZZ[k]] = ext(r.get(s), s) * (1 << al); k += 1
+            else:
+                p1, m1 = 1 << al, -1 << al
+                def refine(z):
+                    if r.bit() and blk[z] & p1 == 0: blk[z] += p1 if blk[z] >= 0 else m1
+                k = ss
+                if eobrun == 0:
+                    while k <= se:
+                        rs = huff(dht[16 | ta]); run, s = rs >> 4, rs & 15; val = 0
+                        if s:
+                            val = p1 if r.bit() else m1
+                        elif run != 15:
+                            eobrun = (1 << run) + (r.get(run) if run else 0); break
+                        while k <= se:
+                            z = ZZ[k]
+                            if blk[z]: refine(z)
+                            else:
+                                run -= 1
+                                if run < 0: break
+                            k += 1
+                        if val: blk[ZZ[k]] = val
+                        k += 1
+                if eobrun:
+                    while k <= se:
+                        if blk[ZZ[k]]: refine(ZZ[k])
+                        k += 1
+                    eobrun -= 1
+    return r.p
 
 failures = []
 def check(name, cond, msg):
@@ -154,15 +217,17 @@ def verify(name, src, res):
         check(name, m1 == m2, 'all non-IDAT chunks identical and in order')
         check(name, a.get('qualityKind') == 'exact_samples', a.get('qualityKind'))
     else:
-        c1, g1, _ = jpeg_coefficients(src); c2, g2, _ = jpeg_coefficients(out)
-        check(name, c1 == c2, f'{len(c1)} DCT blocks identical (independent JPEG decoder)')
-        check(name, [s for s in g1 if s[0] != 0xc4] == [s for s in g2 if s[0] != 0xc4], 'DQT/SOF/APPn/COM/DRI/SOS segments identical')
+        c1, g1, f1 = jpeg_coefficients(src); c2, g2, f2 = jpeg_coefficients(out)
+        check(name, c1 == c2, f'{sum(map(len, c1))} DCT blocks identical (independent JPEG decoder)')
+        # The scan layout (baseline/progressive), Huffman tables and restart
+        # markers may change; the frame header and every other segment may not.
+        check(name, f1 == f2 and g1 == g2, 'frame header and DQT/APPn/COM segments identical and in order')
         check(name, a.get('qualityKind') == 'exact_coefficients', a.get('qualityKind'))
     return 'encoded'
 
 expect = {'rgb8-fast.png': 'encoded', 'rgba16.png': 'encoded', 'palette-trns.png': None,
           'std-420.jpg': 'encoded', 'std-444-restart.jpg': 'encoded', 'gray.jpg': 'encoded',
-          'optimized.jpg': None, 'progressive.jpg': 'retained', 'truncated.jpg': 'error'}
+          'optimized.jpg': None, 'progressive.jpg': 'encoded', 'truncated.jpg': 'error'}
 for name, want in expect.items():
     src = (fx / name).read_bytes(); res = engine(fx / name)
     if 'error' in res:
