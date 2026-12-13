@@ -21,7 +21,7 @@ fn main() {
         .unwrap_or_else(|| vec![40, 50, 60, 65, 70, 75, 80, 85, 88, 90, 92, 94, 96, 98, 100]);
     let manifest = std::fs::read_to_string(&a[1]).unwrap();
     let mut out = std::fs::File::create(&a[2]).unwrap();
-    writeln!(out, "id,kind,quality,bytes,psnr,retention,strict,balanced,compact").unwrap();
+    writeln!(out, "id,kind,quality,bytes,psnr,retention,detail_loss,dark_detail_loss,strict,balanced,compact").unwrap();
     for line in manifest.lines().skip(1) {
         let f: Vec<&str> = line.split(',').collect();
         let with = image::open(f[2]).unwrap().to_rgb8();
@@ -42,7 +42,9 @@ fn main() {
             let (bytes, json, verdicts) = medafold::calibration_jpeg_metrics(with.as_raw(), w, h, q).unwrap();
             let m: serde_json::Value = serde_json::from_str(&json).unwrap();
             let psnr = m["psnr"].as_f64().unwrap_or(99.0);
-            let mut enc = |im: &image::RgbImage| {
+            let opt = |k: &str| m[k].as_f64().map_or(String::new(), |v| format!("{v:.3}"));
+            let (dl, ddl) = (opt("detailLoss"), opt("darkDetailLoss"));
+            let enc = |im: &image::RgbImage| {
                 let mut o = Vec::new();
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut o, q).encode(im.as_raw(), w, h, image::ExtendedColorType::Rgb8).unwrap();
                 decode_rgb(&o)
@@ -54,7 +56,7 @@ fn main() {
             let v: Vec<String> = verdicts.iter().zip(min_psnr).map(|((_, v), p)| {
                 if v != "pass" { "fail".into() } else if psnr < p { "fail".into() } else { "pass".into() }
             }).collect();
-            writeln!(out, "{},{},{q},{bytes},{psnr:.2},{retention:.3},{}", f[0], f[1], v.join(",")).unwrap();
+            writeln!(out, "{},{},{q},{bytes},{psnr:.2},{retention:.3},{dl},{ddl},{}", f[0], f[1], v.join(",")).unwrap();
         }
         eprintln!("{}", f[0]);
     }
