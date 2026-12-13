@@ -4,6 +4,7 @@ use crate::convert_native;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{DynamicImage, ExtendedColorType, ImageEncoder};
+use std::io::Cursor;
 
 fn photo(w: u32, h: u32) -> Vec<u8> {
     (0..w * h).flat_map(|i| {
@@ -426,9 +427,13 @@ fn explicit_conversions_keep_existing_semantics() {
     assert_eq!(a.actual_jpeg_quality, Some(100));
     assert!(a.trials.iter().all(|t| t.quality == 100));
     assert_eq!(a.intent, "explicit_transform");
-    // Transparent input refuses JPEG.
+    // Transparent input to JPEG is composited onto white, with a note.
     let rgba = png_bytes(&DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 100]))), CompressionType::Default, FilterType::Adaptive);
-    assert!(convert_native(&rgba, "t.png", &Settings { photo_format: "jpg".into(), ..auto() }).is_err());
+    let o = convert_native(&rgba, "t.png", &Settings { photo_format: "jpg".into(), ..auto() }).unwrap();
+    assert_eq!(o.info.extension, "jpg");
+    assert!(o.info.notes.iter().any(|n| n.contains("composited onto white")));
+    let px = image::load_from_memory(&o.bytes).unwrap().to_rgb8();
+    assert!(px.pixels().all(|p| p.0.iter().all(|&c| c.abs_diff(156) <= 3)), "{:?}", px.get_pixel(0, 0));
     // 16-bit PNG stays 16-bit through explicit PNG and is losslessly optimized.
     let im16 = DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(50, 40, |x, y| image::Luma([(x * 1000 + y * 7) as u16])));
     let s16 = png_bytes(&im16, CompressionType::Fast, FilterType::NoFilter);
@@ -1033,3 +1038,61 @@ fn detail_optimizes_progressive_jpegs_losslessly() {
     if !o.info.skipped { same_coefficients(&base, &o.bytes).unwrap(); }
 }
 
+
+#[test]
+fn files_are_routed_by_content_not_by_name() {
+    // A JPEG saved as .png, and one without an extension, take the JPEG path.
+    let jpg = convert_native(&png_bytes(&DynamicImage::ImageRgb8(image::RgbImage::from_raw(64, 40, photo(64, 40)).unwrap()), CompressionType::Default, FilterType::Adaptive), "a.png", &Settings { photo_format: "jpg".into(), ..auto() }).unwrap().bytes;
+    for name in ["photo.png", "IMG_0001", "scan.jfif"] {
+        let o = convert_native(&jpg, name, &auto()).unwrap();
+        assert_eq!(o.info.extension, "jpg", "{name}");
+        assert_eq!(audit(&o).source_format, "JPEG");
+    }
+    // Unknown content is an error that names what is supported.
+    let e = convert_native(b"not an image at all", "x.jpg", &auto()).unwrap_err();
+    assert!(e.contains("Supported") || e.contains("not a supported"), "{e}");
+}
+
+fn gif(frames: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+        enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+        for i in 0..frames {
+            let im = image::RgbaImage::from_fn(16, 12, |x, y| image::Rgba([(x * 15) as u8, (y * 20) as u8, (i * 90) as u8, 255]));
+            enc.encode_frame(image::Frame::new(im)).unwrap();
+        }
+    }
+    out
+}
+
+#[test]
+fn gif_and_bmp_are_converted_losslessly_in_auto_and_animation_is_kept() {
+    let o = convert_native(&gif(1), "still.gif", &auto()).unwrap();
+    assert_eq!((o.info.extension.as_str(), o.info.width, o.info.height), ("png", 16, 12));
+    assert!(!o.info.skipped);
+    let src = image::load_from_memory(&gif(1)).unwrap().to_rgba8();
+    assert_eq!(image::load_from_memory(&o.bytes).unwrap().to_rgba8(), src);
+    // Auto keeps an animation; an explicit format converts its first frame.
+    let a = convert_native(&gif(3), "anim.gif", &auto()).unwrap();
+    assert!(a.info.skipped && audit(&a).reason_code == "animated");
+    let f = convert_native(&gif(3), "anim.gif", &Settings { photo_format: "png".into(), ..auto() }).unwrap();
+    assert!(f.info.notes.iter().any(|n| n.contains("first frame")));
+    // BMP.
+    let mut bmp = Vec::new();
+    DynamicImage::ImageRgb8(image::RgbImage::from_raw(64, 40, photo(64, 40)).unwrap()).write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+    let o = convert_native(&bmp, "scan.bmp", &auto()).unwrap();
+    assert_eq!(o.info.extension, "png");
+    assert_eq!(image::load_from_memory(&o.bytes).unwrap().to_rgb8().into_raw(), photo(64, 40));
+    let j = convert_native(&bmp, "scan.bmp", &Settings { photo_format: "jpg".into(), ..auto() }).unwrap();
+    assert_eq!(j.info.extension, "jpg");
+}
+
+#[test]
+fn explicit_jpeg_from_16_bit_quantizes_with_a_note() {
+    let im16 = DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(48, 32, |x, y| image::Rgb([(x * 1300) as u16, (y * 2000) as u16, 30000])));
+    let s16 = png_bytes(&im16, CompressionType::Fast, FilterType::NoFilter);
+    let o = convert_native(&s16, "deep.png", &Settings { photo_format: "jpg".into(), ..auto() }).unwrap();
+    assert_eq!(o.info.extension, "jpg");
+    assert!(o.info.notes.iter().any(|n| n.contains("quantized to 8 bits")));
+}

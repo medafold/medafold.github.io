@@ -14,8 +14,16 @@ let entries=[],dest=null,selected=null,channel=null,ready=false,running=false,ca
 const SECURE=window.isSecureContext&&!!crypto?.subtle&&typeof crypto.randomUUID==='function';
 const INSECURE_MESSAGE='Open Medafold over HTTPS (or localhost). This page was loaded without a secure context, so hashing and saving are unavailable.';
 const MAX_FILES=100,MAX_BYTES=350*1024*1024;
-const fileSupported=f=>/\.(heic|heif|hif|jpe?g|png|webp|tiff?|mp4|mov|m4v)$/i.test(f.name);
-const isVideo=e=>/\.(mp4|mov|m4v)$/i.test(e.file.name);
+// The engine identifies every file by its content; name and MIME type only
+// decide what is queued. Aliases (.jfif, .jpe, .qt, .3gp) and files a share
+// sheet delivers with a type but an unusual name are accepted.
+const MEDIA_EXT=/\.(heics?|heifs?|hif|jpe?g|jpe|jfif|jif|png|webp|tiff?|gif|bmp|dib|mp4|mov|m4v|qt|3gp|3g2)$/i;
+const MEDIA_MIME=/^(image\/(p?jpeg|png|webp|heic|heif|heic-sequence|heif-sequence|tiff|gif|bmp|x-ms-bmp)|video\/(mp4|quicktime|x-m4v|3gpp2?))$/i;
+const fileSupported=f=>MEDIA_EXT.test(f.name)||MEDIA_MIME.test(f.type||'');
+// A file the user picked or dropped that has neither an extension nor a type
+// (some mobile share sheets) is queued too; folder scans stay extension-based.
+const pickedSupported=f=>fileSupported(f)||(!/\.[^./]+$/.test(f.name)&&!f.type);
+const isVideo=e=>e.info?.extension==='mp4'||/^video\//i.test(e.file.type||'')||/\.(mp4|mov|m4v|qt|3gp|3g2)$/i.test(e.file.name);
 const needsRustPreview=e=>!isVideo(e);
 const formatBytes=n=>n===0?'0 B':n>=1e9?(n/1e9).toFixed(2)+' GB':n>=1e6?(n/1e6).toFixed(2)+' MB':n>=1e3?(n/1e3).toFixed(1)+' KB':n+' B';
 const msg=s=>{$('notice').textContent=s;};
@@ -29,15 +37,15 @@ function settings(){return {photoFormat:$('photoFormat').value,jpegSearch:$('jpe
 // result), is exact optimization unless a JPEG may be re-encoded at its own
 // size: then JPEG quality, search mode, fidelity, PSNR and the cap cannot
 // change it. Source dimensions and format are learnt from the first result.
-// HEIC/TIFF are converted by Auto, so every photo setting applies to them.
-const convertedByAuto=e=>/\.(heic|heif|hif|tiff?)$/i.test(e.file.name)||['HEIF','TIFF'].includes(e.sourceFormat);
+// HEIC/TIFF/GIF/BMP are converted by Auto, so every photo setting applies to them.
+const convertedByAuto=e=>/\.(heics?|heifs?|hif|tiff?|gif|bmp|dib)$/i.test(e.file.name)||['HEIF','TIFF','GIF','BMP'].includes(e.sourceFormat);
 const exactAuto=(e,s)=>s.photoFormat==='auto'&&!convertedByAuto(e)&&(s.photoMaxEdge===0||(e.maxDim>0&&e.maxDim<=s.photoMaxEdge))&&(!s.jpegReencode||(!!e.sourceFormat&&e.sourceFormat!=='JPEG'));
 function learn(e,info){const a=info?.photoAudit;if(a?.sourceFormat)e.sourceFormat=a.sourceFormat;if(a?.sourceWidth&&a?.sourceHeight)e.maxDim=Math.max(a.sourceWidth,a.sourceHeight);}
 function mediaKey(e,s){return JSON.stringify(isVideo(e)?[s.videoQp,s.videoMaxEdge,s.videoPreset,s.videoBitrate,s.preserveMetadata,s.allowColorLoss]:exactAuto(e,s)?['auto-exact',s.preserveMetadata,s.allowColorLoss]:[s.photoFormat,s.jpegQuality,s.jpegSearch,s.jpegReencode,s.photoFidelity,s.photoMaxEdge,s.minPsnr,s.preserveMetadata,s.allowColorLoss]);}
 const retainedReason=info=>(info?.notes?.find(n=>n.startsWith('Original retained:'))||'Original retained: no verified size benefit.').replace(/^Original retained:\s*/,'');
 function qualityLabel(info){const a=info?.photoAudit;if(!a||a.decision!=='encoded')return info?.psnr!=null?info.psnr.toFixed(1)+' dB':null;if(a.qualityKind==='exact_coefficients')return 'Exact JPEG';if(a.qualityKind==='exact_samples')return 'Exact samples';return info.psnr!=null?info.psnr.toFixed(1)+' dB':null;}
 function valid(s){return Number.isFinite(s.videoBitrate)&&s.videoBitrate>=0&&s.videoBitrate<=1e8;}
-function showValues(){const name=$('preset').value;for(const b of document.querySelectorAll('button[data-profile]'))b.setAttribute('aria-pressed',String(b.dataset.profile===name));$('profile-hint').textContent=({quality:'Full resolution. Lossless in Auto where supported; HEIC/TIFF are converted, and HEIC to JPEG is lossy. JPEGs are not re-encoded.',balanced:'Up to 2560 px. Smallest tested JPEG that passes the Balanced checks and saves enough. PNG/WebP stay lossless.',compact:'Up to 1920 px. Smallest tested JPEG that passes the Compact checks and saves enough. PNG/WebP stay lossless.',custom:'Custom settings.'})[name];const adaptive=$('jpegSearch').value==='adaptive';$('jpegRole').textContent=adaptive?'starting point':'minimum';$('jpegHint').textContent=adaptive?'Searches for the smallest tested JPEG that passes the quality checks and saves enough. Info shows the quality used.':'Raised only if a quality check fails. Info shows the quality used.';$('jpegValue').textContent=$('jpegQuality').value;$('psnrValue').textContent=$('minPsnr').value==='0'?'Off':$('minPsnr').value+' dB';$('qpValue').textContent=$('videoQp').value;}
+function showValues(){const name=$('preset').value;for(const b of document.querySelectorAll('button[data-profile]'))b.setAttribute('aria-pressed',String(b.dataset.profile===name));$('profile-hint').textContent=({quality:'Full resolution. Lossless in Auto where supported; HEIC/TIFF/GIF/BMP are converted, and HEIC to JPEG is lossy. JPEGs are not re-encoded.',balanced:'Up to 2560 px. Smallest tested JPEG that passes the Balanced checks and saves enough. PNG/WebP stay lossless.',compact:'Up to 1920 px. Smallest tested JPEG that passes the Compact checks and saves enough. PNG/WebP stay lossless.',custom:'Custom settings.'})[name];const adaptive=$('jpegSearch').value==='adaptive';$('jpegRole').textContent=adaptive?'starting point':'minimum';$('jpegHint').textContent=adaptive?'Searches for the smallest tested JPEG that passes the quality checks and saves enough. Info shows the quality used.':'Raised only if a quality check fails. Info shows the quality used.';$('jpegValue').textContent=$('jpegQuality').value;$('psnrValue').textContent=$('minPsnr').value==='0'?'Off':$('minPsnr').value+' dB';$('qpValue').textContent=$('videoQp').value;}
 function profile(name){const p=profiles[name];if(!p)return;['jpegQuality','photoMaxEdge','minPsnr','videoQp','videoMaxEdge','videoPreset','photoFidelity','jpegSearch'].forEach((k,i)=>$(k).value=p[i]);$('jpegReencode').checked=p[8];$('photoFormat').value='auto';$('videoBitrate').value='0';showValues();}
 $('preset').onchange=()=>{profile($('preset').value);settingsChanged();};
 for(const b of document.querySelectorAll('button[data-profile]'))b.onclick=()=>{$('preset').value=b.dataset.profile;profile(b.dataset.profile);settingsChanged();};
@@ -153,7 +161,7 @@ async function preview(e){
  // WASM memory only grows; a fresh worker returns the decode/encode peak to the OS.
  finally{if(epoch===previewEpoch){previewBusy=false;e.pendingKey=null;$('preview-elapsed').hidden=true;closeChannel();restartIdle();render();}}
 }
-function addFiles(files,dir=null,note=''){if(running){msg('Finish or cancel the current batch before adding files.');return;}let rejected=0;const added=[];for(const f of files){if(!fileSupported(f)||entries.length>=MAX_FILES||f.size>MAX_BYTES||!f.size){rejected++;continue;}const e={id:++sequence,file:f,dir,state:'Queued',output:null,info:null};entries.push(e);added.push(e);}if(!selected&&added.length)select(added[0]);else render();msg((added.length?added.length+' file(s) added. ':'No files added. ')+(rejected?rejected+' skipped: unsupported, empty, over 350 MB or over the '+MAX_FILES+'-file limit. ':'')+note);}
+function addFiles(files,dir=null,note=''){if(running){msg('Finish or cancel the current batch before adding files.');return;}let rejected=0;const added=[];for(const f of files){if(!pickedSupported(f)||entries.length>=MAX_FILES||f.size>MAX_BYTES||!f.size){rejected++;continue;}const e={id:++sequence,file:f,dir,state:'Queued',output:null,info:null};entries.push(e);added.push(e);}if(!selected&&added.length)select(added[0]);else render();msg((added.length?added.length+' file(s) added. ':'No files added. ')+(rejected?rejected+' skipped: not a supported photo/video type (JPEG, PNG, WebP, HEIC, TIFF, GIF, BMP, MP4, MOV), empty, over 350 MB or over the '+MAX_FILES+'-file limit. ':'')+note);}
 $('add').onclick=$('welcome-add').onclick=()=>$('files').click();
 $('files').onchange=e=>{addFiles(e.target.files);e.target.value='';};
 let dragDepth=0;

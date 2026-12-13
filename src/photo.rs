@@ -95,10 +95,13 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
         if u64::from(info.width)*u64::from(info.height)>MAX_PIXELS {return Err("HEIC exceeds 48 megapixels.".into());}
         let ctx=heic_rs::context::Context::open(bytes).map_err(err)?;
         let mut notes=vec!["HEIC primary image only; auxiliary depth, gain maps and motion assets are not carried.".into()];
-        if ctx.images().len()>1 {return Err("Multi-image HEIF: refusing to discard other images.".into());}
+        // A new file is written and the original is never changed, so a
+        // collection (burst, bracket) converts its primary image, with a note.
+        let others=ctx.images().len().saturating_sub(1);
+        if others>0 {notes.push(format!("Multi-image HEIF: only the primary image is converted; {others} other image(s) in the file are not included. The original keeps them."));}
         let id=info.primary_item;
-        let mut icc=ctx.declared_icc(id).map_err(err)?.map(|x|x.to_vec());
-        let color=ctx.declared_nclx(id).map_err(err)?;
+        let mut icc=match ctx.declared_icc(id) {Ok(x)=>x.map(|x|x.to_vec()),Err(e)=>{notes.push(format!("Unreadable HEIF color profile ignored ({e})."));None}};
+        let color=ctx.declared_nclx(id).unwrap_or_else(|e|{notes.push(format!("Unreadable HEIF color description ignored ({e})."));None});
         if let Some(c)=color {
             if matches!(c.transfer,16|18) {return Err("PQ/HLG HDR HEIC requires a real HDR tone mapper. Original retained; SDR conversion is unsupported.".into());}
             if icc.is_none() {
@@ -115,7 +118,7 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
         let opts=heic_rs::DecodeOptions::default().with_layout(heic_rs::PixelLayout::Rgba8).with_max_pixels(Some(MAX_PIXELS));
         let dec=heic_rs::decode(bytes,&opts).map_err(err)?;
         let image=DynamicImage::ImageRgba8(image::RgbaImage::from_raw(dec.width,dec.height,dec.data).ok_or("Invalid HEIC pixel length")?);
-        let mut exif=ctx.exif(id).map_err(err)?.map(|x|{let mut v=x.to_vec();if v.starts_with(b"Exif\0\0"){v.drain(..6);}v});
+        let mut exif=ctx.exif(id).unwrap_or_else(|e|{notes.push(format!("Unreadable HEIF EXIF omitted ({e})."));None}).map(|x|{let mut v=x.to_vec();if v.starts_with(b"Exif\0\0"){v.drain(..6);}v});
         if let Some(ref mut e)=exif { normalize_exif(e,true); }
         let mut xmp=ctx.xmp_item(id).and_then(|i|ctx.item_data(i).ok()).map(|x|x.into_owned());
         if xmp.as_deref().is_some_and(gain_map_metadata){xmp=None;notes.push("Gain-map XMP omitted because the referenced auxiliary image is not copied.".into());}
@@ -123,27 +126,28 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
     }
     let mut reader=ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(err)?;
     let format=reader.format().ok_or("Unrecognized image format")?;
-    if !matches!(format,image::ImageFormat::Jpeg|image::ImageFormat::Png|image::ImageFormat::WebP|image::ImageFormat::Tiff){return Err("Unsupported still-image format.".into());}
-    if format==image::ImageFormat::WebP && bytes.windows(4).any(|x|x==b"ANIM"){return Err("Animated WebP is not supported.".into());}
-    if format==image::ImageFormat::Png && bytes.windows(4).any(|x|x==b"acTL"){return Err("Animated PNG is not supported.".into());}
+    if !matches!(format,image::ImageFormat::Jpeg|image::ImageFormat::Png|image::ImageFormat::WebP|image::ImageFormat::Tiff|image::ImageFormat::Gif|image::ImageFormat::Bmp){return Err("Unsupported still-image format.".into());}
+    let mut notes=Vec::new();
+    // Auto retains animations before reaching here; an explicit conversion
+    // (to a still format) converts the first frame and says so.
+    use crate::photo_opt::policy::{gif_animated,png_animated,webp_animated};
+    let animated=match format {image::ImageFormat::WebP=>webp_animated(bytes),image::ImageFormat::Png=>png_animated(bytes),image::ImageFormat::Gif=>gif_animated(bytes),_=>false};
+    if animated {notes.push("Animated image: only the first frame (the default still image) is converted; the animation is not carried.".into());}
     let mut limits=image::Limits::default(); limits.max_image_width=Some(12000);limits.max_image_height=Some(12000);limits.max_alloc=Some(350*1024*1024);
     reader.limits(limits);
     let mut d=reader.into_decoder().map_err(err)?;
     let (w,h)=d.dimensions();
     if u64::from(w)*u64::from(h)>MAX_PIXELS{return Err("Image exceeds 48 megapixels.".into());}
-    let mut icc=d.icc_profile().map_err(err)?;
-    let mut exif=d.exif_metadata().map_err(err)?.map(|mut v|{if v.starts_with(b"Exif\0\0"){v.drain(..6);}v});
-    let orientation=d.orientation().map_err(err)?;
+    // Damaged optional metadata never blocks the pixels: it is left out, with a note.
+    let mut icc=d.icc_profile().unwrap_or_else(|e|{notes.push(format!("Unreadable embedded color profile ignored ({e}); default SDR color is assumed."));None});
+    let mut exif=d.exif_metadata().unwrap_or_else(|e|{notes.push(format!("Unreadable EXIF omitted ({e})."));None}).map(|mut v|{if v.starts_with(b"Exif\0\0"){v.drain(..6);}v});
+    let orientation=d.orientation().unwrap_or_else(|e|{notes.push(format!("Unreadable EXIF orientation ignored ({e}); stored pixel orientation is used."));image::metadata::Orientation::NoTransforms});
     let mut xmp=if format==image::ImageFormat::Jpeg {jpeg_xmp(bytes)} else {None};
-    let mut notes=Vec::new();
     if icc.as_deref().is_some_and(icc_hdr) {return Err("PQ/HLG HDR ICC profile requires a tone mapper. Original retained.".into());}
     if format==image::ImageFormat::Jpeg {
         let aux=jpeg_aux(bytes);
         if aux.direction()==Some(Direction::Hdr) && !s.allow_color_loss && !drop_aux {
             return Err("JPEG explicitly declares an HDR-base gain map. Its SDR reconstruction is not available for this color encoding. Original retained; enable color approximation only if the base rendering is acceptable.".into());
-        }
-        if aux.multi_picture && !aux.gain_map && !s.allow_color_loss && !drop_aux {
-            return Err("Multi-picture JPEG without a recognized gain map. Original retained to protect auxiliary images.".into());
         }
         if aux.gain_map {
             match aux.direction() {
@@ -192,7 +196,8 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
         if xmp.is_some(){xmp=None;notes.push("XMP omitted after orientation normalization to avoid conflicting orientation tags.".into());}
         notes.push("EXIF orientation normalized to match physically upright pixels.".into());
     }
-    if image.color().bits_per_pixel()/u16::from(image.color().channel_count())>8 && !s.allow_color_loss && target!="png" {return Err("High-bit-depth image: choose PNG or explicitly permit 8-bit conversion.".into());}
+    // JPEG and WebP store 8 bits per channel: the chosen format implies the reduction.
+    if image.color().bits_per_pixel()/u16::from(image.color().channel_count())>8 && target!="png" {notes.push("High-bit-depth source quantized to 8 bits per channel for this output format; choose PNG to keep 16-bit precision, and keep the original for precision work.".into());}
     if format==image::ImageFormat::Tiff {notes.push("TIFF first image only; specialized TIFF tags are not copied.".into());}
     if icc.is_none(){notes.push("No embedded ICC profile; reference and output use the default SDR color interpretation. Untagged non-sRGB color cannot be inferred reliably.".into());}
     Ok(Source{image,exif,icc,xmp,notes,heic:false,transform:Some(applied),pending})
@@ -245,6 +250,19 @@ pub(crate) fn encode_jpeg(px:&[u8],w:u32,h:u32,channels:usize,q:u8,sampling:crat
         // JFIF APP0 and Exif APP1 must stay first after SOI (JFIF 1.02, Exif 2.3 §4.5.4); XMP follows them.
         let at=after_jfif_and_exif(&out);out.splice(at..at,marker);}}
     Ok(out)
+}
+/// Composite onto opaque white (8-bit RGB, or grey when the source is grey).
+fn flatten_on_white(im:&DynamicImage)->DynamicImage{
+    let blend=|c:u8,a:u8|((u32::from(c)*u32::from(a)+255*(255-u32::from(a))+127)/255) as u8;
+    if im.color().has_color(){
+        let rgba=im.to_rgba8();let (w,h)=rgba.dimensions();
+        let px=rgba.pixels().flat_map(|p|[blend(p[0],p[3]),blend(p[1],p[3]),blend(p[2],p[3])]).collect();
+        DynamicImage::ImageRgb8(image::RgbImage::from_raw(w,h,px).expect("dimensions match"))
+    }else{
+        let la=im.to_luma_alpha8();let (w,h)=la.dimensions();
+        let px=la.pixels().map(|p|blend(p[0],p[1])).collect();
+        DynamicImage::ImageLuma8(image::GrayImage::from_raw(w,h,px).expect("dimensions match"))
+    }
 }
 /// Offset just past SOI and any leading JFIF APP0 / Exif APP1 segments.
 fn after_jfif_and_exif(jpeg:&[u8])->usize{
@@ -388,10 +406,20 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
     progress("Decoding source image");
     let mut src=decode(bytes,ext,s,plan.target,plan.orient,plan.intent=="optimize_adaptive")?;
     progress("Checking source dimensions and color profile");
+    // An explicit conversion (or permitted color approximation) drops a
+    // profile that cannot describe the written pixels, with a note; Auto keeps
+    // the original instead, because the colors would be approximated.
+    let approximate=plan.intent=="explicit_transform"||s.allow_color_loss;
     if let Some(profile)=&src.icc{
         let expected=if src.image.color().has_color(){&b"RGB "[..]}else{&b"GRAY"[..]};
-        if profile.get(16..20)!=Some(expected){return Err("ICC profile does not match the decoded pixel layout; original retained.".into());}
-        if plan.target=="webp"&&!src.image.color().has_color(){return Err("Grayscale ICC cannot be attached to RGB WebP safely.".into());}
+        let space=String::from_utf8_lossy(profile.get(16..20).unwrap_or_default()).trim().to_string();
+        if profile.get(16..20)!=Some(expected){
+            if !approximate {return Err(format!("ICC profile ({space}) does not match the decoded pixel layout; original retained."));}
+            src.icc=None;src.notes.push(format!("Embedded {space} color profile does not describe the decoded pixels and was not attached; colors are approximated as default SDR (sRGB)."));
+        } else if plan.target=="webp"&&!src.image.color().has_color(){
+            if !approximate {return Err("Grayscale ICC cannot be attached to RGB WebP safely.".into());}
+            src.icc=None;src.notes.push("Grayscale color profile cannot be attached to an RGB WebP and was not attached; gray levels are written as sRGB.".into());
+        }
     }
     if let Some(observer)=reference {
         progress("Building color-profiled source reference");
@@ -407,7 +435,14 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
         None=>src.image.to_rgba8().pixels().any(|p|p[3]!=255),
     };
     let fmt=match plan.target {"auto"=>if alpha {"png"} else {"jpg"},t=>t};
-    if alpha&&fmt=="jpg"{return Err("JPEG has no transparency. Choose PNG or WebP.".into());}
+    if alpha&&fmt=="jpg"{
+        // JPEG has no transparency: composite over white, as image viewers and
+        // print do, rather than fail. The guards then compare against the
+        // flattened image.
+        progress("Flattening transparency onto white");
+        src.image=flatten_on_white(&src.image);
+        src.notes.push("JPEG has no transparency: transparent areas were composited onto white. Choose PNG or WebP to keep transparency.".into());
+    }
     let resized=(nw,nh)!=(w,h);
     if resized{progress("Resizing image");}
     // Resize first, then rotate the (smaller) result, so no full-resolution
@@ -440,6 +475,12 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
     }
     if src.heic && src.icc.is_none(){src.notes.push("No embedded ICC profile; compatible SDR color is assumed.".into());}
     if s.preserve_metadata && src.xmp.is_some() && fmt!="jpg"{src.notes.push("XMP not transferred to this output format.".into());}
+    if s.preserve_metadata && fmt=="jpg" && src.xmp.as_ref().is_some_and(|x|x.len()+31>65535) {
+        src.xmp=None;src.notes.push("XMP omitted: it is larger than one JPEG segment (64 KiB) and extended XMP is not written.".into());
+    }
+    if s.preserve_metadata && fmt=="jpg" && src.exif.as_ref().is_some_and(|x|x.len()+8>65535) {
+        src.exif=None;src.notes.push("EXIF omitted: it is larger than one JPEG segment (64 KiB). Choose PNG or WebP to keep it.".into());
+    }
     if fmt=="jpg" && src.image.color().has_color() && src.image.as_rgb8().is_none(){
         progress("Preparing RGB pixels");
         src.image=DynamicImage::ImageRgb8(src.image.into_rgb8());
