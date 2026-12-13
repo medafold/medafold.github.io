@@ -3,6 +3,7 @@ import * as engine from './pkg/medafold.js';
 const ENGINE_BUILD='__MEDAFOLD_ENGINE_BUILD__';
 const {convert_with_progress,convert_with_reference,preview_photo}=engine;
 const ready=(async()=>{
+ if(!self.crypto?.subtle)throw Error('Secure context required: open Medafold over HTTPS or localhost.');
  await engine.default();
  if(typeof engine.engine_revision!=='function'||engine.engine_revision()!==ENGINE_BUILD)
   throw Error('WASM engine release mismatch. Open Medafold online and reload.');

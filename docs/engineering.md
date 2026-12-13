@@ -12,14 +12,14 @@
 | Input | Output | Restrictions |
 |---|---|---|
 | JPEG | JPEG, PNG, WebP | Single still; preserve EXIF/ICC and standard JPEG XMP where supported. |
-| PNG | PNG/JPEG/WebP | Refuse APNG; no transparent JPEG; high bit depth PNG only unless explicit approximation. |
+| PNG | PNG/JPEG/WebP | Refuse APNG; no transparent JPEG; high bit depth stays PNG (automatic) unless explicit approximation. |
 | WebP | JPEG/PNG/WebP | Refuse animation; lossless WebP output. |
 | TIFF | PNG/JPEG/WebP | First image only; specialized TIFF tags may be omitted, so originals essential. |
 | HEIC/HEIF | JPEG/PNG/WebP | Primary still image only; multiple display images refused; auxiliary images/gain maps are not represented. HEVC intra decoder compatibility varies. |
 | AVC or HEVC in MP4/MOV (including iPhone camera clips) | AVC MP4 | One video track; compressed audio copied unchanged (AAC, AC-3, E-AC-3, AC-4, ALAC, Opus, FLAC, APAC; QuickTime PCM refused); timed metadata (`mebx` location/orientation/Live Photo data), timecode and text/subtitle tracks copied sample for sample; no encrypted data or fragmented files; even dimensions; 8–12-bit 4:2:0; SDR BT.709/601, and BT.2020 SDR/HLG/PQ (incl. Dolby Vision 8.x base layers) converted to SDR BT.709; max 4K, 10 minutes, 350 MiB. Additional codec/container features may fail. |
 | RAW, GIF, AVIF, MKV, WebM, AVCHD, ProRes, AV1 video, unsupported HEIF sequences | None | Explicit unsupported input; original stays unchanged. |
 
-For non-fragmented MP4, the muxer reconstructs media samples and chunk offsets and copies original audio samples and the samples of timed metadata, timecode and text tracks (each keeps its own timing tables, sample descriptions and track references). It retains the movie and track headers (including times/rotation), simple edit lists, audio timing, ordinary user metadata and safe sample-entry color/aspect tags. Video is coded with I/P frames in display order and reconstructed timing. The output moov is at the end; it is not optimized for progressive streaming. No unsupported track is silently removed. Unknown format/codec details must be checked against representative files.
+For non-fragmented MP4, the muxer reconstructs media samples and chunk offsets and copies original audio samples and the samples of timed metadata, timecode and text tracks (each keeps its own timing tables, sample descriptions and track references). It retains the movie and track headers (including times/rotation), simple edit lists, audio timing, ordinary user metadata and safe sample-entry color/aspect tags. Video is coded with I/P frames in display order and reconstructed timing. The output is fast-start: `moov` precedes `mdat`, and the samples of all tracks (video, audio and pass-through tracks) are interleaved by decode time. No unsupported track is silently removed. Unknown format/codec details must be checked against representative files.
 
 ## Quality-first photo engine (`src/photo_opt`)
 HEIF and TIFF have no format-preserving optimizer and are not broadly viewable, so Auto converts them for compatibility (the pre-optimizer Auto mapping): HEIF to JPEG through the guarded quality search (PNG when the image has transparency), TIFF to lossless PNG, resized to the selected maximum edge. These conversions are kept even when larger than the source, with a note; the never-larger rule applies to format-preserving results.
@@ -84,6 +84,7 @@ A same-size guarded JPEG re-encode (`jpegReencode`) follows the "Auto resize, JP
 Known gaps that are not hidden by these rules: maker notes are opaque vendor data and are carried unchanged, so vendor-specific dimension or crop fields inside them can describe the original; HEIF sources (explicit conversion only) have an unknown container transform, so EXIF subject coordinates are removed and per-axis resolutions must be equal; retained originals keep everything. Metadata preservation off is therefore a size and tidiness option, **not a privacy sanitizer**: it does not touch retained originals and keeps colour profiles, orientation, JFIF/Adobe segments, PNG colour/physical chunks and safe-to-copy unknown PNG chunks, and it cannot remove information visible in the pixels.
 
 ## Embedded metadata
+- A JPEG segment holds at most 64 KB. EXIF or XMP larger than that is refused for JPEG output (choose PNG/WebP or disable metadata preservation) instead of being truncated or written as a corrupt segment. XMP is placed after the JFIF and Exif segments.
 - Photo ICC is attached separately from the EXIF retention switch; color profiles are essential to visual fidelity. File conversion never deliberately strips supported ICC profiles. An incompatible profile/pixel layout is rejected. SDR HEIC NCLX with Rec.709/P3 primaries and known transfer can produce an ICC matrix/TRC profile.
 - HEIF physical transformations are applied. EXIF orientation is normalized and the embedded thumbnail pointer is removed to avoid double orientation or stale preview. EXIF dimension, resolution and subject-coordinate tags are updated to the written image (see `exif` above); maker notes may still contain vendor dimension and offset data; GPS/date/camera fields are best effort, not guaranteed.
 - Standard JPEG XMP is retained when encoding JPEG; extended XMP, IPTC, custom APP markers, TIFF tags, HEIF auxiliary images, camera MakerNotes relocation and Live Photo pairings are not fully handled. Reported limitations matter for scientific/engineering media.
@@ -93,7 +94,7 @@ Known gaps that are not hidden by these rules: maker notes are opaque vendor dat
 - Browser File.lastModified is recorded exactly as an ISO UTC timestamp in sidecar. Filesystem creation time is not exposed, and standard web APIs cannot restore filesystem modification time. Embedded timestamps are independent of filesystem timestamps. Preserving file dates automatically would require an optional native helper (out of scope).
 
 ## Release criteria (must be completed before operational rollout)
-- [ ] CI compiles Rust to native and wasm32, runs all tests, produces reproducible lockfile.
+- [x] CI compiles Rust to native and wasm32, runs Clippy (correctness and suspicious lints) and all tests on every pull request, on the pinned toolchain; the lock file is generated by `scripts/build.sh` and archived with each build.
 - [ ] Real iPhone HEIC 8/10-bit SDR, rotation, portrait, wide-gamut ICC, HDR with gain map, and multi-image examples: compare source to output on color-managed displays. Verify HDR rejection where appropriate.
 - [ ] Engineering photos: text, drawings, tiny labels, low-light noise, fine texture, alpha, monochrome, ICC-bearing files. Inspect at 100% and compare source/output in an independent tool.
 - [ ] Source and destination files: assert all original hashes unchanged; pre-existing filenames preserved; case-insensitive filenames and permission denial; write abort and retries; check report and sidecar names.
@@ -106,10 +107,10 @@ Known gaps that are not hidden by these rules: maker notes are opaque vendor dat
 
 ## Known engineering compromises
 - No globally atomic exclusive-create or restoration of filesystem times using web APIs. The output unique-ID strategy and pre-write existence check avoid normal collisions. Failed file writes can leave an empty created file; no unrelated path is deleted.
-- No automatic automatic save without explicit user permission, no first-ever access completely offline unless already installed/served from a local trusted origin.
+- No automatic save without explicit user permission, no first-ever access completely offline unless already installed/served from a local trusted origin.
 - The runtime is pure-Rust media processing within WASM, but uses JS as the necessary browser adapter. The standards-based Web Crypto browser API hashes bytes and the service worker caches static assets. The UI is HTML/CSS, not authored entirely in Rust.
 - No backend and no persistent user-media store. Large blobs may be internally memory/disk backed by browser. Queue outputs are bounded at batch checkpoints and the worker is recycled. Very large files may still be refused by a resource-constrained browser.
-- The ZIP is source, not a compiled build. Rust and browser testing could not be performed in the generation environment. The test suite is supplied to expose integration issues; it is not evidence that they passed.
+- CI builds and tests every change (see the Testing section of the README), but all automated fixtures are synthetic. Real-device and real-file validation in the release criteria below remains required.
 
 ## API references for maintainers
 - https://docs.rs/image/0.25.8/image/

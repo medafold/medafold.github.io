@@ -14,7 +14,7 @@ const ctx=vm.createContext({
   postMessage(m){this.job=m;this.emit('progress',{stage:'Encoding JPG'});}
   emit(type,extra={}){this.onmessage({data:{type,id:this.job.id,...extra}});}
  },
- ENGINE_BUILD:'test-release',WORKER_URL:'./worker.js',channel:null,ready:false,requestId:0,running:false,selected:null,
+ SECURE:true,ENGINE_BUILD:'test-release',WORKER_URL:'./worker.js',channel:null,ready:false,requestId:0,running:false,selected:null,
  isVideo:e=>e.video===true,needsRustPreview:()=>true,engineStatus(){},render(){},renderComparison(){},msg(){},$:()=>({hidden:false})
 });
 vm.runInContext(code,ctx);

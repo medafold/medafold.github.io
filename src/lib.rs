@@ -150,6 +150,7 @@ pub struct MetadataSummary {
     pub gps: Option<String>,
     pub movie_created_unix: Option<i64>,
 }
+#[derive(Debug)]
 pub struct Output { pub bytes:Vec<u8>, pub info:Info }
 #[wasm_bindgen]
 pub struct Conversion { output: Output }

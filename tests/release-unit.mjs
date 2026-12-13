@@ -46,10 +46,17 @@ const context=vm.createContext({
 });
 vm.runInContext('const RELEASE_ID='+JSON.stringify(rel)+';const ASSET_HASHES='+JSON.stringify(hashes)+';\n'+source,context);
 const lifecycle=type=>new Promise((resolve,reject)=>handlers[type]({waitUntil:p=>p.then(resolve,reject)}));
+const background=[];
 const fetchEvent=(url,mode='same-origin')=>new Promise((resolve,reject)=>{
- handlers.fetch({request:{url,method:'GET',mode},respondWith:p=>p.then(resolve,reject)});
+ handlers.fetch({request:{url,method:'GET',mode},respondWith:p=>p.then(resolve,reject),waitUntil:p=>background.push(p)});
 });
+// Several older releases with recorded install times, created out of order:
+// retention must keep the two most recent by install time, not key order.
+const marker=root+'.medafold-installed';
+for(const [name,time] of [['medafold-release-newer',3000],['medafold-release-oldest',1000]])
+ await (await caches.open(name)).put(marker,new Response(String(time)));
 const old=await caches.open('medafold-legacy');
+await old.put(marker,new Response('2000'));
 await old.put(root+'worker.js',new Response('obsolete worker'));
 await old.put(root+'pkg/medafold_bg.wasm',new Response('obsolete wasm'));
 const wasmURL=root+'releases/'+rel+'/pkg/medafold_bg.wasm';
@@ -65,6 +72,9 @@ await lifecycle('install');
 await lifecycle('activate');
 assert.equal(skipped,1);
 assert.equal(claimed,1);
+assert.deepEqual([...cacheData.keys()].filter(k=>k!=='medafold-release-'+rel).sort(),['medafold-legacy','medafold-release-newer'],
+ 'Activation keeps exactly the two most recently installed previous releases');
+assert.ok(await (await caches.open('medafold-release-'+rel)).match(marker),'Install time is recorded');
 let reported;handlers.message({data:{type:'medafold-release'},ports:[{postMessage:r=>reported=r.revision}]});
 assert.equal(reported,rel);
 assert.ok(requests.every(r=>r.cache==='no-store'));
@@ -80,4 +90,8 @@ files.set(wasmURL,'wrong engine');
 assert.equal((await fetchEvent(wasmURL)).status,503);
 files.set(wasmURL,wasm);
 assert.equal(await (await fetchEvent(wasmURL)).text(),wasm);
-console.log('Atomic install, stale CDN rejection, old/new isolation, offline navigation, and recovery integrity passed.');
+await Promise.all(background);
+// The verified online recovery re-fills the evicted entry, so the next start works offline.
+network=false;
+assert.equal(await (await fetchEvent(wasmURL)).text(),wasm);
+console.log('Atomic install, stale CDN rejection, old/new isolation, ordered retention, offline navigation, recovery integrity and cache re-fill passed.');

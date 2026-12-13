@@ -109,7 +109,8 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
             }
         }
         if info.bit_depth>8 && color.is_none() && icc.is_none() && !s.allow_color_loss {return Err("High-bit-depth HEIC with unknown transfer; original retained.".into());}
-        if info.bit_depth>8 {notes.push("High-bit-depth source quantized to 8-bit; keep original for precision work.".into());} if s.allow_color_loss {notes.push("Color approximation is enabled; appearance may differ.".into());}
+        if info.bit_depth>8 {notes.push("High-bit-depth source quantized to 8-bit; keep original for precision work.".into());}
+        if s.allow_color_loss {notes.push("Color approximation is enabled; appearance may differ.".into());}
         if icc.as_deref().is_some_and(icc_hdr) {return Err("HDR ICC transfer is not supported by the SDR encoder. Original retained.".into());}
         let opts=heic_rs::DecodeOptions::default().with_layout(heic_rs::PixelLayout::Rgba8).with_max_pixels(Some(MAX_PIXELS));
         let dec=heic_rs::decode(bytes,&opts).map_err(err)?;
@@ -240,8 +241,21 @@ pub(crate) fn encode_jpeg(px:&[u8],w:u32,h:u32,channels:usize,q:u8,sampling:crat
     use crate::photo_opt::jpeg::encoder;
     let meta=encoder::Meta{exif:if s.preserve_metadata{src.exif.as_deref()}else{None},icc:src.icc.as_deref()};
     let mut out=encoder::encode(px,w,h,channels,q,sampling,&meta)?;
-    if s.preserve_metadata {if let Some(x)=&src.xmp {let hdr=b"http://ns.adobe.com/xap/1.0/\0";let n=hdr.len()+x.len()+2;if n>65535{return Err("XMP exceeds JPEG segment limit; refusing metadata loss.".into());}let mut marker=vec![255,225];marker.extend_from_slice(&(n as u16).to_be_bytes());marker.extend_from_slice(hdr);marker.extend_from_slice(x);out.splice(2..2,marker);}}
+    if s.preserve_metadata {if let Some(x)=&src.xmp {let hdr=b"http://ns.adobe.com/xap/1.0/\0";let n=hdr.len()+x.len()+2;if n>65535{return Err("XMP exceeds JPEG segment limit; refusing metadata loss.".into());}let mut marker=vec![255,225];marker.extend_from_slice(&(n as u16).to_be_bytes());marker.extend_from_slice(hdr);marker.extend_from_slice(x);
+        // JFIF APP0 and Exif APP1 must stay first after SOI (JFIF 1.02, Exif 2.3 §4.5.4); XMP follows them.
+        let at=after_jfif_and_exif(&out);out.splice(at..at,marker);}}
     Ok(out)
+}
+/// Offset just past SOI and any leading JFIF APP0 / Exif APP1 segments.
+fn after_jfif_and_exif(jpeg:&[u8])->usize{
+    let mut p=2;
+    while let Some(&[0xff,marker,hi,lo])=jpeg.get(p..p+4){
+        let len=usize::from(u16::from_be_bytes([hi,lo]));let payload=jpeg.get(p+4..p+2+len).unwrap_or_default();
+        let keep=(marker==0xe0&&payload.starts_with(b"JFIF\0"))||(marker==0xe1&&payload.starts_with(b"Exif\0\0"));
+        if !keep||len<2||p+2+len>jpeg.len(){break;}
+        p+=2+len;
+    }
+    p
 }
 /// Reference uses the same decoded pixels and ICC as the encoder, not the browser's
 /// native HDR gain-map renderer. It never modifies the underlying source.
@@ -609,5 +623,32 @@ mod color_time_tests {
         let result=convert(&input,"jpg",&s).unwrap();
         assert!(!result.info.skipped);
         assert!(result.bytes.len()>input.len());
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use image::codecs::jpeg::JpegEncoder;
+    fn markers(jpeg:&[u8])->Vec<(u8,Vec<u8>)>{let mut out=Vec::new();let mut p=2;while let Some(&[0xff,m,hi,lo])=jpeg.get(p..p+4){if m==0xda{break;}let n=usize::from(u16::from_be_bytes([hi,lo]));out.push((m,jpeg[p+4..p+2+n].to_vec()));p+=2+n;}out}
+    #[test]
+    fn reencoded_jpeg_keeps_jfif_and_exif_before_xmp() {
+        let im=DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16,16,image::Rgb([90,110,120])));
+        let mut base=Vec::new();let mut enc=JpegEncoder::new_with_quality(&mut base,90);
+        enc.set_exif_metadata(b"MM\0*\0\0\0\x08\0\0\0\0\0\0".to_vec()).unwrap();
+        enc.encode(im.as_bytes(),16,16,ExtendedColorType::Rgb8).unwrap();
+        let xmp=b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";let mut seg=vec![0xff,0xe1];
+        seg.extend_from_slice(&((xmp.len()+2) as u16).to_be_bytes());seg.extend_from_slice(xmp);
+        let mut input=base.clone();let mut at=2;
+        while matches!(base.get(at+1),Some(0xe0|0xe1)){at+=2+usize::from(u16::from_be_bytes([base[at+2],base[at+3]]));}
+        input.splice(at..at,seg);
+        for s in [Settings{photo_format:"jpg".into(),min_psnr:0.0,..Default::default()},Settings{photo_format:"jpg".into(),min_psnr:0.0,photo_max_edge:8,..Default::default()}]{
+            let out=convert(&input,"jpg",&s).unwrap();let segs=markers(&out.bytes);
+            let pos=|f:&dyn Fn(&(u8,Vec<u8>))->bool|segs.iter().position(f);
+            let jfif=pos(&|s|s.0==0xe0&&s.1.starts_with(b"JFIF\0"));
+            let exif=pos(&|s|s.0==0xe1&&s.1.starts_with(b"Exif\0\0")).unwrap();
+            let x=pos(&|s|s.0==0xe1&&s.1.starts_with(b"http://ns.adobe.com/xap/1.0/")).unwrap();
+            assert!(jfif.is_none_or(|j|j==0&&j<exif)&&exif<x,"{:?}",segs.iter().map(|s|s.0).collect::<Vec<_>>());
+        }
     }
 }

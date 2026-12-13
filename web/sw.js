@@ -3,6 +3,8 @@
 const CACHE='medafold-release-'+RELEASE_ID;
 const SCOPE=self.registration.scope;
 const URLS=new Map(Object.entries(ASSET_HASHES).map(([path,hash])=>[new URL(path,SCOPE).href,hash]));
+// Install time is recorded inside each release cache; Cache Storage key order is not specified.
+const INSTALLED=new URL('./.medafold-installed',SCOPE).href;
 const hex=buffer=>Array.from(new Uint8Array(buffer),b=>b.toString(16).padStart(2,'0')).join('');
 
 self.addEventListener('install',event=>event.waitUntil((async()=>{
@@ -17,6 +19,7 @@ self.addEventListener('install',event=>event.waitUntil((async()=>{
    if(actual!==expected)throw Error('Release integrity mismatch: '+url);
    await cache.put(url,response);
   }
+  await cache.put(INSTALLED,new Response(String(Date.now())));
  }catch(error){await caches.delete(CACHE);throw error;}
  await self.skipWaiting();
 })()));
@@ -24,8 +27,13 @@ self.addEventListener('install',event=>event.waitUntil((async()=>{
 self.addEventListener('activate',event=>event.waitUntil((async()=>{
  // Preserve a bounded number of previous releases for already-open tabs.
  // Versioned paths cannot select bytes belonging to a different release.
- const old=(await caches.keys()).filter(k=>k.startsWith('medafold-')&&k!==CACHE);
- for(const key of old.slice(0,Math.max(0,old.length-2)))await caches.delete(key);
+ const old=[];
+ for(const key of (await caches.keys()).filter(k=>k.startsWith('medafold-')&&k!==CACHE)){
+  const marker=await (await caches.open(key)).match(INSTALLED);
+  old.push({key,time:Number(marker?await marker.text():0)||0});
+ }
+ old.sort((a,b)=>a.time-b.time);
+ for(const {key} of old.slice(0,Math.max(0,old.length-2)))await caches.delete(key);
  await self.clients.claim();
 })()));
 
@@ -54,6 +62,9 @@ self.addEventListener('fetch',event=>{
    const response=await fetch(request,{cache:'no-store'});
    if(!response.ok||response.redirected||hex(await crypto.subtle.digest('SHA-256',await response.clone().arrayBuffer()))!==URLS.get(url.href))
     return new Response('Medafold release unavailable. Reload online.',{status:503});
+   // Re-fill an evicted entry so the next offline start works again.
+   const copy=response.clone();
+   event.waitUntil(caches.open(CACHE).then(c=>c.put(url.href,copy)).catch(()=>{}));
    return response;
   })());return;
  }

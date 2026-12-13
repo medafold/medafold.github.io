@@ -92,7 +92,10 @@ fn nal_units(b:&[u8])->Vec<&[u8]>{
     while i+3<=b.len(){if b[i..].starts_with(&[0,0,0,1]){starts.push((i,i+4));i+=4;}else if b[i..].starts_with(&[0,0,1]){starts.push((i,i+3));i+=3;}else{i+=1;}}
     starts.iter().enumerate().filter_map(|(j,&(_,a))|{let z=starts.get(j+1).map_or(b.len(),|v|v.0);if a<z{Some(&b[a..z])}else{None}}).collect()
 }
-struct Encoded {samples:Vec<Vec<u8>>,keys:Vec<u32>,sps:Vec<u8>,pps:Vec<u8>,enc:Encoder,w:u32,h:u32,ow:u32,oh:u32}
+/// Upper bound for the assembled output held in memory.
+const MAX_OUTPUT:usize=500*1024*1024;
+/// `bytes` totals the encoded samples so far; it is checked per frame so an oversized result fails early.
+struct Encoded {samples:Vec<Vec<u8>>,bytes:usize,keys:Vec<u32>,sps:Vec<u8>,pps:Vec<u8>,enc:Encoder,w:u32,h:u32,ow:u32,oh:u32}
 impl Encoded {
     fn frame(&mut self,w:u32,h:u32,y:&[u8],u:&[u8],v:&[u8])->Result<()>{
         if w!=self.w||h!=self.h||y.len()!=w as usize*h as usize||u.len()!=y.len()/4||v.len()!=u.len(){return Err("Unsupported picture layout, bit depth or changing dimensions.".into());}
@@ -106,6 +109,7 @@ impl Encoded {
         let mut sample=Vec::new();let mut key=false;let mut pictures=0;
         for n in nal_units(&au){match n[0]&31{7=>{if !self.sps.is_empty()&&self.sps!=n{return Err("Changing encoder SPS".into());}self.sps=n.to_vec();},8=>{self.pps=n.to_vec();},5=>{key=true;pictures+=1;push32(&mut sample,n.len() as u32);sample.extend_from_slice(n);},1=>{pictures+=1;push32(&mut sample,n.len() as u32);sample.extend_from_slice(n);},6=>{push32(&mut sample,n.len() as u32);sample.extend_from_slice(n);},_=>{}}}
         if pictures!=1{return Err("Encoder did not return exactly one picture per frame.".into());}
+        self.bytes+=sample.len();if self.bytes>MAX_OUTPUT{return Err("Output would exceed the 500 MB memory budget. Reduce resolution or raise QP.".into());}
         self.samples.push(sample);if key{self.keys.push(self.samples.len() as u32);}Ok(())
     }
 }
@@ -185,7 +189,7 @@ fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>,Option<Str
     if fps<1.0||fps>120.0||total as f64/t.scale as f64>600.0{return Err("Supported video range: 1–120 fps, up to 10 minutes.".into());}
     let mut cfg=EncoderConfig::new(ow as usize,oh as usize);cfg.qp=s.video_qp;cfg.bitrate=s.video_bitrate;cfg.framerate=fps as f32;cfg.gop_size=(fps*2.0).round() as u32;cfg.mbtree=false;cfg.bframes=0;cfg.preset=match s.video_preset.as_str(){"fast"=>Preset::Fast,"quality"=>Preset::Quality,_=>Preset::Balanced};
     let enc=Encoder::new(cfg).map_err(|e|e.to_string())?;
-    let mut out=Encoded{samples:vec![],keys:vec![],sps:vec![],pps:vec![],enc,w,h,ow,oh};
+    let mut out=Encoded{samples:vec![],bytes:0,keys:vec![],sps:vec![],pps:vec![],enc,w,h,ow,oh};
     if matches!(t.entry.0,b"avc1"|b"avc3"){
         let avc=get(&c,b"avcC")?;
         let length_size=(avc.get(4).ok_or("Truncated avcC")?&3)+1;
@@ -218,7 +222,10 @@ fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>,Option<Str
     if out.samples.len()!=t.samples.len()||out.sps.len()<4||out.pps.is_empty(){return Err("Decoded frame count differs from source; original retained.".into());}
     let mut pts=t.pts.clone();pts.sort_unstable();let first=pts[0];let mut dur=Vec::new();
     for x in pts.windows(2){let d=x[1]-x[0];if d<=0||d>u32::MAX as i64{return Err("Non-monotonic video presentation clock".into());}dur.push(d as u32);}
-    let last=total as i64-(pts[pts.len()-1]-first);if last<=0||last>u32::MAX as i64{return Err("Cannot preserve original video duration.".into());}dur.push(last as u32);
+    let mut last=total as i64-(pts[pts.len()-1]-first);
+    // Variable frame rate with reordering: the presentation span can exceed the decode-time total; keep the last-presented frame's own duration.
+    if last<=0{let (i,_)=t.pts.iter().enumerate().max_by_key(|&(_,&p)|p).ok_or("Empty video track")?;last=i64::from(t.dur[i]);}
+    if last<=0||last>u32::MAX as i64{return Err("Cannot preserve original video duration.".into());}dur.push(last as u32);
     Ok((out,dur,first,cols,color_note))
 }
 fn sample_entry(t:&Track,e:&Encoded,cols:&[u8])->Result<Vec<u8>>{
@@ -263,6 +270,17 @@ fn movie_creation_time(mvhd: &[u8]) -> Option<i64> {
     // Limit dates to the representable, practical media provenance range.
     if (-2_082_844_800..=253_402_300_799).contains(&unix) { Some(unix) } else { None }
 }
+/// Per-sample decode durations of a pass-through track, used only to interleave
+/// its samples with the video. Lenient: an unreadable table yields fewer entries,
+/// and the remaining samples are placed at the last known decode time.
+fn sample_durations(t:&Track)->Vec<u32>{
+    let mut out=Vec::new();
+    let Some(table)=boxes(t.stbl).ok().and_then(|st|opt(&st,b"stts")) else{return out};
+    let Ok(n)=count(table,4,8) else{return out};
+    for i in 0..n{let (Ok(c),Ok(d))=(u32at(table,8+i*8),u32at(table,12+i*8)) else{break};
+        let c=(c as usize).min(t.samples.len().saturating_sub(out.len()));out.extend(std::iter::repeat_n(d,c));}
+    out
+}
 pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     let top=boxes(bytes)?;if opt(&top,b"moof").is_some(){return Err("Fragmented MP4 not supported.".into());}
     let moov=boxes(get(&top,b"moov")?)?;
@@ -271,16 +289,36 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     let mut tracks=vec![];for &(tag,v) in &moov{if tag==b"trak"{tracks.push(track(v,bytes)?);}}
     if tracks.iter().filter(|t|t.video).count()!=1{return Err("Exactly one video track required.".into());}
     let v=tracks.iter().find(|t|t.video).unwrap();let (e,d,first,cols,color_note)=encode(v,s)?;
-    let mut result=boxout(b"ftyp",b"isom\0\0\x02\0isomiso2avc1mp41");
-    let mut media=vec![];let mut rebuilt=vec![];
-    for t in &tracks{let mut offsets=vec![];let mut sizes=vec![];
-        let samples:Vec<&[u8]>=if t.video{e.samples.iter().map(Vec::as_slice).collect()}else{t.samples.clone()};
-        for x in samples{let offset=result.len()+8+media.len();if offset+x.len()>500*1024*1024{return Err("Output would exceed memory budget.".into());}offsets.push(offset as u32);sizes.push(x.len() as u32);media.extend_from_slice(x);}
-        rebuilt.push(rewrite_track(t,&offsets,&sizes,if t.video{Some((&e,&d,first,&cols))}else{None})?);
-    }
-    result.extend(boxout(b"mdat",&media));let mut m=vec![];let mut i=0;
-    for (tag,v) in moov{if tag==b"trak"{m.extend_from_slice(&rebuilt[i]);i+=1;}else if s.preserve_metadata||!matches!(tag,b"udta"|b"meta"){m.extend(boxout(tag,v));}}
-    result.extend(boxout(b"moov",&m));
+    let ftyp=boxout(b"ftyp",b"isom\0\0\x02\0isomiso2avc1mp41");
+    let track_samples:Vec<Vec<&[u8]>>=tracks.iter().map(|t|if t.video{e.samples.iter().map(Vec::as_slice).collect()}else{t.samples.clone()}).collect();
+    let media_len:usize=track_samples.iter().flatten().map(|x|x.len()).sum();
+    // Fast start: moov precedes mdat so playback can begin before the whole file is read. Samples are
+    // interleaved by decode time so a progressive reader gets audio and video together. Chunk offsets
+    // depend on the moov size, which does not depend on the offset values: build once to measure, once to write.
+    let mut order:Vec<(f64,usize,usize)>=Vec::with_capacity(track_samples.iter().map(Vec::len).sum());
+    for (ti,t) in tracks.iter().enumerate(){let durations=if t.video{d.clone()}else{sample_durations(t)};let mut dts=0u64;
+        for si in 0..track_samples[ti].len(){order.push((dts as f64/f64::from(t.scale.max(1)),ti,si));dts+=u64::from(durations.get(si).copied().unwrap_or(0));}}
+    order.sort_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut relative:Vec<Vec<usize>>=track_samples.iter().map(|s|vec![0;s.len()]).collect();let mut at=0usize;
+    for &(_,ti,si) in &order{relative[ti][si]=at;at+=track_samples[ti][si].len();}
+    let build_moov=|base:usize|->Result<Vec<u8>>{
+        let mut rebuilt=vec![];
+        for (ti,(t,samples)) in tracks.iter().zip(&track_samples).enumerate(){
+            let mut offsets=Vec::with_capacity(samples.len());let mut sizes=Vec::with_capacity(samples.len());
+            for (si,x) in samples.iter().enumerate(){offsets.push(u32::try_from(base+relative[ti][si]).map_err(|_|"Output too large for 32-bit offsets")?);sizes.push(x.len() as u32);}
+            rebuilt.push(rewrite_track(t,&offsets,&sizes,if t.video{Some((&e,&d,first,&cols))}else{None})?);
+        }
+        let mut m=vec![];let mut i=0;
+        for &(tag,v) in &moov{if tag==b"trak"{m.extend_from_slice(&rebuilt[i]);i+=1;}else if s.preserve_metadata||!matches!(tag,b"udta"|b"meta"){m.extend(boxout(tag,v));}}
+        Ok(boxout(b"moov",&m))
+    };
+    let moov_len=build_moov(0)?.len();
+    if ftyp.len()+moov_len+8+media_len>MAX_OUTPUT{return Err("Output would exceed the 500 MB memory budget.".into());}
+    let moov_box=build_moov(ftyp.len()+moov_len+8)?;debug_assert_eq!(moov_box.len(),moov_len);
+    let mut result=Vec::with_capacity(ftyp.len()+moov_box.len()+8+media_len);
+    result.extend_from_slice(&ftyp);result.extend_from_slice(&moov_box);
+    push32(&mut result,u32::try_from(media_len+8).map_err(|_|"Output too large")?);result.extend_from_slice(b"mdat");
+    for &(_,ti,si) in &order{result.extend_from_slice(track_samples[ti][si]);}
     let mut notes=vec!["H.264 MP4; audio samples copied unchanged. Original movie timing, rotation and edit lists retained.".into(),"Container tags preserved where possible; codec-specific metadata is not transferred. Video quality is QP-based, not objectively verified.".into()];
     let mut kinds:Vec<String>=tracks.iter().filter(|t|PASSTHROUGH.contains(&&t.kind[..])).map(|t|match &t.kind{b"meta"=>"timed metadata".to_string(),b"tmcd"=>"timecode".into(),_=>"text/subtitle".into()}).collect();
     kinds.dedup();

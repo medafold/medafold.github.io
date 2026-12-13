@@ -111,5 +111,3 @@ assert.throws(()=>convert(png.slice(0,png.length-20),'truncated.png',auto));
   assert.deepEqual(data,pngSamples(p16).data,'16-bit samples must be identical');}}
 console.log('WASM smoke: strict Auto exact PNG/JPEG, retention, truncation and 16-bit/alpha passed');
 console.log('WASM smoke: PNG/JPEG, ISO gain-map regression, corrupt-input rejection passed');
-
-await import("./timeout-unit.mjs");
