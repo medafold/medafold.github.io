@@ -65,7 +65,6 @@ Open http://localhost:8080. Do not open index.html with file://; WASM modules, w
 | Color-loss permission | Off |
 | Processing time limit | Automatic: photo preview 3 min, photo encoding 10 min, video 30 min; adjustable 1–60 min |
 | Larger output | Auto never writes a larger or equal file in the source format (the original is retained); HEIC/TIFF compatibility conversions are kept with a size note. An explicitly chosen format keeps the candidate for review, with a size warning |
-| Provenance sidecar | On |
 | Automatic save | On for writable directories; single-file download otherwise |
 
 ## Quality-first photo optimization
@@ -92,7 +91,7 @@ No media upload or API calls. Application files are cached by a service worker f
 
 ## Safety, color, metadata and formats
 
-Detailed format restrictions, refusal policy, and verification steps are in [docs/engineering.md](docs/engineering.md). Read before deploying. Originals should always remain authoritative engineering evidence. The sidecar is provenance, not a substitute for embedded metadata or original metadata; hashes are not digital signatures. Both photo panes share the same decoded SDR interpretation and embedded ICC; color profiles remain even if optional metadata is disabled. ISO 21496-1 gain-map JPEGs are inspected for their binary rendition direction, including version-only primary markers and full auxiliary records. Recognized SDR-base gain-map JPEGs are converted without HDR enhancement; when only a version marker is present, the independently decodable base JPEG is used with a warning. Explicitly HDR-base inputs and unsupported HDR transfer curves still require an appropriate HDR conversion engine; an explicit approximation option is available for supported base-only JPEGs. Nonstandard unprofiled PNG color is refused unless approximation is explicitly enabled. Some color cases and formats intentionally fail rather than generate a suspicious result. The reference is bounded to 1800 px, not a full-resolution proof or a complete HDR color-management system.
+Detailed format restrictions, refusal policy, and verification steps are in [docs/engineering.md](docs/engineering.md). Read before deploying. Originals should always remain authoritative engineering evidence. The Report is provenance, not a substitute for embedded metadata or original metadata; hashes are not digital signatures. Both photo panes share the same decoded SDR interpretation and embedded ICC; color profiles remain even if optional metadata is disabled. ISO 21496-1 gain-map JPEGs are inspected for their binary rendition direction, including version-only primary markers and full auxiliary records. Recognized SDR-base gain-map JPEGs are converted without HDR enhancement; when only a version marker is present, the independently decodable base JPEG is used with a warning. Explicitly HDR-base inputs and unsupported HDR transfer curves still require an appropriate HDR conversion engine; an explicit approximation option is available for supported base-only JPEGs. Nonstandard unprofiled PNG color is refused unless approximation is explicitly enabled. Some color cases and formats intentionally fail rather than generate a suspicious result. The reference is bounded to 1800 px, not a full-resolution proof or a complete HDR color-management system.
 
 ## Testing
 

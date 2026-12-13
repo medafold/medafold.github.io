@@ -63,7 +63,6 @@ with sync_playwright() as p:
     page.goto(f'http://127.0.0.1:{server.server_port}/')
     page.locator('#engine.ready').wait_for(timeout=120000)
     page.locator(f'button[data-profile={profile}]').click()
-    page.evaluate("() => { const c = document.querySelector('#sidecar'); if (c.checked) { c.checked = false; c.dispatchEvent(new Event('change', {bubbles: true})); } }")
     idle = {'total': 0, 'largest': 0}
     threading.Thread(target=sample, daemon=True).start()
     time.sleep(1.0)
