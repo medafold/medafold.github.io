@@ -1,7 +1,8 @@
 //! Conservative ISO-BMFF/QuickTime writer: preserves movie/track headers, edit
 //! lists, original compressed audio samples, timed metadata/timecode/text
-//! tracks (copied sample for sample) and safe container metadata. Rejects
-//! files whose sample layout cannot be rewritten safely.
+//! tracks (copied sample for sample) and safe container metadata. A track
+//! whose sample layout cannot be rewritten safely is left out with a note;
+//! a movie whose main video track cannot be read is rejected.
 use crate::{Result,Settings,Info,Output,MetadataSummary,dimensions};
 use crate::video_tone::{self,Plan,Transfer,Converter};
 use rusty_h264_encoder::{Encoder,EncoderConfig,Preset};
@@ -20,6 +21,82 @@ fn boxes(mut b:&[u8])->Result<Vec<B<'_>>> {
         let n=n as usize;o.push((&b[4..8],&b[h..n]));b=&b[n..];
         if o.len()>100_000{return Err("Too many MP4 boxes".into());}
     }Ok(o)
+}
+/// Top-level boxes, tolerating damage after the movie: trailing padding or a
+/// truncated final box is ignored once `moov` has been read (any sample that
+/// points into missing data still fails when the tracks are read).
+fn top_boxes(b:&[u8])->Result<(Vec<B<'_>>,Option<String>)>{
+    let mut o=Vec::new();let mut rest=b;
+    while !rest.is_empty(){
+        let one=rest.get(..8).and_then(|h|{let n=u32::from_be_bytes(h[..4].try_into().unwrap()) as u64;let (n,hl)=match n{1=>(rest.get(8..16).map(|x|u64::from_be_bytes(x.try_into().unwrap()))?,16),0=>(rest.len() as u64,8),n=>(n,8)};(n>=hl as u64&&n<=rest.len() as u64).then_some((n as usize,hl))});
+        match one {
+            Some((n,hl))=>{o.push((&rest[4..8],&rest[hl..n]));rest=&rest[n..];}
+            None if o.iter().any(|x:&B|x.0==b"moov")=>return Ok((o,Some(format!("{} bytes of unreadable data at the end of the file were ignored.",rest.len())))),
+            None=>return boxes(b).map(|v|(v,None)),
+        }
+        if o.len()>100_000{return Err("Too many MP4 boxes".into());}
+    }
+    Ok((o,None))
+}
+/// Handler type of a `trak` box, read without validating the rest of it.
+fn handler(trak:&[u8])->Option<[u8;4]>{
+    let md=boxes(get(&boxes(trak).ok()?,b"mdia").ok()?).ok()?;
+    get(&md,b"hdlr").ok()?.get(8..12)?.try_into().ok()
+}
+/// Track-header flag "enabled" (ISO/IEC 14496-12 8.3.2).
+fn enabled(trak:&[u8])->bool{
+    boxes(trak).ok().and_then(|v|get(&v,b"tkhd").ok().and_then(|t|t.get(3).copied())).is_none_or(|f|f&1!=0)
+}
+/// `tkhd` track ID and duration (movie timescale), versions 0 and 1.
+fn tkhd(trak:&[u8])->Option<&[u8]>{get(&boxes(trak).ok()?,b"tkhd").ok()}
+fn track_id(trak:&[u8])->Option<u32>{let t=tkhd(trak)?;u32at(t,if t.first()==Some(&1){20}else{12}).ok()}
+fn track_duration(trak:&[u8])->Option<u64>{let t=tkhd(trak)?;if t.first()==Some(&1){u64at(t,28).ok()}else{u32at(t,20).ok().map(u64::from)}}
+/// Track IDs a `trak` references through its `tref` box (any reference type).
+fn tref_ids(trak:&[u8])->Vec<u32>{
+    boxes(trak).ok().and_then(|v|get(&v,b"tref").ok().and_then(|r|boxes(r).ok()))
+        .map(|refs|refs.iter().flat_map(|(_,ids)|ids.chunks_exact(4).map(|c|u32::from_be_bytes(c.try_into().unwrap()))).collect()).unwrap_or_default()
+}
+/// Tracks that only make sense with a left-out track also go: one that
+/// references only left-out tracks (timed metadata `cdsc` for a Cinematic
+/// disparity track), or one referenced by left-out tracks and by no kept
+/// track (the timecode track of a second angle). `refs` holds each track's
+/// ID and the IDs its `tref` names. The main track is never removed.
+/// Returns the indices newly removed.
+fn settle_dependencies(keep:&mut [bool],main:usize,refs:&[(Option<u32>,Vec<u32>)])->Vec<usize>{
+    let mut removed=vec![];
+    loop {
+        let gone:Vec<u32>=refs.iter().zip(keep.iter()).filter(|x|!*x.1).filter_map(|x|x.0.0).collect();
+        let referenced_by=|id:u32,kept:bool|refs.iter().zip(keep.iter()).any(|((_,r),&k)|k==kept&&r.contains(&id));
+        let orphan=(0..refs.len()).find(|&i|keep[i]&&i!=main&&{
+            let (id,r)=&refs[i];
+            (!r.is_empty()&&r.iter().all(|x|gone.contains(x)))
+                ||id.is_some_and(|id|referenced_by(id,false)&&!referenced_by(id,true))
+        });
+        let Some(i)=orphan else {return removed};
+        keep[i]=false;removed.push(i);
+    }
+}
+/// `tref` payload without references to `gone`; `None` when nothing is left.
+fn filter_tref(v:&[u8],gone:&[u32])->Result<Option<Vec<u8>>>{
+    let mut out=vec![];
+    for (tag,ids) in boxes(v)?{
+        let kept:Vec<u8>=ids.chunks_exact(4).filter(|c|!gone.contains(&u32::from_be_bytes((*c).try_into().unwrap()))).flatten().copied().collect();
+        if !kept.is_empty(){out.extend(boxout(tag,&kept));}
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+/// `mvhd` payload with a new duration.
+fn with_duration(mvhd:&[u8],d:u64)->Result<Vec<u8>>{
+    let mut m=mvhd.to_vec();
+    match m.first() {
+        Some(1) if m.len()>=32=>m[24..32].copy_from_slice(&d.to_be_bytes()),
+        Some(0) if m.len()>=20=>m[16..20].copy_from_slice(&u32::try_from(d).map_err(|_|"Movie duration out of range")?.to_be_bytes()),
+        _=>return Err("Invalid mvhd".into()),
+    }
+    Ok(m)
+}
+fn handler_name(h:Option<[u8;4]>)->String{
+    match h.as_ref().map(|x|&x[..]) {Some(b"soun")=>"audio".into(),Some(b"vide")=>"video".into(),Some(b"meta")=>"timed metadata".into(),Some(b"hint")=>"hint".into(),Some(x)=>format!("'{}'",String::from_utf8_lossy(x).trim()),None=>"unidentified".into()}
 }
 fn get<'a>(v:&[B<'a>],tag:&[u8])->Result<&'a[u8]>{v.iter().find(|x|x.0==tag).map(|x|x.1).ok_or_else(||format!("Missing {}",String::from_utf8_lossy(tag)))}
 fn opt<'a>(v:&[B<'a>],tag:&[u8])->Option<&'a[u8]>{get(v,tag).ok()}
@@ -42,7 +119,7 @@ struct Track<'a>{raw:&'a[u8],stbl:&'a[u8],entry:B<'a>,video:bool,kind:[u8;4],sam
 fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
     let tr=boxes(raw)?;let md=boxes(get(&tr,b"mdia")?)?;let hd=get(&md,b"hdlr")?;
     let typ=hd.get(8..12).ok_or("Invalid handler")?;
-    if typ!=b"vide"&&typ!=b"soun"&&!PASSTHROUGH.contains(&typ){return Err(format!("Unsupported '{}' track present; refusing to discard it.",String::from_utf8_lossy(typ)));}
+    if typ!=b"vide"&&typ!=b"soun"&&!PASSTHROUGH.contains(&typ){return Err(format!("'{}' tracks are not carried by the MP4 writer",String::from_utf8_lossy(typ).trim()));}
     let video=typ==b"vide";let kind:[u8;4]=typ.try_into().unwrap();let mh=get(&md,b"mdhd")?;
     let scale=u32at(mh,if mh.first()==Some(&1){20}else{12})?;if scale==0{return Err("Invalid media timescale".into());}
     let mi=boxes(get(&md,b"minf")?)?;let stbl=get(&mi,b"stbl")?;let st=boxes(stbl)?;
@@ -53,7 +130,7 @@ fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
     let entries=boxes(sd.get(8..).ok_or("Invalid stsd")?)?;let entry=*entries.first().ok_or("Empty stsd")?;
     if entries.len()!=nd as usize{return Err("Invalid stsd".into());}
     if video&&!matches!(entry.0,b"avc1"|b"avc3"|b"hvc1"|b"hev1"){return Err(format!("Only AVC and HEVC input video is supported (found '{}').",String::from_utf8_lossy(entry.0)));}
-    if &kind==b"soun"{for e in &entries{if !AUDIO.contains(&e.0){return Err(format!("Audio codec '{}' cannot be passed through safely.",String::from_utf8_lossy(e.0)));}}}
+    if &kind==b"soun"{for e in &entries{if !AUDIO.contains(&e.0){return Err(format!("audio codec '{}' cannot be copied sample for sample; convert the audio separately if it is needed",String::from_utf8_lossy(e.0).trim()));}}}
     let sz=get(&st,b"stsz")?;let fixed=u32at(sz,4)?;let ns=u32at(sz,8)? as usize;
     if (video&&ns==0)||ns>500_000{return Err("Unsupported sample count".into());}
     if ns==0{return Ok(Track{raw,stbl,entry,video,kind,samples:vec![],desc:vec![],dur:vec![],pts:vec![],scale});}
@@ -236,7 +313,7 @@ fn sample_entry(t:&Track,e:&Encoded,cols:&[u8])->Result<Vec<u8>>{
     let mut sd=vec![0,0,0,0,0,0,0,1];sd.extend(boxout(b"avc1",&b));Ok(boxout(b"stsd",&sd))
 }
 fn timing(d:&[u32])->Vec<u8>{let mut runs:Vec<(u32,u32)>=vec![];for &x in d{if let Some((n,v))=runs.last_mut(){if *v==x{*n+=1;continue;}}runs.push((1,x));}let mut a=vec![runs.len() as u32];for (n,d) in runs{a.extend([n,d]);}full(b"stts",&a)}
-fn rewrite_track(t:&Track,offsets:&[u32],sizes:&[u32],new:Option<(&Encoded,&[u32],i64,&[u8])>)->Result<Vec<u8>>{
+fn rewrite_track(t:&Track,offsets:&[u32],sizes:&[u32],new:Option<(&Encoded,&[u32],i64,&[u8])>,gone:&[u32],enable:bool)->Result<Vec<u8>>{
     let mut st=Vec::new();let old=boxes(t.stbl)?;
     if let Some((e,d,first,cols))=new{st.extend(sample_entry(t,e,cols)?);st.extend(timing(d));
         if first!=0{if first<i32::MIN as i64||first>i32::MAX as i64{return Err("Composition offset out of range".into());}let mut c=vec![1,0,0,0];for x in [1,sizes.len() as u32,first as i32 as u32]{push32(&mut c,x);}st.extend(boxout(b"ctts",&c));}
@@ -252,6 +329,8 @@ fn rewrite_track(t:&Track,offsets:&[u32],sizes:&[u32],new:Option<(&Encoded,&[u32
     let resized=new.is_some_and(|(e,..)|e.ow!=e.w||e.oh!=e.h);
     let mut tr=vec![];for (tag,v) in boxes(t.raw)?{
         if resized&&tag==b"tapt"{continue;}
+        if tag==b"tref"&&!gone.is_empty(){if let Some(r)=filter_tref(v,gone)?{tr.extend(boxout(tag,&r));}continue;}
+        if tag==b"tkhd"&&enable{let mut h=v.to_vec();if let Some(f)=h.get_mut(3){*f|=3;}tr.extend(boxout(tag,&h));continue;}
         if tag!=b"mdia"{tr.extend(boxout(tag,v));continue;}
         let mut md=vec![];for (tag,v) in boxes(v)?{
             if tag!=b"minf"{md.extend(boxout(tag,v));continue;}
@@ -282,13 +361,40 @@ fn sample_durations(t:&Track)->Vec<u32>{
     out
 }
 pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
-    let top=boxes(bytes)?;if opt(&top,b"moof").is_some(){return Err("Fragmented MP4 not supported.".into());}
-    let moov=boxes(get(&top,b"moov")?)?;
+    let (top,tail_note)=top_boxes(bytes)?;if opt(&top,b"moof").is_some(){return Err("Fragmented MP4 not supported.".into());}
+    let moov=boxes(get(&top,b"moov").map_err(|_|"No movie header (moov) found: the file is not a complete MP4/MOV movie, or it is damaged.")?)?;
     let movie_created_unix = opt(&moov, b"mvhd").and_then(movie_creation_time);
     if opt(&moov,b"mvex").is_some(){return Err("Fragmented movie not supported.".into());}
-    let mut tracks=vec![];for &(tag,v) in &moov{if tag==b"trak"{tracks.push(track(v,bytes)?);}}
-    if tracks.iter().filter(|t|t.video).count()!=1{return Err("Exactly one video track required.".into());}
-    let v=tracks.iter().find(|t|t.video).unwrap();let (e,d,first,cols,color_note)=encode(v,s)?;
+    // The output is a new file and the original is never changed, so a track
+    // that cannot be carried safely (an unsupported audio codec, an auxiliary
+    // video track such as Cinematic disparity, an unknown handler) is left out
+    // with a note instead of failing the whole movie. The main video track is
+    // the first enabled one that can be read.
+    let traks:Vec<&[u8]>=moov.iter().filter(|x|x.0==b"trak").map(|x|x.1).collect();
+    let is_video=|t:&&[u8]|handler(t)==Some(*b"vide");
+    let main=traks.iter().position(|t|is_video(t)&&enabled(t)&&track(t,bytes).is_ok())
+        .or_else(||traks.iter().position(|t|is_video(t)&&track(t,bytes).is_ok()));
+    let Some(main)=main else {
+        return Err(match traks.iter().find(|t|is_video(t)) {
+            Some(t)=>track(t,bytes).err().unwrap_or_else(||"Unreadable video track.".into()),
+            None=>"No video track found: the file contains no video to convert.".into(),
+        });
+    };
+    let mut keep=vec![true;traks.len()];let mut dropped:Vec<String>=vec![];
+    for (i,t) in traks.iter().enumerate(){
+        let h=handler(t);
+        if is_video(t)&&i!=main {keep[i]=false;dropped.push(format!("additional {} video track (for example depth, disparity or a second angle)",if enabled(t){"enabled"}else{"disabled"}));continue;}
+        if let Err(e)=track(t,bytes){keep[i]=false;dropped.push(format!("{} track ({})",handler_name(h),e.trim_end_matches('.')));}
+    }
+    let refs:Vec<(Option<u32>,Vec<u32>)>=traks.iter().map(|t|(track_id(t),tref_ids(t))).collect();
+    for i in settle_dependencies(&mut keep,main,&refs){dropped.push(format!("{} track that belongs to a left-out track",handler_name(handler(traks[i]))));}
+    let gone:Vec<u32>=traks.iter().zip(&keep).filter(|x|!*x.1).filter_map(|(t,_)|track_id(t)).collect();
+    let mut tracks=vec![];for (i,t) in traks.iter().enumerate(){if keep[i]{tracks.push(track(t,bytes)?);}}
+    // The only video track must play: one that was disabled is enabled.
+    let enable_main=!enabled(traks[main]);
+    // Movie duration: the longest track that stays (in the movie timescale).
+    let movie_duration=if gone.is_empty(){None}else{traks.iter().zip(&keep).filter(|x|*x.1).filter_map(|(t,_)|track_duration(t)).max()};
+    let v=tracks.iter().find(|t|t.video).ok_or("No readable video track.")?;let (e,d,first,cols,color_note)=encode(v,s)?;
     let ftyp=boxout(b"ftyp",b"isom\0\0\x02\0isomiso2avc1mp41");
     let track_samples:Vec<Vec<&[u8]>>=tracks.iter().map(|t|if t.video{e.samples.iter().map(Vec::as_slice).collect()}else{t.samples.clone()}).collect();
     let media_len:usize=track_samples.iter().flatten().map(|x|x.len()).sum();
@@ -306,10 +412,12 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
         for (ti,(t,samples)) in tracks.iter().zip(&track_samples).enumerate(){
             let mut offsets=Vec::with_capacity(samples.len());let mut sizes=Vec::with_capacity(samples.len());
             for (si,x) in samples.iter().enumerate(){offsets.push(u32::try_from(base+relative[ti][si]).map_err(|_|"Output too large for 32-bit offsets")?);sizes.push(x.len() as u32);}
-            rebuilt.push(rewrite_track(t,&offsets,&sizes,if t.video{Some((&e,&d,first,&cols))}else{None})?);
+            rebuilt.push(rewrite_track(t,&offsets,&sizes,if t.video{Some((&e,&d,first,&cols))}else{None},&gone,t.video&&enable_main)?);
         }
-        let mut m=vec![];let mut i=0;
-        for &(tag,v) in &moov{if tag==b"trak"{m.extend_from_slice(&rebuilt[i]);i+=1;}else if s.preserve_metadata||!matches!(tag,b"udta"|b"meta"){m.extend(boxout(tag,v));}}
+        let mut m=vec![];let mut i=0;let mut k=0;
+        for &(tag,v) in &moov{if tag==b"trak"{if keep[k]{m.extend_from_slice(&rebuilt[i]);i+=1;}k+=1;}
+            else if tag==b"mvhd"&&movie_duration.is_some(){m.extend(boxout(tag,&with_duration(v,movie_duration.unwrap_or(0))?));}
+            else if s.preserve_metadata||!matches!(tag,b"udta"|b"meta"){m.extend(boxout(tag,v));}}
         Ok(boxout(b"moov",&m))
     };
     let moov_len=build_moov(0)?.len();
@@ -319,20 +427,31 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     result.extend_from_slice(&ftyp);result.extend_from_slice(&moov_box);
     push32(&mut result,u32::try_from(media_len+8).map_err(|_|"Output too large")?);result.extend_from_slice(b"mdat");
     for &(_,ti,si) in &order{result.extend_from_slice(track_samples[ti][si]);}
-    let mut notes=vec!["H.264 MP4; audio samples copied unchanged. Original movie timing, rotation and edit lists retained.".into(),"Container tags preserved where possible; codec-specific metadata is not transferred. Video quality is QP-based, not objectively verified.".into()];
+    let audio=if tracks.iter().any(|t|&t.kind==b"soun"){"audio samples copied unchanged"}else{"no audio track"};
+    let mut notes=vec![format!("H.264 MP4; {audio}. Original movie timing, rotation and edit lists retained."),"Container tags preserved where possible; codec-specific metadata is not transferred. Video quality is QP-based, not objectively verified.".into()];
     let mut kinds:Vec<String>=tracks.iter().filter(|t|PASSTHROUGH.contains(&&t.kind[..])).map(|t|match &t.kind{b"meta"=>"timed metadata".to_string(),b"tmcd"=>"timecode".into(),_=>"text/subtitle".into()}).collect();
     kinds.dedup();
     if !kinds.is_empty(){notes.push(format!("{} track(s) copied sample for sample with their original timing.",kinds.join(", ")));}
     let codecs:Vec<String>=tracks.iter().filter(|t|&t.kind==b"soun"&&t.entry.0!=b"mp4a").map(|t|String::from_utf8_lossy(t.entry.0).trim().to_string()).collect();
     if !codecs.is_empty(){notes.push(format!("Audio codec {} copied unchanged; browser playback support varies.",codecs.join(", ")));}
     if let Some(n)=color_note{notes.push(n);}
+    // Losses come from the final set of left-out tracks, after dependency resolution.
+    let removed=|h:&[u8;4]|traks.iter().zip(&keep).filter(|(t,k)|!**k&&handler(t)==Some(*h)).count();
+    let (audio_gone,audio_kept)=(removed(b"soun"),tracks.iter().filter(|t|&t.kind==b"soun").count());
+    let mut losses=vec![];
+    if audio_gone>0&&audio_kept>0{losses.push("audio_partial".to_string());}
+    if removed(b"vide")>0{losses.push("video".to_string());}
+    if audio_gone>0&&audio_kept==0{losses.push("audio".to_string());notes.insert(0,"WARNING: the new file has NO AUDIO. The original's audio track could not be carried; keep the original if you need the sound.".into());}
+    if !dropped.is_empty(){notes.push(format!("Left out of the new file: {}. The original keeps them.",dropped.join("; ")));}
+    if enable_main{notes.push("The converted video track was marked disabled in the original and is enabled in the new file so that players show it.".into());}
+    if let Some(n)=tail_note{notes.push(n);}
     if s.allow_color_loss{notes.push("Color approximation permitted; full-range or unusual colour inputs may look different.".into());}
     if !cols.windows(4).any(|w|w==b"colr"){notes.push("No supported explicit video color tag; player defaults apply.".into());}
     if e.ow!=e.w||e.oh!=e.h{notes.push("Resized video; original track display geometry retained.".into());}
     let _ = ext;
     let skipped=false;
     if result.len()>=bytes.len(){notes.push("Encoded output is not smaller than source; retained for review. File size does not cancel processing.".into());}
-    Ok(Output{bytes:if skipped{vec![]}else{result},info:Info{extension:"mp4".into(),width:e.ow,height:e.oh,notes,psnr:None,skipped,metadata: Some(MetadataSummary { movie_created_unix, ..Default::default() }),photo_audit:None}})
+    Ok(Output{bytes:if skipped{vec![]}else{result},info:Info{extension:"mp4".into(),width:e.ow,height:e.oh,notes,psnr:None,skipped,metadata: Some(MetadataSummary { movie_created_unix, ..Default::default() }),photo_audit:None,losses}})
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn invalid_boxes(){assert!(boxes(b"\0\0\0\x40abcd").is_err());}#[test]fn roundtrip_box(){let b=boxout(b"test",b"abc");assert_eq!(boxes(&b).unwrap()[0],(&b"test"[..],&b"abc"[..]));}#[test]fn deep_video_without_colour_box_fails_closed(){
     let s=Settings::default();
@@ -342,4 +461,20 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     assert!(matches!(color_plan(&[],true,&lossy),Ok((Plan::Requantize,_,None))));
     let hlg=[0u8,9,0,18,0,9,0];let c=[(&b"colr"[..],&[b"nclx".as_slice(),&hlg].concat()[..])];
     assert!(matches!(color_plan(&c,true,&s),Ok((Plan::Convert(_),_,Some(_)))));
+}#[test]fn dependent_tracks_follow_left_out_tracks(){
+    // 0 main video (tmcd 3), 1 second angle (tmcd 4, left out), 2 audio,
+    // 3/4 timecode, 5 timed metadata describing track 2 (the second angle),
+    // 6 metadata describing the main video and the second angle.
+    let refs=vec![(Some(1),vec![4]),(Some(2),vec![5]),(Some(3),vec![]),(Some(4),vec![]),(Some(5),vec![]),(Some(6),vec![2]),(Some(7),vec![1,2])];
+    let mut keep=vec![true,false,true,true,true,true,true];
+    let mut gone=settle_dependencies(&mut keep,0,&refs);gone.sort();
+    assert_eq!(gone,vec![4,5]);
+    assert_eq!(keep,vec![true,false,true,true,false,false,true]);
+    // Nothing left out: nothing changes.
+    let mut all=vec![true;7];assert!(settle_dependencies(&mut all,0,&refs).is_empty());
+    let f=filter_tref(&boxout(b"cdsc",&[0,0,0,1,0,0,0,2]),&[2]).unwrap().unwrap();
+    assert_eq!(boxes(&f).unwrap(),vec![(&b"cdsc"[..],&[0u8,0,0,1][..])]);
+    assert!(filter_tref(&boxout(b"tmcd",&[0,0,0,5]),&[5]).unwrap().is_none());
+    let mvhd=[&[0u8;16][..],&100u32.to_be_bytes(),&[9;80]].concat();
+    assert_eq!(&with_duration(&mvhd,42).unwrap()[16..20],&42u32.to_be_bytes());
 }#[test]fn annex_split(){assert_eq!(nal_units(b"\0\0\x01\x67\x22\0\0\0\x01\x68"),vec![&b"\x67\x22"[..],&b"\x68"[..]]);}}

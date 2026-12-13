@@ -1,5 +1,5 @@
 """Browser integration test against the actually compiled Rust/WASM distribution."""
-import functools, json, hashlib, http.server, pathlib, threading, struct, zlib
+import functools, json, hashlib, http.server, pathlib, subprocess, tempfile, threading, struct, zlib
 from playwright.sync_api import expect, sync_playwright
 root = pathlib.Path(__file__).resolve().parents[1] / 'dist'
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -111,7 +111,7 @@ with sync_playwright() as p:
     ap.goto(url)
     ap.locator('#engine.ready').wait_for(timeout=60000)
     expect(ap.locator('#photoFormat option[value=auto]')).to_have_text('Auto · preserve format')
-    expect(ap.locator('#profile-hint')).to_have_text('Full resolution. Lossless in Auto where supported; HEIC/TIFF are converted, and HEIC to JPEG is lossy. JPEGs are not re-encoded.')
+    expect(ap.locator('#profile-hint')).to_have_text('Full resolution. Lossless in Auto where supported; HEIC/TIFF/GIF/BMP are converted, and HEIC to JPEG is lossy. JPEGs are not re-encoded.')
     ap.locator('button[data-profile=balanced]').click()
     assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr','photoFidelity','jpegSearch')] == ['85','2560','35','balanced','adaptive'], 'Balanced preset values'
     assert ap.locator('#jpegReencode').is_checked()
@@ -171,6 +171,57 @@ with sync_playwright() as p:
     expect(ap.locator('#result-label')).to_have_text('ORIGINAL RETAINED', timeout=60000)
     ap.wait_for_function(same_reference, timeout=60000)
     auto.close()
+    # The engine classifies every file by content before any preview: names and
+    # MIME types never decide, and the cache key follows the real media kind.
+    def ffmpeg(*args):
+        with tempfile.TemporaryDirectory() as d:
+            out = pathlib.Path(d) / args[-1]
+            subprocess.run(['ffmpeg', '-nostdin', '-y', '-v', 'error', *args[:-1], str(out)], check=True)
+            return out.read_bytes()
+    mp4 = ffmpeg('-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=12', '-t', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', 'clip.mp4')
+    pcm = ffmpeg('-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=12', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'pcm_s16le', 'pcm.mov')
+    kinds = browser.new_context(viewport={'width':1280,'height':800}, accept_downloads=True)
+    kp = kinds.new_page()
+    kp.on('pageerror', lambda e: errors.append(str(e)))
+    kdownloads = []
+    kp.on('download', lambda d: kdownloads.append(d))
+    kp.goto(url)
+    kp.locator('#engine.ready').wait_for(timeout=60000)
+    # Extension-less MP4 without a MIME type: a video, so nothing is encoded until Preview is pressed.
+    kp.locator('#files').set_input_files({'name':'clip','mimeType':'','buffer':mp4})
+    expect(kp.locator('#selected-subtitle')).to_contain_text('Video', timeout=60000)
+    expect(kp.locator('#preview-note')).to_contain_text('Press Preview when ready', timeout=60000)
+    kp.locator('#preview').click()
+    expect(kp.locator('#preview-note')).to_contain_text('Actual encoded output', timeout=120000)
+    kp.locator('#quality-tab details').nth(0).locator('summary').click()
+    kp.locator('#videoQp').fill('30')
+    expect(kp.locator('#preview-note')).to_contain_text('Press Preview when ready', timeout=60000)
+    # A JPEG named .mp4 with a video MIME type is a photo: it previews automatically,
+    # and a photo setting change invalidates its cached preview.
+    kp.locator('#clear').click()
+    kp.locator('#files').set_input_files({'name':'photo.mp4','mimeType':'video/mp4','buffer':jpeg})
+    expect(kp.locator('#selected-subtitle')).to_contain_text('Photograph', timeout=60000)
+    kp.locator('#photoFormat').select_option('png')
+    expect(kp.locator('#result-caption')).to_contain_text('PNG', timeout=60000)
+    kp.locator('#photoFormat').select_option('jpg')
+    expect(kp.locator('#result-caption')).to_contain_text('JPG', timeout=60000)
+    # A result that lost the original's audio is never saved automatically.
+    kp.locator('#clear').click()
+    kp.locator('#files').set_input_files({'name':'pcm.mov','mimeType':'video/quicktime','buffer':pcm})
+    expect(kp.locator('#selected-subtitle')).to_contain_text('Video', timeout=60000)
+    n = len(kdownloads)
+    kp.locator('#start').click()
+    expect(kp.locator('#selected-subtitle')).to_contain_text('Review: no audio', timeout=120000)
+    expect(kp.locator('#result-notice')).to_contain_text('no audio')
+    kp.wait_for_timeout(500)
+    assert len(kdownloads) == n, 'A result without the original audio must not be saved automatically'
+    # An unsupported file in the queue must not block saving a reviewed result.
+    kp.locator('#files').set_input_files({'name':'notes','mimeType':'','buffer':b'just some text, not media'})
+    with kp.expect_download(timeout=60000) as dl:
+        kp.locator('#start').click()
+    assert dl.value.suggested_filename.endswith('.mp4')
+    expect(kp.locator('#queue')).to_contain_text('Unsupported', timeout=60000)
+    kinds.close()
     assert not errors, errors
     # A deliberately stalled worker must time out without relaxing CSP or
     # blocking the UI. Virtual clock keeps this test fast.
@@ -219,4 +270,4 @@ with sync_playwright() as p:
     expect(insecure.locator('#engine')).to_contain_text('Secure context required')
     insecure_browser.close()
 server.shutdown()
-print('Strict Auto exact output, retained originals, preset values, actual WASM preview, matching download, metadata inspector, offline reload and mobile controls passed')
+print('Content classification, kind-aware preview cache, no auto-save on lost audio, strict Auto exact output, retained originals, preset values, actual WASM preview, matching download, metadata inspector, offline reload and mobile controls passed')

@@ -124,7 +124,29 @@ fn retained(bytes: &[u8], id: &Identity, intent: Intent, code: &str, message: St
             psnr: None, skipped: true,
             metadata: Some(source_metadata(bytes, id.format, "Unchanged (original retained)")),
             photo_audit: Some(audit),
+            losses: Vec::new(),
         },
+    }
+}
+
+/// Auto never fails on a valid image it cannot convert safely (an unusual
+/// color encoding, an HDR transfer, a layout the encoder cannot carry): the
+/// original is kept, with the reason, and an explicit output format remains
+/// available to the user.
+fn not_converted(bytes: &[u8], id: &Identity, intent: Intent, reason: &str) -> Output {
+    let reason = reason.replace(" Original retained.", "").replace(" Original retained;", "").replace("; original retained", "").replace(", original retained", "");
+    let reason = reason.trim_end_matches('.');
+    retained(bytes, id, intent, "conversion_not_possible", format!("the image could not be converted automatically ({reason}). Choose an explicit output format to convert it, or keep the original."), vec![reason.to_string()])
+}
+
+/// Map a failed pixel conversion in Auto: a valid file the converter cannot
+/// carry safely keeps the original; damaged data and product limits stay
+/// errors, as in the exact paths.
+fn transform_failed(bytes: &[u8], id: &Identity, intent: Intent, e: photo::TransformError) -> Result<Output> {
+    match e {
+        photo::TransformError::Unsupported(m) => Ok(not_converted(bytes, id, intent, &m)),
+        photo::TransformError::Corrupt(m) => Err(format!("Invalid or damaged image ({m}). Original retained; nothing was written.")),
+        photo::TransformError::Limit(m) => Err(m),
     }
 }
 
@@ -207,6 +229,7 @@ fn exact_output(bytes: &[u8], id: &Identity, intent: Intent, e: Exact) -> Output
             extension: id.format.ext().into(), width: id.width, height: id.height, notes, psnr: None, skipped: false,
             metadata: Some(source_metadata(&e.bytes, id.format, "Verified: identical to original (exact optimization)")),
             photo_audit: Some(audit),
+            losses: Vec::new(),
         },
         bytes: e.bytes,
     }
@@ -607,7 +630,10 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
     // Pixels are physically rotated to upright, so orientation never depends
     // on metadata that may be omitted.
     let plan = photo::Plan { target, orient: true, intent: intent.code() };
-    let mut out = photo::transform(bytes, ext, s, &plan, progress, None)?;
+    let mut out = match photo::transform(bytes, ext, s, &plan, progress, None) {
+        Ok(o) => o,
+        Err(e) => return transform_failed(bytes, id, intent, e),
+    };
     if out.info.skipped {
         // No resized candidate passed every quality guard.
         let r = retained(bytes, id, intent, "quality_guards_failed",
@@ -639,9 +665,17 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
 /// is kept (with a note), unlike the format-preserving paths: retaining the
 /// source would defeat the conversion.
 fn compatibility(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, intent: Intent, progress: &mut dyn FnMut(&str)) -> Result<Output> {
-    let target = if id.format == SourceFormat::Tiff { "png" } else { "auto" };
+    if id.format == SourceFormat::Gif && policy::gif_animated(bytes) {
+        return Ok(retained(bytes, id, intent, "animated", "this is an animated GIF; a conversion would keep only its first frame. Choose an explicit output format to convert the first frame.".into(), vec!["animated GIF".into()]));
+    }
+    // HEIF may be lossy-coded and photographic: JPEG through the guarded
+    // search (PNG when transparent). TIFF, GIF and BMP are converted losslessly.
+    let target = if id.format == SourceFormat::Heif { "auto" } else { "png" };
     let plan = photo::Plan { target, orient: true, intent: intent.code() };
-    let mut out = photo::transform(bytes, ext, s, &plan, progress, None)?;
+    let mut out = match photo::transform(bytes, ext, s, &plan, progress, None) {
+        Ok(o) => o,
+        Err(e) => return transform_failed(bytes, id, intent, e),
+    };
     if out.info.skipped {
         let r = retained(bytes, id, intent, "quality_guards_failed",
             format!("no JPEG candidate of the {} conversion passed every quality guard ({}).", id.format.name(), out.info.notes.join(" ")), vec![]);
@@ -662,23 +696,22 @@ pub(crate) fn convert(bytes: &[u8], ext: &str, s: &Settings, progress: &mut dyn 
     if intent == Intent::ExplicitTransform {
         let plan = photo::Plan { target: s.photo_format.as_str(), orient: true, intent: intent.code() };
         if !matches!(plan.target, "jpg" | "png" | "webp") { return Err("Invalid photo format.".into()); }
-        return photo::transform(bytes, ext, s, &plan, progress, reference);
+        return photo::transform(bytes, ext, s, &plan, progress, reference).map_err(|e| e.to_string());
     }
     progress("Inspecting source structure");
     let mut format = policy::detect(bytes);
     if format == SourceFormat::Unknown && matches!(ext, "heic" | "heif" | "hif") && heic_rs::probe(bytes).is_ok() { format = SourceFormat::Heif; }
     if format == SourceFormat::Unknown { return Err("Unsupported still-image format.".into()); }
     let id = identify(bytes, format)?;
-    if format == SourceFormat::Heif && !matches!(ext, "heic" | "heif" | "hif") {
-        return Ok(retained(bytes, &id, intent, "extension_mismatch", "the file contains HEIF data but its name does not end in .heic/.heif/.hif.".into(), vec![]));
-    }
+    // Routing is by content: a HEIF saved under another name is decoded as HEIF.
+    let ext = if format == SourceFormat::Heif { "heic" } else { ext };
     // The comparison reference comes from the existing bounded decoder; it is a
     // display aid only and never used to verify optimization.
     if let Some(observer) = reference {
         progress("Building color-profiled source reference");
         if let Ok(png) = photo::reference_preview(bytes, ext, s) { observer(&png); }
     }
-    if matches!(format, SourceFormat::Heif | SourceFormat::Tiff) { return compatibility(bytes, ext, s, &id, intent, progress); }
+    if matches!(format, SourceFormat::Heif | SourceFormat::Tiff | SourceFormat::Gif | SourceFormat::Bmp) { return compatibility(bytes, ext, s, &id, intent, progress); }
     match intent {
         Intent::OptimizeExact => exact(bytes, &id, intent, s.preserve_metadata, progress),
         _ => adaptive(bytes, ext, s, &id, progress),
