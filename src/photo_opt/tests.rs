@@ -950,7 +950,7 @@ fn same_size_reencode_of_a_420_phone_jpeg_uses_420_candidates() {
         assert_eq!(a.reason_code, "guarded_reencode_smaller", "{:?} {:?}", o.info.notes, a.trials);
         assert_eq!(a.jpeg_sampling.as_deref(), Some("4:2:0"));
         assert_eq!(a.search.as_ref().unwrap().best_sampling.as_deref(), Some("4:2:0"));
-        assert_eq!(jpeg::parse(&o.bytes).unwrap().sampling(), "4:2:0");
+        assert_eq!(jpeg::coef::decode(&o.bytes).unwrap().sampling(), "4:2:0");
         assert!(o.bytes.len() as f64 <= exact_len as f64 * (1.0 - policy::MIN_LOSSY_GAIN), "{} vs exact {exact_len}", o.bytes.len());
         assert!(a.trials.iter().all(|t| t.sampling.is_some()));
         assert!(o.info.notes.iter().any(|n| n.starts_with("Chroma subsampled 4:2:0;")), "{:?}", o.info.notes);
@@ -968,7 +968,7 @@ fn coloured_text_keeps_full_resolution_chroma_and_records_the_failed_420_trials(
         let a = audit(&o);
         let accepted = a.actual_jpeg_quality.unwrap();
         assert_eq!(a.jpeg_sampling.as_deref(), Some("4:4:4"), "{fid}: {:?}", a.trials);
-        assert_eq!(jpeg::parse(&o.bytes).unwrap().sampling(), "4:4:4");
+        assert_eq!(jpeg::coef::decode(&o.bytes).unwrap().sampling(), "4:4:4");
         // A 4:2:0 candidate at or above the accepted quality failed a guard.
         assert!(a.trials.iter().any(|t| t.sampling.as_deref() == Some("4:2:0") && !t.passed && t.quality >= accepted), "{fid}: {:?}", a.trials);
         assert!(o.info.notes.iter().any(|n| n.starts_with("Chroma kept at full resolution (4:4:4)")), "{:?}", o.info.notes);
@@ -984,7 +984,7 @@ fn grey_input_is_written_as_grayscale_without_a_sampling_choice() {
     let o = convert_native(&src, "g.png", &Settings { photo_format: "jpg".into(), min_psnr: 0.0, ..auto() }).unwrap();
     let a = audit(&o);
     assert_eq!(a.jpeg_sampling.as_deref(), Some("grayscale"));
-    assert_eq!(jpeg::parse(&o.bytes).unwrap().sampling(), "grayscale");
+    assert_eq!(jpeg::coef::decode(&o.bytes).unwrap().sampling(), "grayscale");
     assert!(a.trials.iter().all(|t| t.sampling.as_deref() == Some("grayscale")));
 }
 
