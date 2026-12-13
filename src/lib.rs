@@ -5,6 +5,7 @@ mod photo;
 mod photo_opt;
 mod gainmap;
 mod video;
+mod video_tone;
 
 /// Release handshake: the UI and worker must match this compiled engine.
 #[wasm_bindgen]
