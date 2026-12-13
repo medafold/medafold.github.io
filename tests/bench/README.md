@@ -387,6 +387,25 @@ delivers when its trials reach both. A 4:4:4 cell in brackets means retention di
 - Balanced and Small are therefore **not suitable for inspection or measurement evidence**. Always retain the original files as authoritative engineering evidence. Detail provides lossless optimization for supported JPEG and PNG files (every DCT coefficient or sample is kept). HEIC compatibility conversions in Auto, Detail included, are lossy JPEG conversions and may introduce generation loss.
 - A guard for low-contrast or dark-region detail (local contrast in a perceptual domain, for example) is follow-up work. It would need its own calibration against this set.
 
+**Combined: guard-3 with the in-house 4:2:0 / 4:4:4 encoder (re-run on the merged tree).** Same method as
+the chroma table above (settled quality per sampling, the smaller file after Huffman optimization is shown):
+
+| Feature | **Balanced** (floor 60) | **Small** (floor 40) |
+|---|---|---|
+| 1 px crack, −18 levels, gravel texture | q70 4:2:0, 0.97 | q70 4:2:0, 0.97 |
+| 1 px crack, −14 levels, brick texture | q80 4:2:0, 0.94 | q80 4:2:0, 0.94 |
+| 1 px scratch, +10 levels, brushed metal | q90 4:2:0, 0.84 | q90 4:2:0, 0.84 |
+| 9 px serial number on a photograph | q87 4:4:4, 0.96 | q88 4:2:0, 0.96 |
+| 10 px measurement label on a noisy photo | q81 4:4:4, 0.97 | q80 4:2:0, 0.85 (4:4:4: q80, 0.96) |
+| 1 px coloured wires on a dark noisy cabinet | q84 4:4:4, 0.97 | q75 4:4:4, 0.95 |
+| 3×3 px pit, −30 levels, in a 12 MP photo | q75 4:2:0, 0.86 | q50 4:2:0, 0.99 |
+| Near-black text and line, +6–8 levels at code ~20 | q89 4:2:0, 0.92 | q89 4:2:0, 0.92 |
+
+The faint-detail guard measures L\* only, so 4:2:0 settles at the same quality as 4:4:4 for luma features
+and keeps their retention (scratch 0.84, near-black detail 0.92) in smaller files. Every feature keeps at
+least 0.84 in both presets; the coloured measurement label under Small (0.85 at 4:2:0) remains the one
+measurable chroma cost.
+
 ## Results of PR #2 (the `deployment` baseline above)
 
 Platform: Linux x86_64, 4 vCPU Intel Xeon @ 2.10 GHz, rustc 1.100.1, Node 22.23.5, release builds.
