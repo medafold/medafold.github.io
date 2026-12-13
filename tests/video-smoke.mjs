@@ -6,7 +6,8 @@ const {default:init,convert,engine_revision}=await import(new URL('medafold.js',
 await init({module_or_path:fs.readFileSync(new URL('medafold_bg.wasm',pkg))});
 assert.equal(engine_revision(),release.id);
 const input=fs.readFileSync(process.argv[2]);
-const result=convert(input,'fixture.mp4',{skipLarger:false,videoQp:25,videoPreset:'fast',preserveMetadata:true});
+const name='fixture.'+(process.argv[2].split('.').pop().toLowerCase());
+const result=convert(input,name,{skipLarger:false,videoQp:25,videoPreset:'fast',preserveMetadata:true});
 const info=result.info(),bytes=result.take_bytes();result.free();
 assert.equal(info.extension,'mp4');assert.ok(bytes.length>100);
 fs.writeFileSync(process.argv[3],bytes);

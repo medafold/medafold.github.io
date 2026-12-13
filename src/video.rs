@@ -1,7 +1,9 @@
-//! Conservative ISO-BMFF writer: preserves movie/track headers, edit lists,
-//! original non-video AAC samples, and safe container metadata. Rejects files
-//! whose sample layout cannot be rewritten safely.
+//! Conservative ISO-BMFF/QuickTime writer: preserves movie/track headers, edit
+//! lists, original compressed audio samples, timed metadata/timecode/text
+//! tracks (copied sample for sample) and safe container metadata. Rejects
+//! files whose sample layout cannot be rewritten safely.
 use crate::{Result,Settings,Info,Output,MetadataSummary,dimensions};
+use crate::video_tone::{self,Plan,Transfer,Converter};
 use rusty_h264_encoder::{Encoder,EncoderConfig,Preset};
 use rusty_h264_common::YuvFrame;
 use image::{GrayImage,imageops};
@@ -27,37 +29,52 @@ fn full(tag:&[u8],values:&[u32])->Vec<u8>{let mut p=vec![0;4];for &x in values{p
 fn count(b:&[u8],at:usize,stride:usize)->Result<usize>{
     let n=u32at(b,at)? as usize;if n>500_000||n.checked_mul(stride).and_then(|n|n.checked_add(at+4)).map_or(true,|x|x>b.len()){return Err("Invalid sample table".into());}Ok(n)
 }
-struct Track<'a>{raw:&'a[u8],stbl:&'a[u8],entry:B<'a>,video:bool,samples:Vec<&'a[u8]>,dur:Vec<u32>,pts:Vec<i64>,scale:u32}
+/// Handler types whose samples are copied unchanged (sample sizes are real
+/// byte sizes, so the layout can be rewritten): QuickTime/ISO timed metadata
+/// (iPhone location, orientation, Live Photo still-image time, camera data),
+/// timecode, text and subtitles.
+const PASSTHROUGH: [&[u8];7]=[b"meta",b"tmcd",b"text",b"sbtl",b"subt",b"clcp",b"subp"];
+/// Compressed audio codecs whose packets are stored as whole samples.
+/// QuickTime PCM/IMA entries ('sowt', 'twos', 'lpcm', 'ima4', ...) count
+/// samples as audio frames of one byte in `stsz` and are refused.
+const AUDIO: [&[u8];8]=[b"mp4a",b"ac-3",b"ec-3",b"ac-4",b"alac",b"Opus",b"fLaC",b"apac"];
+struct Track<'a>{raw:&'a[u8],stbl:&'a[u8],entry:B<'a>,video:bool,kind:[u8;4],samples:Vec<&'a[u8]>,desc:Vec<u32>,dur:Vec<u32>,pts:Vec<i64>,scale:u32}
 fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
     let tr=boxes(raw)?;let md=boxes(get(&tr,b"mdia")?)?;let hd=get(&md,b"hdlr")?;
     let typ=hd.get(8..12).ok_or("Invalid handler")?;
-    if typ!=b"vide"&&typ!=b"soun"{return Err("Extra timed metadata, subtitle, or data tracks present; refusing to discard them.".into());}
-    let video=typ==b"vide";let mh=get(&md,b"mdhd")?;
+    if typ!=b"vide"&&typ!=b"soun"&&!PASSTHROUGH.contains(&typ){return Err(format!("Unsupported '{}' track present; refusing to discard it.",String::from_utf8_lossy(typ)));}
+    let video=typ==b"vide";let kind:[u8;4]=typ.try_into().unwrap();let mh=get(&md,b"mdhd")?;
     let scale=u32at(mh,if mh.first()==Some(&1){20}else{12})?;if scale==0{return Err("Invalid media timescale".into());}
     let mi=boxes(get(&md,b"minf")?)?;let stbl=get(&mi,b"stbl")?;let st=boxes(stbl)?;
     if st.iter().any(|x|matches!(x.0,b"senc"|b"saiz"|b"saio"|b"subs")){return Err("Encrypted or subsample media is unsupported.".into());}
     let sd=get(&st,b"stsd")?;
-    if u32at(sd,4)?!=1{return Err("Multiple sample descriptions are unsupported.".into());}
+    let nd=u32at(sd,4)?;
+    if video&&nd!=1{return Err("Multiple video sample descriptions are unsupported.".into());}
     let entries=boxes(sd.get(8..).ok_or("Invalid stsd")?)?;let entry=*entries.first().ok_or("Empty stsd")?;
-    if video&&!matches!(entry.0,b"avc1"|b"hvc1"|b"hev1"){return Err("Only AVC and HEVC input video is supported.".into());}
-    if !video&&entry.0!=b"mp4a"{return Err("Only AAC-style MP4 audio can be passed through safely.".into());}
-    let sz=get(&st,b"stsz")?;let fixed=u32at(sz,4)?;let ns=u32at(sz,8)? as usize;if ns==0||ns>500_000{return Err("Unsupported sample count".into());}
+    if entries.len()!=nd as usize{return Err("Invalid stsd".into());}
+    if video&&!matches!(entry.0,b"avc1"|b"avc3"|b"hvc1"|b"hev1"){return Err(format!("Only AVC and HEVC input video is supported (found '{}').",String::from_utf8_lossy(entry.0)));}
+    if &kind==b"soun"{for e in &entries{if !AUDIO.contains(&e.0){return Err(format!("Audio codec '{}' cannot be passed through safely.",String::from_utf8_lossy(e.0)));}}}
+    let sz=get(&st,b"stsz")?;let fixed=u32at(sz,4)?;let ns=u32at(sz,8)? as usize;
+    if (video&&ns==0)||ns>500_000{return Err("Unsupported sample count".into());}
+    if ns==0{return Ok(Track{raw,stbl,entry,video,kind,samples:vec![],desc:vec![],dur:vec![],pts:vec![],scale});}
     let mut sizes=Vec::with_capacity(ns);
     for i in 0..ns{sizes.push(if fixed>0{fixed}else{u32at(sz,12+4*i)?} as usize);}
     let sc=get(&st,b"stsc")?;let n=count(sc,4,12)?;if n==0{return Err("Empty chunk map".into());}
-    let mut map=Vec::new();for i in 0..n{let p=8+12*i;let a=u32at(sc,p)? as usize;let b=u32at(sc,p+4)? as usize;
-        if b==0||u32at(sc,p+8)?!=1||a==0||map.last().is_some_and(|&(prev,_)|a<=prev){return Err("Invalid chunk map".into());}map.push((a,b));}
+    let mut map=Vec::new();for i in 0..n{let p=8+12*i;let a=u32at(sc,p)? as usize;let b=u32at(sc,p+4)? as usize;let di=u32at(sc,p+8)?;
+        if b==0||di==0||di>nd||a==0||map.last().is_some_and(|&(prev,_,_)|a<=prev){return Err("Invalid chunk map".into());}map.push((a,b,di));}
     if map[0].0!=1{return Err("Invalid starting chunk".into());}
     let (co,wide)=if let Some(x)=opt(&st,b"stco"){(x,false)}else{(get(&st,b"co64")?,true)};
-    let nc=count(co,4,if wide{8}else{4})?;let mut samples=Vec::with_capacity(ns);let mut m=0;
+    let nc=count(co,4,if wide{8}else{4})?;let mut samples=Vec::with_capacity(ns);let mut desc=Vec::with_capacity(ns);let mut m=0;
     for i in 0..nc{while m+1<map.len()&&map[m+1].0<=i+1{m+=1;}
         let offset=if wide{u64at(co,8+8*i)?}else{u32at(co,8+4*i)? as u64};
         let mut off=usize::try_from(offset).map_err(|_|"Chunk outside memory")?;
         for _ in 0..map[m].1{let sz=*sizes.get(samples.len()).ok_or("Sample count mismatch")?;
             let end=off.checked_add(sz).ok_or("Sample overflow")?;
-            samples.push(file.get(off..end).ok_or("Sample outside file")?);off=end;}
+            samples.push(file.get(off..end).ok_or("Sample outside file")?);desc.push(map[m].2);off=end;}
     }
     if samples.len()!=ns{return Err("Sample count mismatch".into());}
+    // Only the video track's clock is rebuilt; other tracks keep their tables.
+    if !video{return Ok(Track{raw,stbl,entry,video,kind,samples,desc,dur:vec![],pts:vec![],scale});}
     let table=get(&st,b"stts")?;let mut dur=Vec::new();
     for i in 0..count(table,4,8)?{let n=u32at(table,8+i*8)? as usize;let d=u32at(table,12+i*8)?;
         if n>ns-dur.len()||d==0{return Err("Invalid timing table".into());}dur.extend(std::iter::repeat(d).take(n));}
@@ -68,7 +85,7 @@ fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
             if n>ns-k{return Err("Invalid composition offsets".into());}for p in &mut pts[k..k+n]{*p+=d;}k+=n;}
         if k!=ns{return Err("Composition count mismatch".into());}
     }
-    Ok(Track{raw,stbl,entry,video,samples,dur,pts,scale})
+    Ok(Track{raw,stbl,entry,video,kind,samples,desc,dur,pts,scale})
 }
 fn nal_units(b:&[u8])->Vec<&[u8]>{
     let mut starts=Vec::new();let mut i=0;
@@ -98,23 +115,64 @@ fn hvcc(b:&[u8])->Result<(u8,Vec<u8>)>{
     for _ in 0..arrays{p+=1;let n=u16at(b,p)?;p+=2;for _ in 0..n{let l=u16at(b,p)? as usize;p+=2;annex(b.get(p..p+l).ok_or("Bad HEVC configuration")?,&mut out);p+=l;}}
     Ok((len,out))
 }
-fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>)>{
+/// Decide how decoded pictures become 8-bit BT.709-compatible planes, which
+/// colour boxes the output carries, and the note that explains it.
+fn color_plan(c:&[B],s:&Settings)->Result<(Plan,Vec<u8>,Option<String>)>{
+    let mut cols=Vec::new();let mut nclx=None;let mut peak=0f32;let mut dolby=None;
+    for &(tag,val) in c{
+        match tag{
+            b"dvcC"|b"dvvC"|b"dvwC"=>{
+                // Profile and base-layer compatibility (ETSI TS 103 572): 8.4 is
+                // HLG-compatible (iPhone), 8.1 HDR10, 8.2 SDR; 0 = not displayable.
+                let profile=val.get(2).map_or(0,|b|b>>1);let compat=val.get(4).map_or(0,|b|b>>4);dolby=Some((profile,compat));
+            }
+            b"colr"=>{
+                if val.len()>=10&&matches!(&val[..4],b"nclx"|b"nclc"){
+                    let full=&val[..4]==b"nclx"&&val.get(10).is_some_and(|v|v&128!=0);
+                    nclx=Some((u16at(val,4)?,u16at(val,6)?,u16at(val,8)?,full,boxout(tag,val)));
+                }else if !s.allow_color_loss{return Err("Video ICC colour profile cannot safely be transferred.".into());}
+            }
+            b"clli"=>{if let Ok(v)=u16at(val,0){peak=peak.max(f32::from(v));}}
+            b"mdcv"=>{if let Ok(v)=u32at(val,16){if peak==0.0{peak=v as f32/10_000.0;}}}
+            b"pasp"=>cols.extend(boxout(tag,val)),
+            b"clap"=>return Err("Clean-aperture video is not supported; original retained.".into()),
+            _=>{}
+        }
+    }
+    if let Some((profile,0))=dolby{
+        if !s.allow_color_loss{return Err(format!("Dolby Vision profile {profile} has no standard-compatible base layer; original retained for color safety."));}
+    }
+    // Without a colour box, a Dolby Vision base layer declares its own signal;
+    // other HDR metadata without a colour box leaves the transfer unknown.
+    let nclx=nclx.or_else(||match dolby{Some((_,4))=>Some((9,18,9,false,Vec::new())),Some((_,1|6))=>Some((9,16,9,false,Vec::new())),_=>None});
+    let Some((prim,trans,matrix,full,raw))=nclx else{
+        if peak>0.0&&!s.allow_color_loss{return Err("HDR metadata without a colour description; original retained for color safety.".into());}
+        return Ok((Plan::Requantize,cols,None));
+    };
+    let tag709=boxout(b"colr",&[b'n',b'c',b'l',b'x',0,1,0,1,0,1,0]);
+    let transfer=match trans{1|6|14|15=>Some(Transfer::Sdr),2=>Some(Transfer::Sdr),13=>None,16=>Some(Transfer::Pq),18=>Some(Transfer::Hlg),_=>None};
+    let wide=prim==9;let sdr_prims=matches!(prim,1|2|5|6);
+    let matrix_ok=if wide{matrix==9}else{matches!(matrix,1|2|5|6)};
+    let simple_sdr=sdr_prims&&matches!(trans,1|2|6|13)&&matches!(matrix,1|2|5|6);
+    if !full&&simple_sdr{cols.extend(raw);return Ok((Plan::Requantize,cols,None));}
+    match transfer{
+        Some(tf) if !full&&(wide||sdr_prims)&&matrix_ok=>{
+            let peak=if peak>0.0{peak}else{1000.0};
+            cols.extend(tag709);
+            let what=match tf{Transfer::Hlg=>"HDR (HLG, BT.2020)",Transfer::Pq=>"HDR (PQ, BT.2020)",Transfer::Sdr=>"Wide-gamut BT.2020 SDR"};
+            let dv=if dolby.is_some(){" Dolby Vision metadata is not carried; the standard base layer was used."}else{""};
+            let note=format!("{what} converted to SDR BT.709 for H.264: highlights above reference white are compressed and out-of-gamut colours clipped. This is a display approximation, not HDR-preserving; keep the original for HDR viewing.{dv}");
+            Ok((Plan::Convert(Box::new(Converter::new(tf,wide,peak))),cols,Some(note)))
+        }
+        _ if s.allow_color_loss=>{cols.extend(raw);Ok((Plan::Requantize,cols,None))}
+        _=>Err(format!("Unsupported video colour signalling (primaries {prim}, transfer {trans}, matrix {matrix}{}); original retained for color safety.",if full{", full range"}else{""})),
+    }
+}
+fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>,Option<String>)>{
     let b=t.entry.1;let w=u16at(b,24)? as u32;let h=u16at(b,26)? as u32;
     if w==0||h==0||w%2!=0||h%2!=0||w.max(h)>4096||u64::from(w)*u64::from(h)>9_000_000{return Err("Video must be even-sized and no larger than 4K.".into());}
     let c=boxes(b.get(78..).ok_or("Truncated visual sample entry")?)?;
-    let mut cols=Vec::new();
-    for &(tag,val) in &c{
-        if matches!(tag,b"dvcC"|b"dvvC"|b"mdcv"|b"clli") && !s.allow_color_loss{return Err("Dolby Vision/HDR detected. Original retained for color safety.".into());}
-        if tag==b"colr"{
-            if val.len()<10||!matches!(&val[..4],b"nclx"|b"nclc"){if !s.allow_color_loss{return Err("Video color profile cannot safely be transferred.".into());}}
-            else{
-                let prim=u16at(val,4)?;let trans=u16at(val,6)?;let matrix=u16at(val,8)?;
-                if (!matches!(prim,1|2|5|6)||!matches!(trans,1|2|6|13)||!matches!(matrix,1|2|5|6)||val.get(10).is_some_and(|v|v&128!=0))&&!s.allow_color_loss{return Err("Nonstandard or HDR/full-range video: original retained for color safety.".into());}
-                cols.extend(boxout(tag,val));
-            }
-        }else if tag==b"pasp"{cols.extend(boxout(tag,val));}
-        else if tag==b"clap"{return Err("Clean-aperture video is not supported; original retained.".into());}
-    }
+    let (plan,cols,color_note)=color_plan(&c,s)?;
     let (ow,oh)=dimensions(w,h,s.video_max_edge);let (ow,oh)=(ow.max(2)&!1,oh.max(2)&!1);
     let total:u64=t.dur.iter().map(|&x|u64::from(x)).sum();
     let fps=t.samples.len() as f64*t.scale as f64/total as f64;
@@ -122,7 +180,7 @@ fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>)>{
     let mut cfg=EncoderConfig::new(ow as usize,oh as usize);cfg.qp=s.video_qp;cfg.bitrate=s.video_bitrate;cfg.framerate=fps as f32;cfg.gop_size=(fps*2.0).round() as u32;cfg.mbtree=false;cfg.bframes=0;cfg.preset=match s.video_preset.as_str(){"fast"=>Preset::Fast,"quality"=>Preset::Quality,_=>Preset::Balanced};
     let enc=Encoder::new(cfg).map_err(|e|e.to_string())?;
     let mut out=Encoded{samples:vec![],keys:vec![],sps:vec![],pps:vec![],enc,w,h,ow,oh};
-    if t.entry.0==b"avc1"{
+    if matches!(t.entry.0,b"avc1"|b"avc3"){
         let avc=get(&c,b"avcC")?;
         let length_size=(avc.get(4).ok_or("Truncated avcC")?&3)+1;
         let mut pos=6;let mut initial=Vec::new();
@@ -133,14 +191,20 @@ fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>)>{
         let mut d=rust_h264::decoder::OrderedDecoder::new();
         for n in rust_h264::nal::parse_annex_b(&initial){d.decode_nal(&n).map_err(|e|format!("AVC decode: {e:?}"))?;}
         for sample in &t.samples{for n in rust_h264::nal::parse_avcc(sample,length_size as _){for f in d.decode_nal(&n).map_err(|e|format!("AVC decode: {e:?}"))?{
-            out.frame(f.width as u32,f.height as u32,&f.y,&f.u,&f.v)?;
+            let p=video_tone::apply(&plan,f.width as u32,f.height as u32,8,Some((&f.y,&f.u,&f.v)),None)?;let (y,u,v)=p.get();
+            out.frame(f.width as u32,f.height as u32,y,u,v)?;
         }}}
-        for f in d.flush(){out.frame(f.width as u32,f.height as u32,&f.y,&f.u,&f.v)?;}
+        for f in d.flush(){let p=video_tone::apply(&plan,f.width as u32,f.height as u32,8,Some((&f.y,&f.u,&f.v)),None)?;let (y,u,v)=p.get();out.frame(f.width as u32,f.height as u32,y,u,v)?;}
     }else{
         let (len,init)=hvcc(get(&c,b"hvcC")?)?;
         let mut d=rust_h265::Decoder::new().with_display_order();
         for n in rust_h265::parse_annex_b(&init){d.decode_nal(&n).map_err(|e|format!("HEVC config: {e:?}"))?;}
-        macro_rules! frame {($f:expr)=>{{let f=$f;out.frame(f.width as u32,f.height as u32,f.y.as_u8().ok_or("Only 8-bit video is supported")?,f.u.as_u8().ok_or("Only 8-bit video is supported")?,f.v.as_u8().ok_or("Only 8-bit video is supported")?)?;}}}
+        macro_rules! frame {($f:expr)=>{{let f=$f;
+            if f.chroma_format_idc!=1{return Err("Only 4:2:0 video is supported (this clip uses 4:2:2 or 4:4:4 chroma).".into());}
+            let y8=match (f.y.as_u8(),f.u.as_u8(),f.v.as_u8()){(Some(y),Some(u),Some(v))=>Some((y,u,v)),_=>None};
+            let y16=match (f.y.as_u16(),f.u.as_u16(),f.v.as_u16()){(Some(y),Some(u),Some(v))=>Some((y,u,v)),_=>None};
+            let p=video_tone::apply(&plan,f.width,f.height,f.bit_depth,y8,y16)?;let (y,u,v)=p.get();
+            out.frame(f.width,f.height,y,u,v)?;}}}
         for sample in &t.samples{for n in rust_h265::parse_hvcc(sample,len){d.decode_nal(&n).map_err(|e|format!("HEVC decode: {e:?}"))?;}
             while let Some(f)=d.next_output(){frame!(f);}}
         while let Some(f)=d.flush(){frame!(f);}
@@ -149,7 +213,7 @@ fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>)>{
     let mut pts=t.pts.clone();pts.sort_unstable();let first=pts[0];let mut dur=Vec::new();
     for x in pts.windows(2){let d=x[1]-x[0];if d<=0||d>u32::MAX as i64{return Err("Non-monotonic video presentation clock".into());}dur.push(d as u32);}
     let last=total as i64-(pts[pts.len()-1]-first);if last<=0||last>u32::MAX as i64{return Err("Cannot preserve original video duration.".into());}dur.push(last as u32);
-    Ok((out,dur,first,cols))
+    Ok((out,dur,first,cols,color_note))
 }
 fn sample_entry(t:&Track,e:&Encoded,cols:&[u8])->Result<Vec<u8>>{
     let mut b=t.entry.1[..78].to_vec();b[24..26].copy_from_slice(&(e.ow as u16).to_be_bytes());b[26..28].copy_from_slice(&(e.oh as u16).to_be_bytes());
@@ -165,9 +229,16 @@ fn rewrite_track(t:&Track,offsets:&[u32],sizes:&[u32],new:Option<(&Encoded,&[u32
         if first!=0{if first<i32::MIN as i64||first>i32::MAX as i64{return Err("Composition offset out of range".into());}let mut c=vec![1,0,0,0];for x in [1,sizes.len() as u32,first as i32 as u32]{push32(&mut c,x);}st.extend(boxout(b"ctts",&c));}
         let mut k=vec![e.keys.len() as u32];k.extend_from_slice(&e.keys);st.extend(full(b"stss",&k));
     }else{for (tag,v) in old{if !matches!(tag,b"stco"|b"co64"|b"stsc"|b"stsz"){st.extend(boxout(tag,v));}}}
-    let mut a=vec![offsets.len() as u32];a.extend_from_slice(offsets);st.extend(full(b"stco",&a));st.extend(full(b"stsc",&[1,1,1,1]));
+    // One sample per chunk; a new stsc run starts where the description index changes.
+    let mut runs=vec![];let mut last=0;
+    for i in 0..sizes.len(){let di=if new.is_some(){1}else{t.desc[i]};if di!=last{runs.extend([i as u32+1,1,di]);last=di;}}
+    let mut sc=vec![(runs.len()/3) as u32];sc.extend(runs);
+    let mut a=vec![offsets.len() as u32];a.extend_from_slice(offsets);st.extend(full(b"stco",&a));st.extend(full(b"stsc",&sc));
     let mut a=vec![0,sizes.len() as u32];a.extend_from_slice(sizes);st.extend(full(b"stsz",&a));
+    // QuickTime track aperture dimensions describe the source pixels.
+    let resized=new.is_some_and(|(e,..)|e.ow!=e.w||e.oh!=e.h);
     let mut tr=vec![];for (tag,v) in boxes(t.raw)?{
+        if resized&&tag==b"tapt"{continue;}
         if tag!=b"mdia"{tr.extend(boxout(tag,v));continue;}
         let mut md=vec![];for (tag,v) in boxes(v)?{
             if tag!=b"minf"{md.extend(boxout(tag,v));continue;}
@@ -193,7 +264,7 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     if opt(&moov,b"mvex").is_some(){return Err("Fragmented movie not supported.".into());}
     let mut tracks=vec![];for &(tag,v) in &moov{if tag==b"trak"{tracks.push(track(v,bytes)?);}}
     if tracks.iter().filter(|t|t.video).count()!=1{return Err("Exactly one video track required.".into());}
-    let v=tracks.iter().find(|t|t.video).unwrap();let (e,d,first,cols)=encode(v,s)?;
+    let v=tracks.iter().find(|t|t.video).unwrap();let (e,d,first,cols,color_note)=encode(v,s)?;
     let mut result=boxout(b"ftyp",b"isom\0\0\x02\0isomiso2avc1mp41");
     let mut media=vec![];let mut rebuilt=vec![];
     for t in &tracks{let mut offsets=vec![];let mut sizes=vec![];
@@ -205,8 +276,14 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     for (tag,v) in moov{if tag==b"trak"{m.extend_from_slice(&rebuilt[i]);i+=1;}else if s.preserve_metadata||!matches!(tag,b"udta"|b"meta"){m.extend(boxout(tag,v));}}
     result.extend(boxout(b"moov",&m));
     let mut notes=vec!["H.264 MP4; audio samples copied unchanged. Original movie timing, rotation and edit lists retained.".into(),"Container tags preserved where possible; codec-specific metadata is not transferred. Video quality is QP-based, not objectively verified.".into()];
-    if s.allow_color_loss{notes.push("Color approximation permitted; full-range/HDR inputs may look different.".into());}
-    if cols.is_empty(){notes.push("No supported explicit video color tag; player defaults apply.".into());}
+    let mut kinds:Vec<String>=tracks.iter().filter(|t|PASSTHROUGH.contains(&&t.kind[..])).map(|t|match &t.kind{b"meta"=>"timed metadata".to_string(),b"tmcd"=>"timecode".into(),_=>"text/subtitle".into()}).collect();
+    kinds.dedup();
+    if !kinds.is_empty(){notes.push(format!("{} track(s) copied sample for sample with their original timing.",kinds.join(", ")));}
+    let codecs:Vec<String>=tracks.iter().filter(|t|&t.kind==b"soun"&&t.entry.0!=b"mp4a").map(|t|String::from_utf8_lossy(t.entry.0).trim().to_string()).collect();
+    if !codecs.is_empty(){notes.push(format!("Audio codec {} copied unchanged; browser playback support varies.",codecs.join(", ")));}
+    if let Some(n)=color_note{notes.push(n);}
+    if s.allow_color_loss{notes.push("Color approximation permitted; full-range or unusual colour inputs may look different.".into());}
+    if !cols.windows(4).any(|w|w==b"colr"){notes.push("No supported explicit video color tag; player defaults apply.".into());}
     if e.ow!=e.w||e.oh!=e.h{notes.push("Resized video; original track display geometry retained.".into());}
     let _ = ext;
     let skipped=false;
