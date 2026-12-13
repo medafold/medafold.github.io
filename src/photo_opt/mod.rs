@@ -124,6 +124,7 @@ fn retained(bytes: &[u8], id: &Identity, intent: Intent, code: &str, message: St
             psnr: None, skipped: true,
             metadata: Some(source_metadata(bytes, id.format, "Unchanged (original retained)")),
             photo_audit: Some(audit),
+            losses: Vec::new(),
         },
     }
 }
@@ -136,6 +137,17 @@ fn not_converted(bytes: &[u8], id: &Identity, intent: Intent, reason: &str) -> O
     let reason = reason.replace(" Original retained.", "").replace(" Original retained;", "").replace("; original retained", "").replace(", original retained", "");
     let reason = reason.trim_end_matches('.');
     retained(bytes, id, intent, "conversion_not_possible", format!("the image could not be converted automatically ({reason}). Choose an explicit output format to convert it, or keep the original."), vec![reason.to_string()])
+}
+
+/// Map a failed pixel conversion in Auto: a valid file the converter cannot
+/// carry safely keeps the original; damaged data and product limits stay
+/// errors, as in the exact paths.
+fn transform_failed(bytes: &[u8], id: &Identity, intent: Intent, e: photo::TransformError) -> Result<Output> {
+    match e {
+        photo::TransformError::Unsupported(m) => Ok(not_converted(bytes, id, intent, &m)),
+        photo::TransformError::Corrupt(m) => Err(format!("Invalid or damaged image ({m}). Original retained; nothing was written.")),
+        photo::TransformError::Limit(m) => Err(m),
+    }
 }
 
 /// Map a typed optimizer failure to a decision.
@@ -217,6 +229,7 @@ fn exact_output(bytes: &[u8], id: &Identity, intent: Intent, e: Exact) -> Output
             extension: id.format.ext().into(), width: id.width, height: id.height, notes, psnr: None, skipped: false,
             metadata: Some(source_metadata(&e.bytes, id.format, "Verified: identical to original (exact optimization)")),
             photo_audit: Some(audit),
+            losses: Vec::new(),
         },
         bytes: e.bytes,
     }
@@ -619,7 +632,7 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
     let plan = photo::Plan { target, orient: true, intent: intent.code() };
     let mut out = match photo::transform(bytes, ext, s, &plan, progress, None) {
         Ok(o) => o,
-        Err(e) => return Ok(not_converted(bytes, id, intent, &e)),
+        Err(e) => return transform_failed(bytes, id, intent, e),
     };
     if out.info.skipped {
         // No resized candidate passed every quality guard.
@@ -661,7 +674,7 @@ fn compatibility(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, intent: I
     let plan = photo::Plan { target, orient: true, intent: intent.code() };
     let mut out = match photo::transform(bytes, ext, s, &plan, progress, None) {
         Ok(o) => o,
-        Err(e) => return Ok(not_converted(bytes, id, intent, &e)),
+        Err(e) => return transform_failed(bytes, id, intent, e),
     };
     if out.info.skipped {
         let r = retained(bytes, id, intent, "quality_guards_failed",
@@ -683,7 +696,7 @@ pub(crate) fn convert(bytes: &[u8], ext: &str, s: &Settings, progress: &mut dyn 
     if intent == Intent::ExplicitTransform {
         let plan = photo::Plan { target: s.photo_format.as_str(), orient: true, intent: intent.code() };
         if !matches!(plan.target, "jpg" | "png" | "webp") { return Err("Invalid photo format.".into()); }
-        return photo::transform(bytes, ext, s, &plan, progress, reference);
+        return photo::transform(bytes, ext, s, &plan, progress, reference).map_err(|e| e.to_string());
     }
     progress("Inspecting source structure");
     let mut format = policy::detect(bytes);

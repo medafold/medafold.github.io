@@ -44,6 +44,11 @@ pub struct Info {
     pub extension: String, pub width: u32, pub height:u32, pub notes:Vec<String>,
     pub psnr: Option<f64>, pub skipped: bool,
     pub metadata: Option<MetadataSummary>,
+    /// Content of the original that the new file does not contain, as stable
+    /// codes (`audio`, `animation`, `images`). The UI never saves such a file
+    /// automatically; the user reviews it first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub losses: Vec<String>,
     /// Additive photo optimization audit (absent for video).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub photo_audit: Option<PhotoAudit>,
@@ -241,13 +246,32 @@ fn convert_native_with_progress(bytes: &[u8], name: &str, s: &Settings, progress
 /// `.png`, a movie saved without an extension or a `.jfif` file all work.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Media { Photo(&'static str), Video(&'static str), Unsupported(String) }
-pub(crate) fn media_type(bytes:&[u8],name:&str)->Media{
-    use photo_opt::policy::{detect,detect_movie,describe_unsupported,SourceFormat};
+pub(crate) fn media_type(bytes:&[u8],name:&str)->Media{ media_type_in(bytes,bytes.len(),name) }
+/// Bytes the browser reads to classify a file before any conversion: enough
+/// for every signature and `ftyp` brand list that `media_type` inspects.
+pub const CLASSIFY_HEAD_BYTES: usize = 4096;
+/// Content classification for the browser, from the first bytes of a file
+/// and its total size: `photo`, `video`, or `unsupported:` and the reason.
+/// It is the same decision `convert` makes, so the UI never guesses from the
+/// file name.
+#[wasm_bindgen]
+pub fn media_kind(head:&[u8],total:f64,name:&str)->String{
+    let total=if total.is_finite()&&total>=0.0{total as usize}else{head.len()};
+    match media_type_in(head,total.max(head.len()),name) {
+        Media::Photo(_)=>"photo".into(),
+        Media::Video(_)=>"video".into(),
+        Media::Unsupported(m)=>format!("unsupported:{m}"),
+    }
+}
+#[wasm_bindgen]
+pub fn classify_head_bytes()->usize{CLASSIFY_HEAD_BYTES}
+fn media_type_in(bytes:&[u8],total:usize,name:&str)->Media{
+    use photo_opt::policy::{detect,detect_movie_in,describe_unsupported,SourceFormat};
     match detect(bytes) {
         SourceFormat::Unknown => {}
         f => return Media::Photo(f.ext()),
     }
-    if let Some(v)=detect_movie(bytes) { return Media::Video(v); }
+    if let Some(v)=detect_movie_in(bytes,total) { return Media::Video(v); }
     if let Some(kind)=describe_unsupported(bytes) {
         return Media::Unsupported(format!("{kind} files are not supported in this release. Supported: JPEG, PNG, WebP, HEIC/HEIF, TIFF, GIF and BMP photos, and H.264/HEVC MP4/MOV videos."));
     }
@@ -276,6 +300,13 @@ mod routing_tests {
         assert!(matches!(media_type(b"\0\0\0\x18ftypavif\0\0\0\0mif1avif", "a.heic"), Media::Unsupported(m) if m.starts_with("AVIF")));
         assert_eq!(media_type(b"????????", "a.HEIF"), Media::Photo("heic"));
         assert!(matches!(media_type(b"????????", "a.txt"), Media::Unsupported(_)));
+        // The browser classifies from the first bytes and the file size.
+        assert_eq!(media_kind(b"\0\0\0\x18ftypisom\0\0\x02\0isomavc1", 9e6, "clip"), "video");
+        assert_eq!(media_kind(b"\xff\xd8\xff\xe0....", 9e6, "photo.mp4"), "photo");
+        // QuickTime without ftyp: a leading box larger than the head read.
+        let mut mov = 0x0010_0000u32.to_be_bytes().to_vec(); mov.extend(b"moov"); mov.resize(64, 0);
+        assert_eq!(media_kind(&mov, 9e6, "old"), "video");
+        assert!(media_kind(b"\0\0\0\x18ftypavif\0\0\0\0mif1avif", 1e5, "a.heic").starts_with("unsupported:AVIF"));
     }
 }
 pub(crate) fn dimensions(w:u32,h:u32,edge:u32)->(u32,u32) {

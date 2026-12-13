@@ -60,4 +60,56 @@ test "$(ffprobe -v error -select_streams d:0 -show_entries stream=codec_tag_stri
 ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=size=96x64:rate=24 -t 2 \
   -vf "setpts='if(lt(N,12),N,12+(N-12)*2)/(24*TB)'" -c:v libx264 -bf 2 -fps_mode vfr "${tags[@]}" -an -threads 1 "$tmp/vfr.mp4"
 check "$tmp/vfr.mp4"
-echo "Video verification: H.264/HEVC, iPhone HLG MOV with timecode, VFR B-frames, fast start, interleaving, audio identity passed"
+# Track structure of an output: "id:handler:flags:tref-ids" per track, and the movie duration in seconds.
+tracks() {
+  python3 - "$1" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+def boxes(b):
+    p = 0
+    while p + 8 <= len(b):
+        n, t = struct.unpack('>I4s', b[p:p+8]); yield t, b[p+8:p+n]; p += n
+moov = dict(boxes(d))[b'moov']
+out = []
+for t, v in boxes(moov):
+    if t == b'mvhd':
+        scale, dur = struct.unpack('>II', v[12:20]) if v[0] == 0 else struct.unpack('>IQ', v[20:32])
+        movie = dur / scale
+    if t != b'trak': continue
+    k = dict(boxes(v)); h = k[b'tkhd']; tid = struct.unpack('>I', h[12:16] if h[0] == 0 else h[20:24])[0]
+    hdlr = dict(boxes(k[b'mdia']))[b'hdlr'][8:12].decode()
+    refs = [i for _, r in boxes(k.get(b'tref', b'')) for i in struct.unpack('>%dI' % (len(r) // 4), r)]
+    out.append(f"{tid}:{hdlr}:{h[3]}:{','.join(map(str, refs))}")
+print(' '.join(out), f"{movie:.1f}")
+PY
+}
+# Lenient conversions: what cannot be carried is left out with a note, and the result stays consistent.
+convert_only() { node tests/video-smoke.mjs "$1" "$tmp/out.mp4" > "$tmp/info.txt"; ffmpeg -nostdin -y -v error -xerror -i "$tmp/out.mp4" -f null -; }
+# QuickTime PCM audio (3 s, longer than the 1 s video): dropped, flagged as lost, movie duration follows the video.
+ffmpeg -nostdin -y -v error -f lavfi -t 1 -i testsrc2=size=96x64:rate=12 -f lavfi -t 3 -i sine=frequency=440:sample_rate=48000 -map 0 -map 1 -c:v libx264 "${tags[@]}" -c:a pcm_s16le -threads 1 "$tmp/pcm.mov"
+convert_only "$tmp/pcm.mov"
+grep -q "losses: \[ 'audio' \]" "$tmp/info.txt"
+grep -q "NO AUDIO" "$tmp/info.txt"
+test -z "$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$tmp/out.mp4")"
+read -r -a got <<< "$(tracks "$tmp/out.mp4")"
+test "${#got[@]}" = 2 && test "${got[1]}" = 1.0 || { echo "PCM case: unexpected tracks/duration: ${got[*]}" >&2; exit 1; }
+# Two camera angles, each with its own timecode track: the second angle and its timecode go; no dangling reference.
+ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=size=96x64:rate=12 -f lavfi -i testsrc=size=96x64:rate=12 "${src[@]:4}" -map 0 -map 1 -map 2 -c:v libx264 "${tags[@]}" -c:a aac -metadata:s:v:0 timecode=01:00:00:00 -metadata:s:v:1 timecode=02:00:00:00 -threads 1 "$tmp/angles.mov"
+convert_only "$tmp/angles.mov"
+grep -q "additional disabled video track" "$tmp/info.txt"
+test "$(tracks "$tmp/out.mp4")" = "1:vide:3:4 3:soun:3: 4:tmcd:2: 1.0" || { echo "angles case: $(tracks "$tmp/out.mp4")" >&2; exit 1; }
+# Only a disabled video track: it is converted and enabled in the new file.
+ffmpeg -nostdin -y -v error "${src[@]}" -c:v libx264 "${tags[@]}" -c:a aac -threads 1 "$tmp/disabled.mp4"
+python3 - "$tmp/disabled.mp4" <<'PY'
+import sys
+p = sys.argv[1]; d = bytearray(open(p, 'rb').read())
+i = d.index(b'tkhd'); d[i + 7] &= ~1 & 0xff  # first track (video): clear "enabled"
+open(p, 'wb').write(d)
+PY
+check "$tmp/disabled.mp4"
+grep -q "enabled in the new file" "$tmp/info.txt"
+tracks "$tmp/out.mp4" | grep -q "^1:vide:3:" || { echo "disabled case: $(tracks "$tmp/out.mp4")" >&2; exit 1; }
+# An MP4 without a file name extension is still recognized by content.
+cp "$tmp/disabled.mp4" "$tmp/noextension"
+node tests/video-smoke.mjs "$tmp/noextension" "$tmp/out.mp4" > /dev/null
+echo "Video verification: H.264/HEVC, iPhone HLG MOV with timecode, VFR B-frames, fast start, interleaving, audio identity, dropped PCM audio, second angle with timecode, disabled track, extension-less file passed"

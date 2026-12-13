@@ -85,7 +85,10 @@ fn is_movie_brand(brand: &[u8]) -> bool {
 /// `mp4` (ISO base media), `None` when the bytes are not a movie the video
 /// engine could parse. QuickTime files without `ftyp` start with a top-level
 /// movie, media or padding box.
-pub(crate) fn detect_movie(b: &[u8]) -> Option<&'static str> {
+#[cfg(test)]
+pub(crate) fn detect_movie(b: &[u8]) -> Option<&'static str> { detect_movie_in(b, b.len()) }
+/// [`detect_movie`] on the first bytes `b` of a file `total` bytes long.
+pub(crate) fn detect_movie_in(b: &[u8], total: usize) -> Option<&'static str> {
     if let Some((major, compatible)) = ftyp_brands(b) {
         let still = |x: &&[u8]| HEIF_BRANDS.contains(x) || AVIF_BRANDS.contains(x) || RAW_BRANDS.contains(x);
         if still(&major) || (!is_movie_brand(major) && compatible.iter().any(still)) { return None; }
@@ -93,7 +96,7 @@ pub(crate) fn detect_movie(b: &[u8]) -> Option<&'static str> {
     }
     let size = u32::from_be_bytes(b.get(..4)?.try_into().ok()?);
     let tag = b.get(4..8)?;
-    let plausible = size == 1 || (size >= 8 && size as usize <= b.len()) || (tag == b"mdat" && size >= 8);
+    let plausible = size == 1 || (size >= 8 && size as usize <= total) || (tag == b"mdat" && size >= 8);
     (plausible && [&b"moov"[..], b"mdat", b"wide", b"free", b"skip", b"pnot"].contains(&tag)).then_some("mov")
 }
 

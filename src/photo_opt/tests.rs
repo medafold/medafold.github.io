@@ -742,7 +742,7 @@ fn resize_then_orient_matches_orient_then_resize_within_one_code_value() {
             let orientation = Orientation::from_exif(o).unwrap();
             let upright = if o >= 5 { (h, w) } else { (w, h) };
             let (nw, nh) = crate::dimensions(upright.0, upright.1, 23);
-            let mut src = crate::photo::Source { image: im.clone(), exif: None, icc: None, xmp: None, notes: vec![], heic: false, transform: Some(o), pending: orientation };
+            let mut src = crate::photo::Source { image: im.clone(), exif: None, icc: None, xmp: None, notes: vec![], losses: vec![], heic: false, transform: Some(o), pending: orientation };
             src.prepare(nw, nh);
             let mut reference = im.clone();
             reference.apply_orientation(orientation);
@@ -1095,4 +1095,50 @@ fn explicit_jpeg_from_16_bit_quantizes_with_a_note() {
     let o = convert_native(&s16, "deep.png", &Settings { photo_format: "jpg".into(), ..auto() }).unwrap();
     assert_eq!(o.info.extension, "jpg");
     assert!(o.info.notes.iter().any(|n| n.contains("quantized to 8 bits")));
+}
+
+/// RGB PNG carrying a profile whose colour space is `space`.
+fn png_with_profile(space: &[u8; 4]) -> Vec<u8> {
+    let mut icc = vec![0u8; 132];
+    icc[..4].copy_from_slice(&132u32.to_be_bytes());
+    icc[16..20].copy_from_slice(space);
+    icc[36..40].copy_from_slice(b"acsp");
+    let mut out = Vec::new();
+    let mut enc = PngEncoder::new(&mut out);
+    enc.set_icc_profile(icc).unwrap();
+    enc.write_image(&photo(64, 40), 64, 40, ExtendedColorType::Rgb8).unwrap();
+    out
+}
+
+#[test]
+fn mismatched_profile_needs_color_approximation_permission() {
+    let src = png_with_profile(b"GRAY");
+    // Choosing an output format is not consent to a different colour interpretation.
+    for f in ["jpg", "png", "webp"] {
+        let e = convert_native(&src, "p.png", &Settings { photo_format: f.into(), ..auto() }).unwrap_err();
+        assert!(e.contains("Allow color approximation"), "{f}: {e}");
+    }
+    let o = convert_native(&src, "p.png", &Settings { photo_format: "png".into(), allow_color_loss: true, ..auto() }).unwrap();
+    assert!(o.info.notes.iter().any(|n| n.contains("was not attached")));
+    // Auto keeps the original with the reason rather than failing.
+    let r = convert_native(&src, "p.png", &Settings { photo_max_edge: 32, ..auto() }).unwrap();
+    assert!(r.info.skipped);
+    assert_eq!(audit(&r).reason_code, "conversion_not_possible");
+}
+
+#[test]
+fn damaged_pixel_data_with_a_valid_header_is_an_error_not_a_retained_original() {
+    let mut bmp = Vec::new();
+    DynamicImage::ImageRgb8(image::RgbImage::from_raw(64, 40, photo(64, 40)).unwrap()).write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+    bmp.truncate(bmp.len() - 3000);
+    let e = convert_native(&bmp, "cut.bmp", &auto()).unwrap_err();
+    assert!(e.contains("damaged"), "{e}");
+}
+
+#[test]
+fn lost_content_is_reported_machine_readably() {
+    let f = convert_native(&gif(3), "anim.gif", &Settings { photo_format: "png".into(), ..auto() }).unwrap();
+    assert_eq!(f.info.losses, vec!["animation".to_string()]);
+    let s = convert_native(&gif(1), "still.gif", &auto()).unwrap();
+    assert!(s.info.losses.is_empty());
 }

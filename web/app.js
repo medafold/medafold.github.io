@@ -20,11 +20,14 @@ const MAX_FILES=100,MAX_BYTES=350*1024*1024;
 const MEDIA_EXT=/\.(heics?|heifs?|hif|jpe?g|jpe|jfif|jif|png|webp|tiff?|gif|bmp|dib|mp4|mov|m4v|qt|3gp|3g2)$/i;
 const MEDIA_MIME=/^(image\/(p?jpeg|png|webp|heic|heif|heic-sequence|heif-sequence|tiff|gif|bmp|x-ms-bmp)|video\/(mp4|quicktime|x-m4v|3gpp2?))$/i;
 const fileSupported=f=>MEDIA_EXT.test(f.name)||MEDIA_MIME.test(f.type||'');
-// A file the user picked or dropped that has neither an extension nor a type
-// (some mobile share sheets) is queued too; folder scans stay extension-based.
-const pickedSupported=f=>fileSupported(f)||(!/\.[^./]+$/.test(f.name)&&!f.type);
-const isVideo=e=>e.info?.extension==='mp4'||/^video\//i.test(e.file.type||'')||/\.(mp4|mov|m4v|qt|3gp|3g2)$/i.test(e.file.name);
-const needsRustPreview=e=>!isVideo(e);
+// A file the user picked or dropped that has neither an extension nor a
+// specific type (browsers report none, or the generic octet-stream) is queued
+// too: the engine identifies it. Folder scans stay extension-based.
+const pickedSupported=f=>fileSupported(f)||(!/\.[^./]+$/.test(f.name)&&(!f.type||f.type==='application/octet-stream'));
+// `e.kind` is set by the engine from the file content (`classify`) before any
+// preview or conversion; until then an entry is neither photo nor video.
+const isVideo=e=>e.kind==='video';
+const needsRustPreview=e=>e.kind==='photo';
 const formatBytes=n=>n===0?'0 B':n>=1e9?(n/1e9).toFixed(2)+' GB':n>=1e6?(n/1e6).toFixed(2)+' MB':n>=1e3?(n/1e3).toFixed(1)+' KB':n+' B';
 const msg=s=>{$('notice').textContent=s;};
 const make=(tag,cl,txt)=>{const el=document.createElement(tag);if(cl)el.className=cl;if(txt!==undefined)el.textContent=txt;return el;};
@@ -41,7 +44,8 @@ function settings(){return {photoFormat:$('photoFormat').value,jpegSearch:$('jpe
 const convertedByAuto=e=>/\.(heics?|heifs?|hif|tiff?|gif|bmp|dib)$/i.test(e.file.name)||['HEIF','TIFF','GIF','BMP'].includes(e.sourceFormat);
 const exactAuto=(e,s)=>s.photoFormat==='auto'&&!convertedByAuto(e)&&(s.photoMaxEdge===0||(e.maxDim>0&&e.maxDim<=s.photoMaxEdge))&&(!s.jpegReencode||(!!e.sourceFormat&&e.sourceFormat!=='JPEG'));
 function learn(e,info){const a=info?.photoAudit;if(a?.sourceFormat)e.sourceFormat=a.sourceFormat;if(a?.sourceWidth&&a?.sourceHeight)e.maxDim=Math.max(a.sourceWidth,a.sourceHeight);}
-function mediaKey(e,s){return JSON.stringify(isVideo(e)?[s.videoQp,s.videoMaxEdge,s.videoPreset,s.videoBitrate,s.preserveMetadata,s.allowColorLoss]:exactAuto(e,s)?['auto-exact',s.preserveMetadata,s.allowColorLoss]:[s.photoFormat,s.jpegQuality,s.jpegSearch,s.jpegReencode,s.photoFidelity,s.photoMaxEdge,s.minPsnr,s.preserveMetadata,s.allowColorLoss]);}
+function mediaKey(e,s){return JSON.stringify(!e.kind?['unclassified']:isVideo(e)?[s.videoQp,s.videoMaxEdge,s.videoPreset,s.videoBitrate,s.preserveMetadata,s.allowColorLoss]:exactAuto(e,s)?['auto-exact',s.preserveMetadata,s.allowColorLoss]:[s.photoFormat,s.jpegQuality,s.jpegSearch,s.jpegReencode,s.photoFidelity,s.photoMaxEdge,s.minPsnr,s.preserveMetadata,s.allowColorLoss]);}
+const lossText=l=>l.map(x=>({audio:'no audio',animation:'no animation (first frame only)',images:'only the primary image'})[x]||x).join(', ');
 const retainedReason=info=>(info?.notes?.find(n=>n.startsWith('Original retained:'))||'Original retained: no verified size benefit.').replace(/^Original retained:\s*/,'');
 function qualityLabel(info){const a=info?.photoAudit;if(!a||a.decision!=='encoded')return info?.psnr!=null?info.psnr.toFixed(1)+' dB':null;if(a.qualityKind==='exact_coefficients')return 'Exact JPEG';if(a.qualityKind==='exact_samples')return 'Exact samples';return info.psnr!=null?info.psnr.toFixed(1)+' dB':null;}
 function valid(s){return Number.isFinite(s.videoBitrate)&&s.videoBitrate>=0&&s.videoBitrate<=1e8;}
@@ -125,10 +129,26 @@ async function request(e,conf,type,onSource){
 function restartIdle(){if(SECURE&&!channel){try{const c=openChannel();c.ready.catch(err=>{if(ready||(channel&&channel!==c)||err.message==='Cancelled')return;msg('Engine could not load: '+err.message);render();});}catch(err){engineStatus('failed','Engine unavailable');msg('Engine could not load: '+err.message);}}}
 function clearPreviewJob(){clearTimeout(previewTimer);previewTimer=null;previewEpoch++;if(previewBusy){previewBusy=false;closeChannel();} $('preview-elapsed').hidden=true;}
 function select(e){if(e===selected)return;clearPreviewJob();if(selected){selected.preview=null;selected.sourcePreview=null;selected.sourceError=null;}selected=e;previewMessage=e?.previewError||'';nativeZoom=false;$('stage').classList.remove('native');$('zoom').setAttribute('aria-pressed','false');render();schedulePreview();}
+// Ask the engine what the file is (photo, video or unsupported) from its
+// content. Name and MIME type never decide; the answer drives previews,
+// time limits and cache keys.
+const KIND_ERROR='Not a supported photo or video';
+function setKind(e,kind){
+ if(kind==='photo'||kind==='video'){e.kind=kind;return;}
+ e.kind='unsupported';e.error=String(kind).replace(/^unsupported:/,'')||KIND_ERROR+'.';e.state='Unsupported';e.autoPreviewBlocked=true;e.previewError=e.error;
+}
+async function classify(e){if(!e.kind)setKind(e,(await request(e,settings(),'kind')).kind);return e.kind;}
+async function classifySelected(e){
+ if(running||selected!==e||previewBusy||e.kind)return;
+ const epoch=++previewEpoch;previewBusy=true;previewMessage='Identifying file…';renderComparison();
+ try{await classify(e);}catch(err){if(epoch===previewEpoch&&err.message!=='Cancelled'){e.autoPreviewBlocked=true;e.previewError='Could not identify the file: '+err.message;previewMessage=e.previewError;}}
+ finally{if(epoch===previewEpoch){previewBusy=false;$('preview-elapsed').hidden=true;if(e.kind==='unsupported')msg(e.file.name+': '+e.error);render();if(selected===e&&e.kind&&e.kind!=='unsupported')schedulePreview();}}
+}
 function schedulePreview(){
  clearTimeout(previewTimer);
  if(!selected||running)return;
  const e=selected,s=settings(),key=mediaKey(e,s);
+ if(!e.kind&&!e.autoPreviewBlocked){if(!previewBusy)classifySelected(e);return;}
  if(e.autoPreviewBlocked){previewMessage=e.previewError||e.error||'Preview stopped. Press Refresh preview to retry.';renderComparison();return;}
  if(e.preview?.key===key||e.committedKey===key){if(needsRustPreview(e)&&!e.sourcePreview&&!e.sourceError&&!previewBusy)previewTimer=setTimeout(()=>sourceOnly(e),250);return;}
  if(isVideo(e)){if(previewBusy&&(e.pendingKey!==key||e.pendingBudget!==s.timeBudget))clearPreviewJob();else if(previewBusy)return;previewMessage='Video preview encodes the full clip. Press Preview when ready.';renderComparison();return;}
@@ -148,6 +168,8 @@ async function sourceOnly(e){
 function outcome(r,key){const mime=r.info.extension==='mp4'?'video/mp4':r.info.extension==='jpg'?'image/jpeg':'image/'+r.info.extension;return {key,info:r.info,originalHash:r.originalHash,hash:r.hash,output:r.info.skipped?null:new Blob([r.output],{type:mime})};}
 async function preview(e){
  if(running||selected!==e)return;
+ if(!e.kind){await classifySelected(e);if(selected!==e||!e.kind)return;}
+ if(e.kind==='unsupported'){previewMessage=e.error;renderComparison();return;}
  clearPreviewJob();const epoch=previewEpoch,conf=settings(),key=mediaKey(e,conf);
  if(!valid(conf)){previewMessage='Invalid bitrate.';renderComparison();return;}
  if(e.committedKey===key&&e.info){renderComparison();return;}
@@ -257,7 +279,7 @@ function renderComparison(){
  const e=selected;const active=!!e&&(previewBusy||e.state==='Processing');$('preview-elapsed').hidden=!active;$('welcome').hidden=!!e;$('comparison').hidden=!e;$('preview').disabled=!e||running;$('sync').hidden=!e||!isVideo(e);$('zoom').hidden=!!e&&isVideo(e);
  if(!e){$('preview').textContent='Preview';clearMedia('source-media');clearMedia('result-media');$('selected-name').textContent='Your media, in focus.';$('selected-subtitle').textContent='Compare the original with a real encoded result.';$('file-savings').textContent='—';$('file-quality').textContent='—';$('preview-note').textContent='Select a supported media file.';$('download-selected').disabled=true;return;}
  const r=currentResult(e),video=isVideo(e);
- $('selected-name').textContent=e.file.name;$('selected-name').title=e.file.name;$('selected-subtitle').textContent=formatBytes(e.file.size)+' · '+(video?'Video':'Photograph')+' · '+e.state;$('source-size').textContent=formatBytes(e.file.size);$('source-label').textContent=video?'ORIGINAL':'SOURCE · SDR';
+ $('selected-name').textContent=e.file.name;$('selected-name').title=e.file.name;$('selected-subtitle').textContent=formatBytes(e.file.size)+' · '+(video?'Video':e.kind==='photo'?'Photograph':e.kind?'Unsupported':'Identifying')+' · '+e.state;$('source-size').textContent=formatBytes(e.file.size);$('source-label').textContent=video?'ORIGINAL':'SOURCE · SDR';
  if(e.sourcePreview){showMedia('source-media',e.sourcePreview,false,'Source reference decoded by WASM (1800 px maximum)');if(slots['source-media']?.node?.naturalWidth)$('source-caption').textContent=slots['source-media'].node.naturalWidth+' × '+slots['source-media'].node.naturalHeight+' · SDR reference';}
  else if(needsRustPreview(e)&&e.sourceError){
   $('source-label').textContent='ORIGINAL · NATIVE';
@@ -265,9 +287,10 @@ function renderComparison(){
   const n=slots['source-media']?.node;
   $('source-caption').textContent=(n?.naturalWidth?n.naturalWidth+' × '+n.naturalHeight+' · ':'')+'Browser display only · not a comparison reference';
  }
+ else if(!e.kind||e.kind==='unsupported'){placeholder('source-media','kind-'+e.id,e.kind?'Not supported':'Identifying file',e.kind?e.error:'Reading the file header to tell photo from video.');$('source-caption').textContent=e.kind?'Unsupported file':'Identifying…';}
  else if(needsRustPreview(e)){placeholder('source-media','rust-'+e.id,'Color-managed source','Decoding the same source pixels used by the encoder.');$('source-caption').textContent='SDR comparison reference';}
  else{showMedia('source-media',e.file,video,'Original '+e.file.name);const n=slots['source-media']?.node;if(n?.naturalWidth)$('source-caption').textContent=n.naturalWidth+' × '+n.naturalHeight;else if(n?.videoWidth)$('source-caption').textContent=n.videoWidth+' × '+n.videoHeight+' · '+n.duration.toFixed(1)+' s';else $('source-caption').textContent='Original file';}
- const retained=!r?.output&&!!r?.info?.skipped;$('result-label').textContent=retained?'ORIGINAL RETAINED':'ENCODED';$('result-notice').hidden=!retained;$('result-notice').textContent=retained?'No new file — the original is kept unchanged. '+retainedReason(r.info):'';
+ const retained=!r?.output&&!!r?.info?.skipped;$('result-label').textContent=retained?'ORIGINAL RETAINED':'ENCODED';const losses=!retained&&r?.info?.losses?.length?r.info.losses:null;$('result-notice').hidden=!retained&&!losses;$('result-notice').textContent=retained?'No new file — the original is kept unchanged. '+retainedReason(r.info):losses?'Warning: the new file has '+lossText(losses)+'. The original keeps it; check Info before saving.':'';
  if(retained){
   // Mirror the source pane: same bounded SDR reference, native rendering only if that reference failed.
   if(!video&&e.sourcePreview)showMedia('result-media',e.sourcePreview,false,'Original retained (unchanged) · SDR reference');
@@ -326,7 +349,7 @@ function render(){
  $('start').disabled=running||(!hasWork&&!hasSave);$('start').textContent=hasWork?(entries.length>1?'Compress all →':selected?.preview?.output?(conf.autoSave?'Save result →':'Use result →'):(conf.autoSave?'Compress & save →':'Compress →')):(hasSave?'Save / download →':'All done');
  $('cancel').hidden=!running;$('clear').disabled=running;$('report').disabled=!entries.some(e=>e.config);for(const id of ['add','welcome-add','folder','destination','preset','reset',...controls])$(id).disabled=running;for(const b of document.querySelectorAll('button[data-profile]'))b.disabled=running;
 }
-let previewClicked=0;
+let previewClicked=-Infinity;
 $('preview').onclick=()=>{const now=performance.now();if(now-previewClicked<500)return;previewClicked=now;if(previewBusy){clearPreviewJob();previewMessage='Preview cancelled.';selected.autoPreviewBlocked=true;selected.previewError=previewMessage;render();restartIdle();}else if(selected){selected.autoPreviewBlocked=false;selected.previewError=null;selected.sourceError=null;selected.preview=null;if(selected.committedKey===mediaKey(selected,settings())&&selected.info){if(needsRustPreview(selected)){selected.sourcePreview=null;sourceOnly(selected);}else render();}else preview(selected);}};
 $('download-selected').onclick=()=>{if(selected?.output){downloadEntry(selected);if(!selected.mediaWritten&&!selected.dir&&!dest)selected.state='Downloaded';render();}};
 for(const b of document.querySelectorAll('button[data-view]'))b.onclick=()=>{for(const x of document.querySelectorAll('button[data-view]'))if(x.tagName==='BUTTON')x.setAttribute('aria-pressed',String(x===b));$('stage').dataset.view=b.dataset.view;};
@@ -367,13 +390,18 @@ $('start').onclick=async()=>{
  if(!pending.length){for(const e of entries.filter(needsSave)){if(cancelling)break;await save(e,true);}running=false;render();return;}
  for(const e of pending){
   if(cancelling)break;if(retainedBytes()>400*1024*1024){msg('Output memory limit reached. Save and remove completed files before resuming.');break;}
+  if(!e.kind){try{await classify(e);}catch(err){e.error='Could not identify the file: '+(err.message||err);e.state=cancelling?'Cancelled':'Error';closeChannel();render();continue;}}
+  if(e.kind==='unsupported'){render();continue;}
   const key=mediaKey(e,conf),cached=e.preview?.key===key?e.preview:null;
   e.config={...conf};e.autoPreviewBlocked=false;e.previewError=null;e.error=null;e.saveError=null;e.state='Processing';e.info=null;e.output=null;e.name=null;e.mediaWritten=false;e.sidecarWritten=false;e.committedKey=null;render();msg('Processing '+e.file.name+' locally.');
   try{let result=cached;
    if(!result){const raw=await request(e,conf,'convert',m=>{if(selected===e){if(m.output)e.sourcePreview=new Blob([m.output],{type:'image/png'});else e.sourceError=m.error;renderComparison();}});result=outcome(raw,key);}
    if(cancelling)throw Error('Cancelled');
    e.info=result.info;e.originalHash=result.originalHash;e.hash=result.hash;e.output=result.output;e.preview=null;learn(e,result.info);e.committedKey=mediaKey(e,conf);
-   if(e.info.skipped)e.state='Original retained';else{e.name=nameFor(e);e.state='Ready to save';if(e.config.autoSave&&(e.dir||dest))await save(e);else if(singleDownload){downloadEntry(e);e.state='Downloaded';}}
+   if(e.info.skipped)e.state='Original retained';else{e.name=nameFor(e);e.state='Ready to save';
+    // A result missing content of the original (audio, animation, images) is never saved automatically.
+    if(e.info.losses?.length){e.state='Review: '+lossText(e.info.losses);msg(e.file.name+': the new file has '+lossText(e.info.losses)+'. Not saved automatically; check Info, then save it yourself if acceptable.');}
+    else if(e.config.autoSave&&(e.dir||dest))await save(e);else if(singleDownload){downloadEntry(e);e.state='Downloaded';}}
   }catch(err){e.error=String(err.message||err);e.state=cancelling?'Cancelled':e.error.startsWith('Timed out')?'Timed out':'Error';e.preview=null;e.autoPreviewBlocked=true;e.previewError=e.error;if(!e.sourcePreview)e.sourceError=e.error;}
   finally{closeChannel();$('preview-elapsed').hidden=true;render();}
  }

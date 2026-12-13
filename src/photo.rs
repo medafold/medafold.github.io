@@ -8,7 +8,7 @@ fn err(e:impl std::fmt::Display)->String{e.to_string()}
 /// `None` when a container transform of unknown kind may have been applied (HEIF).
 /// `pending`: orientation still to be applied to `image` by the caller, after
 /// any resize, so that no full-resolution rotated copy is ever made.
-pub(crate) struct Source { pub image:DynamicImage, pub exif:Option<Vec<u8>>, pub icc:Option<Vec<u8>>, pub xmp:Option<Vec<u8>>, pub notes:Vec<String>, pub heic:bool, pub transform:Option<u8>, pub pending:image::metadata::Orientation }
+pub(crate) struct Source { pub image:DynamicImage, pub exif:Option<Vec<u8>>, pub icc:Option<Vec<u8>>, pub xmp:Option<Vec<u8>>, pub notes:Vec<String>, pub losses:Vec<String>, pub heic:bool, pub transform:Option<u8>, pub pending:image::metadata::Orientation }
 impl Source {
     /// Dimensions of the image once `pending` is applied.
     pub(crate) fn upright(&self)->(u32,u32){let (w,h)=self.image.dimensions();if matches!(self.pending.to_exif(),5..=8){(h,w)}else{(w,h)}}
@@ -83,25 +83,62 @@ fn png_nonstandard_color(bytes: &[u8]) -> bool {
     }
     nonstandard
 }
+/// Color metadata that is present but unreadable: an error unless color
+/// approximation is explicitly allowed, then a note.
+fn malformed_color(what:&str,e:&str,s:&Settings,notes:&mut Vec<String>)->Result<()>{
+    if !s.allow_color_loss {return Err(format!("Unreadable {what} ({e}); the color interpretation is unknown. Original retained; enable Allow color approximation only if default SDR color is acceptable."));}
+    notes.push(format!("Unreadable {what} ignored ({e}) with color approximation allowed; default SDR color is assumed."));
+    Ok(())
+}
 /// `target` is the resolved output format; `orient` normalizes EXIF orientation
 /// physically (explicit conversions) or keeps it as metadata (format-preserving Auto).
 /// `drop_aux`: the caller (Auto re-encode) has already listed multi-picture
 /// auxiliary images and gain maps (including an HDR-base one) as dropped, so
 /// they need no separate approximation permission.
-pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,drop_aux:bool)->Result<Source>{
+/// Why a pixel conversion failed. Auto keeps the original for `Unsupported`
+/// (a valid file outside what the converter can carry safely) but reports
+/// damaged data and product limits as errors.
+#[derive(Debug)]
+pub(crate) enum TransformError { Corrupt(String), Limit(String), Unsupported(String) }
+impl std::fmt::Display for TransformError {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{match self{TransformError::Corrupt(m)|TransformError::Limit(m)|TransformError::Unsupported(m)=>write!(f,"{m}")}}
+}
+impl From<String> for TransformError { fn from(m:String)->Self{TransformError::Unsupported(m)} }
+impl From<&str> for TransformError { fn from(m:&str)->Self{TransformError::Unsupported(m.into())} }
+fn image_error(e:image::ImageError)->TransformError{
+    use image::ImageError as E;
+    match e {
+        E::Decoding(_)|E::IoError(_)=>TransformError::Corrupt(e.to_string()),
+        E::Limits(_)=>TransformError::Limit(e.to_string()),
+        _=>TransformError::Unsupported(e.to_string()),
+    }
+}
+fn heif_error(e:heic_rs::Error)->TransformError{
+    use heic_rs::Error as E;
+    match e {
+        E::Unsupported(_)=>TransformError::Unsupported(e.to_string()),
+        E::PixelLimit{..}=>TransformError::Limit(e.to_string()),
+        _=>TransformError::Corrupt(e.to_string()),
+    }
+}
+pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,drop_aux:bool)->std::result::Result<Source,TransformError>{
     let is_heic=matches!(ext,"heic"|"heif"|"hif");
     if is_heic {
-        let info=heic_rs::probe(bytes).map_err(err)?;
-        if u64::from(info.width)*u64::from(info.height)>MAX_PIXELS {return Err("HEIC exceeds 48 megapixels.".into());}
-        let ctx=heic_rs::context::Context::open(bytes).map_err(err)?;
+        let info=heic_rs::probe(bytes).map_err(heif_error)?;
+        if u64::from(info.width)*u64::from(info.height)>MAX_PIXELS {return Err(TransformError::Limit("HEIC exceeds 48 megapixels.".into()));}
+        let ctx=heic_rs::context::Context::open(bytes).map_err(heif_error)?;
         let mut notes=vec!["HEIC primary image only; auxiliary depth, gain maps and motion assets are not carried.".into()];
         // A new file is written and the original is never changed, so a
         // collection (burst, bracket) converts its primary image, with a note.
         let others=ctx.images().len().saturating_sub(1);
-        if others>0 {notes.push(format!("Multi-image HEIF: only the primary image is converted; {others} other image(s) in the file are not included. The original keeps them."));}
+        let mut losses=Vec::new();
+        if others>0 {losses.push("images".to_string());notes.push(format!("Multi-image HEIF: only the primary image is converted; {others} other image(s) in the file are not included. The original keeps them."));}
         let id=info.primary_item;
-        let mut icc=match ctx.declared_icc(id) {Ok(x)=>x.map(|x|x.to_vec()),Err(e)=>{notes.push(format!("Unreadable HEIF color profile ignored ({e})."));None}};
-        let color=ctx.declared_nclx(id).unwrap_or_else(|e|{notes.push(format!("Unreadable HEIF color description ignored ({e})."));None});
+        // Absent color metadata has a defined default; malformed color
+        // metadata does not (it may hide an HDR transfer), so ignoring it
+        // needs the explicit color-approximation permission.
+        let mut icc=match ctx.declared_icc(id) {Ok(x)=>x.map(|x|x.to_vec()),Err(e)=>{malformed_color("HEIF color profile",&e.to_string(),s,&mut notes)?;None}};
+        let color=match ctx.declared_nclx(id) {Ok(c)=>c,Err(e)=>{malformed_color("HEIF color description (nclx)",&e.to_string(),s,&mut notes)?;None}};
         if let Some(c)=color {
             if matches!(c.transfer,16|18) {return Err("PQ/HLG HDR HEIC requires a real HDR tone mapper. Original retained; SDR conversion is unsupported.".into());}
             if icc.is_none() {
@@ -116,15 +153,15 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
         if s.allow_color_loss {notes.push("Color approximation is enabled; appearance may differ.".into());}
         if icc.as_deref().is_some_and(icc_hdr) {return Err("HDR ICC transfer is not supported by the SDR encoder. Original retained.".into());}
         let opts=heic_rs::DecodeOptions::default().with_layout(heic_rs::PixelLayout::Rgba8).with_max_pixels(Some(MAX_PIXELS));
-        let dec=heic_rs::decode(bytes,&opts).map_err(err)?;
+        let dec=heic_rs::decode(bytes,&opts).map_err(heif_error)?;
         let image=DynamicImage::ImageRgba8(image::RgbaImage::from_raw(dec.width,dec.height,dec.data).ok_or("Invalid HEIC pixel length")?);
         let mut exif=ctx.exif(id).unwrap_or_else(|e|{notes.push(format!("Unreadable HEIF EXIF omitted ({e})."));None}).map(|x|{let mut v=x.to_vec();if v.starts_with(b"Exif\0\0"){v.drain(..6);}v});
         if let Some(ref mut e)=exif { normalize_exif(e,true); }
         let mut xmp=ctx.xmp_item(id).and_then(|i|ctx.item_data(i).ok()).map(|x|x.into_owned());
         if xmp.as_deref().is_some_and(gain_map_metadata){xmp=None;notes.push("Gain-map XMP omitted because the referenced auxiliary image is not copied.".into());}
-        return Ok(Source{image,exif,icc,xmp,notes,heic:true,transform:None,pending:image::metadata::Orientation::NoTransforms});
+        return Ok(Source{image,exif,icc,xmp,notes,losses,heic:true,transform:None,pending:image::metadata::Orientation::NoTransforms});
     }
-    let mut reader=ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(err)?;
+    let mut reader=ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e|TransformError::Corrupt(e.to_string()))?;
     let format=reader.format().ok_or("Unrecognized image format")?;
     if !matches!(format,image::ImageFormat::Jpeg|image::ImageFormat::Png|image::ImageFormat::WebP|image::ImageFormat::Tiff|image::ImageFormat::Gif|image::ImageFormat::Bmp){return Err("Unsupported still-image format.".into());}
     let mut notes=Vec::new();
@@ -132,14 +169,15 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
     // (to a still format) converts the first frame and says so.
     use crate::photo_opt::policy::{gif_animated,png_animated,webp_animated};
     let animated=match format {image::ImageFormat::WebP=>webp_animated(bytes),image::ImageFormat::Png=>png_animated(bytes),image::ImageFormat::Gif=>gif_animated(bytes),_=>false};
-    if animated {notes.push("Animated image: only the first frame (the default still image) is converted; the animation is not carried.".into());}
+    let mut losses=Vec::new();
+    if animated {losses.push("animation".to_string());notes.push("Animated image: only the first frame (the default still image) is converted; the animation is not carried.".into());}
     let mut limits=image::Limits::default(); limits.max_image_width=Some(12000);limits.max_image_height=Some(12000);limits.max_alloc=Some(350*1024*1024);
     reader.limits(limits);
-    let mut d=reader.into_decoder().map_err(err)?;
+    let mut d=reader.into_decoder().map_err(image_error)?;
     let (w,h)=d.dimensions();
-    if u64::from(w)*u64::from(h)>MAX_PIXELS{return Err("Image exceeds 48 megapixels.".into());}
+    if u64::from(w)*u64::from(h)>MAX_PIXELS{return Err(TransformError::Limit("Image exceeds 48 megapixels.".into()));}
     // Damaged optional metadata never blocks the pixels: it is left out, with a note.
-    let mut icc=d.icc_profile().unwrap_or_else(|e|{notes.push(format!("Unreadable embedded color profile ignored ({e}); default SDR color is assumed."));None});
+    let mut icc=match d.icc_profile() {Ok(x)=>x,Err(e)=>{malformed_color("embedded color profile",&e.to_string(),s,&mut notes)?;None}};
     let mut exif=d.exif_metadata().unwrap_or_else(|e|{notes.push(format!("Unreadable EXIF omitted ({e})."));None}).map(|mut v|{if v.starts_with(b"Exif\0\0"){v.drain(..6);}v});
     let orientation=d.orientation().unwrap_or_else(|e|{notes.push(format!("Unreadable EXIF orientation ignored ({e}); stored pixel orientation is used."));image::metadata::Orientation::NoTransforms});
     let mut xmp=if format==image::ImageFormat::Jpeg {jpeg_xmp(bytes)} else {None};
@@ -158,6 +196,7 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
             // Never preserve a dangling gain-map or container directory packet.
             if xmp.is_some() {xmp=None;notes.push("JPEG XMP containing auxiliary-image references was omitted; EXIF and ICC remain eligible for preservation.".into());}
         } else if aux.multi_picture {
+            if !drop_aux {losses.push("images".to_string());}
             notes.push("Multi-picture JPEG: only the primary image is converted; auxiliary images are not copied.".into());
             if xmp.is_some() {xmp=None;notes.push("Auxiliary-image XMP omitted.".into());}
         }
@@ -184,7 +223,7 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
         if !s.allow_color_loss{return Err("PNG uses nonstandard unprofiled gamma or chromaticities. Original retained; explicit color approximation is required.".into());}
         notes.push("Nonstandard PNG gamma/chromaticities approximated as default SDR with permission.".into());
     }
-    let image=DynamicImage::from_decoder(d).map_err(err)?;
+    let image=DynamicImage::from_decoder(d).map_err(image_error)?;
     let applied=if orient {orientation.to_exif()} else {1};
     let mut pending=image::metadata::Orientation::NoTransforms;
     if orientation!=image::metadata::Orientation::NoTransforms && !orient {
@@ -200,7 +239,7 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
     if image.color().bits_per_pixel()/u16::from(image.color().channel_count())>8 && target!="png" {notes.push("High-bit-depth source quantized to 8 bits per channel for this output format; choose PNG to keep 16-bit precision, and keep the original for precision work.".into());}
     if format==image::ImageFormat::Tiff {notes.push("TIFF first image only; specialized TIFF tags are not copied.".into());}
     if icc.is_none(){notes.push("No embedded ICC profile; reference and output use the default SDR color interpretation. Untagged non-sRGB color cannot be inferred reliably.".into());}
-    Ok(Source{image,exif,icc,xmp,notes,heic:false,transform:Some(applied),pending})
+    Ok(Source{image,exif,icc,xmp,notes,losses,heic:false,transform:Some(applied),pending})
 }
 pub(crate) fn jpeg_xmp(b:&[u8])->Option<Vec<u8>>{
     const HEADER:&[u8]=b"http://ns.adobe.com/xap/1.0/\0";
@@ -297,7 +336,7 @@ fn source_reference(src: &Source) -> Result<Vec<u8>> {
 pub(crate) fn reference_preview(bytes: &[u8], ext: &str, settings: &Settings) -> Result<Vec<u8>> {
     let mut cfg=settings.clone();
     cfg.photo_format="png".into();
-    source_reference(&decode(bytes,ext,&cfg,"png",true,false)?)
+    source_reference(&decode(bytes,ext,&cfg,"png",true,false).map_err(|e|e.to_string())?)
 }
 
 /// Bounded TIFF/EXIF IFD reader for common provenance attributes.
@@ -401,23 +440,24 @@ pub(crate) struct Plan<'a> { pub target:&'a str, pub orient:bool, pub intent:&'s
 pub(crate) fn trial_summary(trials:&[crate::QualityTrial])->String{
     trials.iter().map(|t|format!("q{}{} {} B{} {}",t.quality,t.sampling.as_deref().filter(|x|*x!="grayscale").map(|x|format!(" {x}")).unwrap_or_default(),t.bytes,t.psnr.map(|p|format!(" {p:.1} dB")).unwrap_or_default(),if t.passed{"passed".to_string()}else{format!("failed ({})",t.detail)})).collect::<Vec<_>>().join("; ")
 }
-pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mut dyn FnMut(&str),reference:Option<&mut dyn FnMut(&[u8])>)->Result<Output>{
+pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mut dyn FnMut(&str),reference:Option<&mut dyn FnMut(&[u8])>)->std::result::Result<Output,TransformError>{
     use crate::photo_opt::{search, policy};
     progress("Decoding source image");
     let mut src=decode(bytes,ext,s,plan.target,plan.orient,plan.intent=="optimize_adaptive")?;
     progress("Checking source dimensions and color profile");
-    // An explicit conversion (or permitted color approximation) drops a
-    // profile that cannot describe the written pixels, with a note; Auto keeps
-    // the original instead, because the colors would be approximated.
-    let approximate=plan.intent=="explicit_transform"||s.allow_color_loss;
+    // A profile that cannot describe the written pixels is dropped only with
+    // the explicit color-approximation permission; choosing an output format
+    // is not consent to a different color interpretation. (Auto then keeps
+    // the original with the reason.)
+    let approximate=s.allow_color_loss;
     if let Some(profile)=&src.icc{
         let expected=if src.image.color().has_color(){&b"RGB "[..]}else{&b"GRAY"[..]};
         let space=String::from_utf8_lossy(profile.get(16..20).unwrap_or_default()).trim().to_string();
         if profile.get(16..20)!=Some(expected){
-            if !approximate {return Err(format!("ICC profile ({space}) does not match the decoded pixel layout; original retained."));}
+            if !approximate {return Err(format!("ICC profile ({space}) does not match the decoded pixel layout; original retained. Enable Allow color approximation to convert without it.").into());}
             src.icc=None;src.notes.push(format!("Embedded {space} color profile does not describe the decoded pixels and was not attached; colors are approximated as default SDR (sRGB)."));
         } else if plan.target=="webp"&&!src.image.color().has_color(){
-            if !approximate {return Err("Grayscale ICC cannot be attached to RGB WebP safely.".into());}
+            if !approximate {return Err("Grayscale ICC cannot be attached to RGB WebP safely. Choose JPEG or PNG, or enable Allow color approximation.".into());}
             src.icc=None;src.notes.push("Grayscale color profile cannot be attached to an RGB WebP and was not attached; gray levels are written as sRGB.".into());
         }
     }
@@ -495,14 +535,14 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
                 // the trials in the message; Auto reports a skipped result that
                 // carries the full search report, and the caller keeps the
                 // original or the exact result.
-                Err(search::SearchError{message,report:None})=>return Err(message),
+                Err(search::SearchError{message,report:None})=>return Err(message.into()),
                 Err(search::SearchError{message,report:Some(report)})=>{
-                    if plan.intent=="explicit_transform" {return Err(format!("{message} Trials: {}.",trial_summary(&report.trials)));}
+                    if plan.intent=="explicit_transform" {return Err(format!("{message} Trials: {}.",trial_summary(&report.trials)).into());}
                     audit.decision="retained_original".into();audit.reason_code="quality_guards_failed".into();audit.method="jpeg_adaptive_search".into();
                     audit.quality_kind="not_verified".into();audit.candidate_count=report.trials.len() as u32;audit.trials=report.trials.clone();
                     audit.thresholds=Some(report.thresholds);audit.policy_version=Some(report.policy_version.clone());audit.jpeg_search=Some(report.jpeg_search.clone());
                     audit.search=Some(*report);
-                    return Ok(Output{bytes:Vec::new(),info:Info{extension:fmt.into(),width:nw,height:nh,notes:vec![message],psnr:None,skipped:true,metadata:None,photo_audit:Some(audit)}});
+                    return Ok(Output{bytes:Vec::new(),info:Info{extension:fmt.into(),width:nw,height:nh,notes:vec![message],psnr:None,skipped:true,metadata:None,photo_audit:Some(audit),losses:Vec::new()}});
                 }
             };
             if !policy::icc_is_srgb(src.icc.as_deref()) {audit.limitations.push("Luminance metrics assume sRGB primaries; the embedded profile is not sRGB, so metric values are code-value safeguards, not calibrated color differences.".into());}
@@ -552,7 +592,7 @@ pub(crate) fn transform(bytes:&[u8],ext:&str,s:&Settings,plan:&Plan,progress:&mu
     let metadata=Some(photo_metadata(&src,&out,fmt,s.preserve_metadata));
     audit.accepted_bytes=Some(out.len() as u64);
     audit.metadata_status=if s.preserve_metadata {"transferred_supported_blocks".into()} else {"optional_metadata_omitted".into()};
-    Ok(Output{bytes:out,info:Info{extension:fmt.into(),width:nw,height:nh,notes:src.notes,psnr:score,skipped:false,metadata,photo_audit:Some(audit)}})
+    Ok(Output{bytes:out,info:Info{extension:fmt.into(),width:nw,height:nh,notes:src.notes,psnr:score,skipped:false,metadata,photo_audit:Some(audit),losses:src.losses}})
 }
 
 // ICC v2 matrix/TRC profile from published D50-adapted RGB primaries. Keeps
