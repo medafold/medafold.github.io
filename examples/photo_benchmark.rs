@@ -1,6 +1,6 @@
 //! Test-only photo benchmark runner (not part of the web build).
 //!
-//!   cargo run --release --example photo_benchmark -- MANIFEST.csv OUT_PREFIX [detail,balanced,small,balanced-original,balanced-pr2,small-pr2,jpg]
+//!   cargo run --release --example photo_benchmark -- MANIFEST.csv OUT_PREFIX [detail,balanced,small,balanced-original,balanced-pr2,small-pr2,jpg,jpg-balanced,jpg-small]
 //!
 //! MANIFEST.csv rows: `id,category,path` (header optional, `#` comments).
 //! Each file/profile is measured in a child process so peak RSS (VmHWM,
@@ -13,7 +13,7 @@ use image::GenericImageView;
 use medafold::{convert_native, Settings};
 use std::{env, fs, io::Write, process::Command, time::Instant};
 
-const COLUMNS: &str = "id,category,source_sha256,source_format,source_dimensions,bit_depth,source_bytes,original_or_prepared_reference,settings,intent,engine_revision,method,decision,reason_code,output_format,output_dimensions,emitted_bytes,effective_retained_bytes,savings_pct,exact_native_samples,exact_coefficients,alpha_equal,metadata_status,actual_jpeg_quality,psnr_db,ssim_mean,worst_tile_ssim,p99_rgb_error,worst_tile_rmse,max_rgb_error,edge_error,gradient_error,trial_count,elapsed_ms,elapsed_min_ms,peak_memory_bytes,independent_decode_ok,notes,platform,build_profile";
+const COLUMNS: &str = "id,category,source_sha256,source_format,source_dimensions,bit_depth,source_bytes,original_or_prepared_reference,settings,intent,engine_revision,method,decision,reason_code,output_format,output_dimensions,emitted_bytes,output_sha256,effective_retained_bytes,savings_pct,exact_native_samples,exact_coefficients,alpha_equal,metadata_status,actual_jpeg_quality,jpeg_sampling,psnr_db,ssim_mean,worst_tile_ssim,p99_rgb_error,worst_tile_rmse,max_rgb_error,edge_error,gradient_error,trial_count,elapsed_ms,elapsed_min_ms,peak_memory_bytes,independent_decode_ok,notes,platform,build_profile";
 
 fn settings(profile: &str) -> Settings {
     let d = Settings::default();
@@ -28,6 +28,10 @@ fn settings(profile: &str) -> Settings {
         "balanced-pr2" => Settings { jpeg_quality: 90, photo_max_edge: 2560, min_psnr: 35.0, ..d },
         "small-pr2" => Settings { jpeg_quality: 84, photo_max_edge: 1920, min_psnr: 30.0, ..d },
         "jpg" => Settings { photo_format: "jpg".into(), ..d },
+        // Explicit JPEG output through the Balanced / Compact guarded search at
+        // the original size (calibration images: exercises sampling choice).
+        "jpg-balanced" => Settings { photo_format: "jpg".into(), jpeg_quality: 85, min_psnr: 35.0, photo_fidelity: "balanced".into(), jpeg_search: "adaptive".into(), ..d },
+        "jpg-small" => Settings { photo_format: "jpg".into(), jpeg_quality: 75, min_psnr: 30.0, photo_fidelity: "compact".into(), jpeg_search: "adaptive".into(), ..d },
         _ => panic!("unknown profile {profile}"),
     }
 }
@@ -109,13 +113,14 @@ fn one(id: &str, category: &str, path: &str, profile: &str) {
             let effective = if info.skipped { src.len() } else { out.bytes.len() };
             for (k, v) in [("source_format", g("sourceFormat")), ("bit_depth", g("nativeBitDepth")), ("intent", g("intent")),
                 ("method", g("method")), ("decision", g("decision")), ("reason_code", g("reasonCode")), ("metadata_status", g("metadataStatus")),
-                ("actual_jpeg_quality", g("actualJpegQuality")), ("psnr_db", gm("psnr")), ("ssim_mean", gm("ssimMean")),
+                ("actual_jpeg_quality", g("actualJpegQuality")), ("jpeg_sampling", g("jpegSampling")), ("psnr_db", gm("psnr")), ("ssim_mean", gm("ssimMean")),
                 ("worst_tile_ssim", gm("worstTileSsim")), ("p99_rgb_error", gm("p99Error")), ("worst_tile_rmse", gm("worstTileRmse")),
                 ("max_rgb_error", gm("maxError")), ("edge_error", gm("edgeError")), ("gradient_error", gm("smoothRmse")),
                 ("trial_count", audit.get("trials").and_then(|t| t.as_array()).map(|t| t.len().into()).unwrap_or(0.into()))] { r.insert(k.into(), v); }
             r.insert("output_format".into(), if info.skipped { "(original retained)".into() } else { info.extension.clone().into() });
             r.insert("output_dimensions".into(), format!("{}x{}", info.width, info.height).into());
             r.insert("emitted_bytes".into(), out.bytes.len().into());
+            r.insert("output_sha256".into(), if info.skipped { serde_json::Value::Null } else { sha256(&out.bytes).into() });
             r.insert("effective_retained_bytes".into(), effective.into());
             r.insert("savings_pct".into(), ((10000.0 * (1.0 - effective as f64 / src.len() as f64)).round() / 100.0).into());
             let kind = g("qualityKind");
