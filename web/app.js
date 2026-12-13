@@ -45,7 +45,7 @@ const convertedByAuto=e=>/\.(heics?|heifs?|hif|tiff?|gif|bmp|dib)$/i.test(e.file
 const exactAuto=(e,s)=>s.photoFormat==='auto'&&!convertedByAuto(e)&&(s.photoMaxEdge===0||(e.maxDim>0&&e.maxDim<=s.photoMaxEdge))&&(!s.jpegReencode||(!!e.sourceFormat&&e.sourceFormat!=='JPEG'));
 function learn(e,info){const a=info?.photoAudit;if(a?.sourceFormat)e.sourceFormat=a.sourceFormat;if(a?.sourceWidth&&a?.sourceHeight)e.maxDim=Math.max(a.sourceWidth,a.sourceHeight);}
 function mediaKey(e,s){return JSON.stringify(!e.kind?['unclassified']:isVideo(e)?[s.videoQp,s.videoMaxEdge,s.videoPreset,s.videoBitrate,s.preserveMetadata,s.allowColorLoss]:exactAuto(e,s)?['auto-exact',s.preserveMetadata,s.allowColorLoss]:[s.photoFormat,s.jpegQuality,s.jpegSearch,s.jpegReencode,s.photoFidelity,s.photoMaxEdge,s.minPsnr,s.preserveMetadata,s.allowColorLoss]);}
-const lossText=l=>l.map(x=>({audio:'no audio',animation:'no animation (first frame only)',images:'only the primary image'})[x]||x).join(', ');
+const lossText=l=>l.map(x=>({audio:'no audio',audio_partial:'some audio tracks left out',video:'additional video tracks left out',animation:'no animation (first frame only)',images:'only the primary image'})[x]||x).join(', ');
 const retainedReason=info=>(info?.notes?.find(n=>n.startsWith('Original retained:'))||'Original retained: no verified size benefit.').replace(/^Original retained:\s*/,'');
 function qualityLabel(info){const a=info?.photoAudit;if(!a||a.decision!=='encoded')return info?.psnr!=null?info.psnr.toFixed(1)+' dB':null;if(a.qualityKind==='exact_coefficients')return 'Exact JPEG';if(a.qualityKind==='exact_samples')return 'Exact samples';return info.psnr!=null?info.psnr.toFixed(1)+' dB':null;}
 function valid(s){return Number.isFinite(s.videoBitrate)&&s.videoBitrate>=0&&s.videoBitrate<=1e8;}
@@ -254,7 +254,7 @@ async function save(e,interactive=false){
  finally{e.saving=false;render();}
 }
 function currentResult(e){const key=mediaKey(e,settings());if(e.preview?.key===key)return e.preview;if(e.committedKey===key&&e.info)return e;return null;}
-function eligible(e,s){return !e.info||e.committedKey!==mediaKey(e,s)||['Error','Cancelled','Timed out'].includes(e.state);}
+function eligible(e,s){if(e.kind==='unsupported')return false;return !e.info||e.committedKey!==mediaKey(e,s)||['Error','Cancelled','Timed out'].includes(e.state);}
 function remove(e){if(running||e.saving)return;const i=entries.indexOf(e);entries=entries.filter(x=>x!==e);if(selected===e)select(entries[Math.min(i,entries.length-1)]||null);else render();msg('File removed from workspace. Existing saved files are unchanged.');
  // Keep keyboard focus in the queue instead of dropping it on <body>.
  const next=entries[Math.min(i,entries.length-1)];(next?$('queue').querySelector('[data-file-id="'+next.id+'"]'):$('add'))?.focus();}
@@ -386,6 +386,9 @@ $('settings-toggle').onclick=()=>settingsOpen(!$('inspector').classList.contains
 $('start').onclick=async()=>{
  if(running)return;const conf=settings();if(!valid(conf)){msg('Invalid bitrate.');return;}
  clearPreviewJob();running=true;cancelling=false;render();
+ // Identify new files first, so an unsupported one is never counted as pending work.
+ for(const e of entries){if(e.kind||cancelling)continue;try{await classify(e);}catch(err){e.error='Could not identify the file: '+(err.message||err);e.state='Error';}}
+ closeChannel();render();
  const pending=entries.filter(e=>eligible(e,conf));const singleDownload=entries.length===1&&pending.length===1&&conf.autoSave&&!pending[0].dir&&!dest;
  if(!pending.length){for(const e of entries.filter(needsSave)){if(cancelling)break;await save(e,true);}running=false;render();return;}
  for(const e of pending){

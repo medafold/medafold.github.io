@@ -380,11 +380,11 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
             None=>"No video track found: the file contains no video to convert.".into(),
         });
     };
-    let mut keep=vec![true;traks.len()];let mut dropped:Vec<String>=vec![];let mut lost_audio=false;
+    let mut keep=vec![true;traks.len()];let mut dropped:Vec<String>=vec![];
     for (i,t) in traks.iter().enumerate(){
         let h=handler(t);
         if is_video(t)&&i!=main {keep[i]=false;dropped.push(format!("additional {} video track (for example depth, disparity or a second angle)",if enabled(t){"enabled"}else{"disabled"}));continue;}
-        if let Err(e)=track(t,bytes){keep[i]=false;lost_audio|=h==Some(*b"soun");dropped.push(format!("{} track ({})",handler_name(h),e.trim_end_matches('.')));}
+        if let Err(e)=track(t,bytes){keep[i]=false;dropped.push(format!("{} track ({})",handler_name(h),e.trim_end_matches('.')));}
     }
     let refs:Vec<(Option<u32>,Vec<u32>)>=traks.iter().map(|t|(track_id(t),tref_ids(t))).collect();
     for i in settle_dependencies(&mut keep,main,&refs){dropped.push(format!("{} track that belongs to a left-out track",handler_name(handler(traks[i]))));}
@@ -435,8 +435,13 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     let codecs:Vec<String>=tracks.iter().filter(|t|&t.kind==b"soun"&&t.entry.0!=b"mp4a").map(|t|String::from_utf8_lossy(t.entry.0).trim().to_string()).collect();
     if !codecs.is_empty(){notes.push(format!("Audio codec {} copied unchanged; browser playback support varies.",codecs.join(", ")));}
     if let Some(n)=color_note{notes.push(n);}
+    // Losses come from the final set of left-out tracks, after dependency resolution.
+    let removed=|h:&[u8;4]|traks.iter().zip(&keep).filter(|(t,k)|!**k&&handler(t)==Some(*h)).count();
+    let (audio_gone,audio_kept)=(removed(b"soun"),tracks.iter().filter(|t|&t.kind==b"soun").count());
     let mut losses=vec![];
-    if lost_audio&&!tracks.iter().any(|t|&t.kind==b"soun"){losses.push("audio".to_string());notes.insert(0,"WARNING: the new file has NO AUDIO. The original's audio track could not be carried; keep the original if you need the sound.".into());}
+    if audio_gone>0&&audio_kept>0{losses.push("audio_partial".to_string());}
+    if removed(b"vide")>0{losses.push("video".to_string());}
+    if audio_gone>0&&audio_kept==0{losses.push("audio".to_string());notes.insert(0,"WARNING: the new file has NO AUDIO. The original's audio track could not be carried; keep the original if you need the sound.".into());}
     if !dropped.is_empty(){notes.push(format!("Left out of the new file: {}. The original keeps them.",dropped.join("; ")));}
     if enable_main{notes.push("The converted video track was marked disabled in the original and is enabled in the new file so that players show it.".into());}
     if let Some(n)=tail_note{notes.push(n);}

@@ -215,6 +215,12 @@ with sync_playwright() as p:
     expect(kp.locator('#result-notice')).to_contain_text('no audio')
     kp.wait_for_timeout(500)
     assert len(kdownloads) == n, 'A result without the original audio must not be saved automatically'
+    # An unsupported file in the queue must not block saving a reviewed result.
+    kp.locator('#files').set_input_files({'name':'notes','mimeType':'','buffer':b'just some text, not media'})
+    with kp.expect_download(timeout=60000) as dl:
+        kp.locator('#start').click()
+    assert dl.value.suggested_filename.endswith('.mp4')
+    expect(kp.locator('#queue')).to_contain_text('Unsupported', timeout=60000)
     kinds.close()
     assert not errors, errors
     # A deliberately stalled worker must time out without relaxing CSP or

@@ -45,7 +45,8 @@ pub struct Info {
     pub psnr: Option<f64>, pub skipped: bool,
     pub metadata: Option<MetadataSummary>,
     /// Content of the original that the new file does not contain, as stable
-    /// codes (`audio`, `animation`, `images`). The UI never saves such a file
+    /// codes (`audio`: no audio left, `audio_partial`: some audio tracks left out,
+    /// `video`: additional video tracks left out, `animation`, `images`). The UI never saves such a file
     /// automatically; the user reviews it first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub losses: Vec<String>,

@@ -196,7 +196,7 @@ pub(crate) fn decode(bytes:&[u8],ext:&str,s:&Settings,target:&str,orient:bool,dr
             // Never preserve a dangling gain-map or container directory packet.
             if xmp.is_some() {xmp=None;notes.push("JPEG XMP containing auxiliary-image references was omitted; EXIF and ICC remain eligible for preservation.".into());}
         } else if aux.multi_picture {
-            if !drop_aux {losses.push("images".to_string());}
+            losses.push("images".to_string());
             notes.push("Multi-picture JPEG: only the primary image is converted; auxiliary images are not copied.".into());
             if xmp.is_some() {xmp=None;notes.push("Auxiliary-image XMP omitted.".into());}
         }

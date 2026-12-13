@@ -97,7 +97,13 @@ test "${#got[@]}" = 2 && test "${got[1]}" = 1.0 || { echo "PCM case: unexpected 
 ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=size=96x64:rate=12 -f lavfi -i testsrc=size=96x64:rate=12 "${src[@]:4}" -map 0 -map 1 -map 2 -c:v libx264 "${tags[@]}" -c:a aac -metadata:s:v:0 timecode=01:00:00:00 -metadata:s:v:1 timecode=02:00:00:00 -threads 1 "$tmp/angles.mov"
 convert_only "$tmp/angles.mov"
 grep -q "additional disabled video track" "$tmp/info.txt"
+grep -q "losses: \[ 'video' \]" "$tmp/info.txt"
 test "$(tracks "$tmp/out.mp4")" = "1:vide:3:4 3:soun:3: 4:tmcd:2: 1.0" || { echo "angles case: $(tracks "$tmp/out.mp4")" >&2; exit 1; }
+# AAC kept, PCM left out: a partial audio loss, still reported.
+ffmpeg -nostdin -y -v error "${src[@]}" -f lavfi -t 1 -i sine=frequency=880:sample_rate=48000 -map 0 -map 1 -map 2 -c:v libx264 "${tags[@]}" -c:a:0 aac -c:a:1 pcm_s16le -t 1 -threads 1 "$tmp/mixed.mov"
+convert_only "$tmp/mixed.mov"
+grep -q "losses: \[ 'audio_partial' \]" "$tmp/info.txt"
+test "$(ffprobe -v error -select_streams a -show_entries stream=codec_name -of csv=p=0 "$tmp/out.mp4")" = aac
 # Only a disabled video track: it is converted and enabled in the new file.
 ffmpeg -nostdin -y -v error "${src[@]}" -c:v libx264 "${tags[@]}" -c:a aac -threads 1 "$tmp/disabled.mp4"
 python3 - "$tmp/disabled.mp4" <<'PY'
@@ -112,4 +118,4 @@ tracks "$tmp/out.mp4" | grep -q "^1:vide:3:" || { echo "disabled case: $(tracks 
 # An MP4 without a file name extension is still recognized by content.
 cp "$tmp/disabled.mp4" "$tmp/noextension"
 node tests/video-smoke.mjs "$tmp/noextension" "$tmp/out.mp4" > /dev/null
-echo "Video verification: H.264/HEVC, iPhone HLG MOV with timecode, VFR B-frames, fast start, interleaving, audio identity, dropped PCM audio, second angle with timecode, disabled track, extension-less file passed"
+echo "Video verification: H.264/HEVC, iPhone HLG MOV with timecode, VFR B-frames, fast start, interleaving, audio identity, dropped PCM audio, partial audio loss, second angle with timecode, disabled track, extension-less file passed"
