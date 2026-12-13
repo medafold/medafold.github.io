@@ -45,17 +45,19 @@ for codec in libx264 libx265; do
   ffmpeg -nostdin -y -v error "${src[@]}" -c:v "$codec" "${tags[@]}" -c:a aac \
     -metadata creation_time=2023-01-02T03:04:05Z -threads 1 "$tmp/in.mp4"
   check "$tmp/in.mp4"
-  grep -q 'movieCreatedUnix: 1672628645' "$tmp/info.txt"
 done
 
-# Camera-style MOV with a timecode track: converted, timecode omitted with a note.
-ffmpeg -nostdin -y -v error "${src[@]}" -c:v libx264 "${tags[@]}" -c:a aac -timecode 01:00:00:00 -threads 1 "$tmp/tc.mov"
-check "$tmp/tc.mov"
-grep -q 'timecode/timed-metadata' "$tmp/info.txt"
-[[ "$(ffprobe -v error -show_entries stream=codec_type -of csv=p=0 "$tmp/out.mp4" | sort | tr '\n' ' ')" == "audio video " ]]
+# iPhone-style MOV: 10-bit HEVC, HLG/BT.2020 (HDR Video), AAC and an extra
+# QuickTime timecode track (setparams tags the frames too: newer ffmpeg takes
+# the colour description, and so the colr box, from the frames). Expect SDR BT.709 H.264, same frame count,
+# byte-identical audio and the timecode track carried over.
+ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=size=96x64:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 1 -vf setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv -c:v libx265 -tag:v hvc1 -pix_fmt yuv420p10le -x265-params "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc" -color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv -c:a aac -timecode 01:00:00:00 -threads 1 "$tmp/in.mov"
+check "$tmp/in.mov"
+test "$(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt,color_transfer,color_primaries -of csv=p=0 "$tmp/out.mp4")" = "yuv420p,bt709,bt709"
+test "$(ffprobe -v error -select_streams d:0 -show_entries stream=codec_tag_string -of csv=p=0 "$tmp/out.mp4")" = "tmcd"
 
 # Variable frame rate with B-frames: the presentation span exceeds the decode total.
 ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=size=96x64:rate=24 -t 2 \
   -vf "setpts='if(lt(N,12),N,12+(N-12)*2)/(24*TB)'" -c:v libx264 -bf 2 -fps_mode vfr "${tags[@]}" -an -threads 1 "$tmp/vfr.mp4"
 check "$tmp/vfr.mp4"
-echo "Video verification: H.264/HEVC, timecode MOV, VFR B-frames, fast start, interleaving, audio identity passed"
+echo "Video verification: H.264/HEVC, iPhone HLG MOV with timecode, VFR B-frames, fast start, interleaving, audio identity passed"

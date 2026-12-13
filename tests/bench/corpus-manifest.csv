@@ -1,0 +1,83 @@
+id,category,source_sha256,source_bytes,source_dimensions,source_format,bit_depth,license
+sk-astronaut.png,skimage-png,88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5,791555,512x512,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-brick.png,skimage-png,7966caf324f6ba843118d98f7a07746d22f6a343430add0233eca5f6eaaa8fcf,106634,512x512,PNG,,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-camera.png,skimage-png,b0793d2adda0fa6ae899c03989482bff9a42d3d5690fc7e3648f2795d730c23a,139512,512x512,PNG,,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-cell.png,skimage-png,8d23a7fb81f7cc877cd09f330357fc7f595651306e84e17252f6e0a1b3f61515,74183,550x660,PNG,,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-chelsea.png,skimage-png,596aa1e7cb875eb79f437e310381d26b338a81c2da23439704a73c4651e8c4bb,240512,451x300,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-chessboard_GRAY.png,skimage-png,3e51870774515af4d07d820bd8827364c70839bf9b573c746e485095e893df90,418,200x200,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-chessboard_RGB.png,skimage-png,1ac01eff2d4e50f4eda55a2ddecdc28a6576623a58d7a7ef84513c5cc19a0331,1127,200x200,PNG,16,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-clock_motion.png,skimage-png,f029226b28b642e80113d86622e9b215ee067a0966feaf5e60604a1e05733955,58784,400x300,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-coffee.png,skimage-png,cc02f8ca188b167c775a7101b5d767d1e71792cf762c33d6fa15a4599b5a8de7,466706,600x400,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-coins.png,skimage-png,f8d773fc9cfa6f4d8e5942dc34d0a0788fcaed2a4fefbbed0aef5398d7ef4cba,75825,384x303,PNG,,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-color.png,skimage-png,7d2df993de2b4fa2a78e04e5df8050f49a9c511aa75e59ab3bd56ac9c98aef7e,85584,371x370,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-grass.png,skimage-png,b6b6022426b38936c43a4ac09635cd78af074e90f42ffa8227ac8b7452d39f89,217893,512x512,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-gravel.png,skimage-png,c48615b451bf1e606fbd72c0aa9f8cc0f068ab7111ef7d93bb9b0f2586440c12,194247,512x512,PNG,,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-horse.png,skimage-png,c7fb60789fe394c485f842291ea3b21e50d140f39d6dcb5fb9917cc178225455,16633,400x328,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-hubble_deep_field.jpg,skimage-jpeg,3a19c5dd8a927a9334bb1229a6d63711b1c0c767fb27e2286e7c84a3e2c2f5f4,527940,1000x872,JPEG,,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-ihc.png,skimage-png,f8dd1aa387ddd1f49d8ad13b50921b237df8e9b262606d258770687b0ef93cef,477916,512x512,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-logo.png,skimage-png,f2c57fe8af089f08b5ba523d95573c26e62904ac5967f4c8851b27d033690168,179723,500x500,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-microaneurysms.png,skimage-png,a1e1be59aa447f8ce082f7fa809997ab369a2b137cb6c4202abc647c7ccf6456,4950,102x102,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-moon.png,skimage-png,78739619d11f7eb9c165bb5d2efd4772cee557812ec847532dbb1d92ef71f577,50177,512x512,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-motorcycle_left.png,skimage-png,db18e9c4157617403c3537a6ba355dfeafe9a7eabb6b9b94cb33f6525dd49179,644701,741x500,PNG,,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-motorcycle_right.png,skimage-png,5fc913ae870e42a4b662314bc904d1786bcad8e2f0b9b67dba5a229406357797,640373,741x500,PNG,,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-page.png,skimage-png,341a6f0a61557662b02734a9b6e56ec33a915b2c41886b97509dedf2a43b47a3,47679,384x191,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-phantom.png,skimage-png,552ff698167aa402cceb17981130607a228a0a0aa7c519299eaa4d5f301ba36c,3386,400x400,PNG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-retina.jpg,skimage-jpeg,38a07f36f27f095e818aea7b96d34202c05176d30253c66733f2e00379e9e0e6,269564,1411x1411,JPEG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-rocket.jpg,skimage-jpeg,c2dd0de7c538df8d111e479619b129464d0269d0ae5fd18ca91d33a7fdfea95c,112525,640x427,JPEG,8,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+sk-text.png,skimage-png,bd84aa3a6e3c9887850d45d606c96b2e59433fbef50338570b63c319e668e6d1,42704,448x172,PNG,,scikit-image 0.26 data (BSD-3 / public-domain sources per skimage/data/README)
+go-video-001.jpeg,go-testdata,cf03dbf986e29acf2f1ad7a0628667dc2c48f0b16ea14127f731819c7d2037d3,21459,150x103,JPEG,8,Go 1.25 image testdata (BSD-3)
+go-video-001.221212.jpeg,go-testdata,bec6b130800bbf68e6f9bd544001b5086edefbcceaa7d4361e8d357c5885b1cd,19263,150x103,JPEG,8,Go 1.25 image testdata (BSD-3)
+go-video-001.q50.420.jpeg,go-testdata,e4ef3702b2b18db49b25702e3f04ad4dbaa71d2a2cb1f21f3a75a195f6007c80,3407,150x103,JPEG,8,Go 1.25 image testdata (BSD-3)
+go-video-001.q50.444.jpeg,go-testdata,3d4d5cec0cc716de2481846d0881f06f16010bee523b66ee1724894693b6462b,4032,150x103,JPEG,8,Go 1.25 image testdata (BSD-3)
+go-video-001.restart2.jpeg,go-testdata,78c727cda5ac0a708dbcca3c5c59ef245f8ab812ff9ec819f15a2eb265d9ee1e,4855,150x103,JPEG,8,Go 1.25 image testdata (BSD-3)
+go-video-001.rgb.jpeg,go-testdata,6cf420c1da0cbcb9b81fd318bed089c1e4262a4092c0261aed4fdcb8b5c1dd83,6237,150x103,JPEG,8,Go 1.25 image testdata (BSD-3)
+go-video-005.gray.jpeg,go-testdata,29e745eabbc435987127ae43f2e4af059f844d017224bf54f02d750073cd912e,5618,150x103,JPEG,8,Go 1.25 image testdata (BSD-3)
+go-video-001.progressive.jpeg,go-testdata,25bf79171c63cb86856a922450750dcba3a9b93c5f512a3a9a2219af5726c6c2,20732,150x103,JPEG,,Go 1.25 image testdata (BSD-3)
+go-video-001.cmyk.jpeg,go-testdata,323ac0779011f0e5581af8622898d7300d65746061292718ccb6c00685e5e0b5,19477,150x103,JPEG,,Go 1.25 image testdata (BSD-3)
+go-video-001.png,go-testdata,e3ad8f29d2adf538bc077fcdb6528d76c36e70b238ee32b5982273eeb65ddc36,29228,150x103,PNG,8,Go 1.25 image testdata (BSD-3)
+go-video-005.gray.png,go-testdata,012957b0febfa58d128b89f934cb3d22a36feded8bf271b36db40c447ad51cd3,14974,150x103,PNG,8,Go 1.25 image testdata (BSD-3)
+go-basn0g16.png,go-testdata,f26eb27e99300829c42c0832acd26fa499e0f317cb4d6f165e6663024b16bf6c,167,32x32,PNG,16,Go 1.25 image testdata (BSD-3)
+go-basn2c16.png,go-testdata,71179d2905aadb86adc25de7f737869b52e80e154c5335f5e6b614942515b2d4,302,32x32,PNG,16,Go 1.25 image testdata (BSD-3)
+go-basn4a16.png,go-testdata,51896523625b1ffea7464e954e13cfff1c596c8e2c46925270dc408315e7fe71,2206,32x32,PNG,16,Go 1.25 image testdata (BSD-3)
+go-basn6a08.png,go-testdata,756a03364c02e3c9f85d6f4029eb3cef2488c081dc537d46e102bebcb9e02732,184,32x32,PNG,8,Go 1.25 image testdata (BSD-3)
+go-basn6a16.png,go-testdata,569040d3237a5552935a44b8bbe165cf02afe0d71caf30fba81955922ac9373f,3435,32x32,PNG,16,Go 1.25 image testdata (BSD-3)
+go-basn3p08.png,go-testdata,eca1db90338a8481e4d3f2469befa06d7564534e9323b6a8040ed0cdd281d952,1286,32x32,PNG,8,Go 1.25 image testdata (BSD-3)
+go-basn3p04-31i.png,go-testdata,172c656eb846f86beed905aca19b12777733aa5bb80f78db55ffd465ed0350d4,358,31x31,PNG,,Go 1.25 image testdata (BSD-3)
+astronaut-q60-std.jpg,jpeg-standard-tables,da69231188a03e859073dd4d74ebe179b42a96609a743a9f821a9a848accf8ca,31288,512x512,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+astronaut-q75-std.jpg,jpeg-standard-tables,613a5db3dbcdac4f00eddf344169108e2ac1979d6230777c68806a38f84ab5dc,40240,512x512,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+astronaut-q85-std.jpg,jpeg-standard-tables,5307ee70b71e2b9592dcd1a527b39c4388b70615454a600dbac8bd967df18384,53962,512x512,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+astronaut-q95-std.jpg,jpeg-standard-tables,011901a3f9084e22497e2b27642b44a39e8965c4c2febc5ddf2c3ccf298c8787,99308,512x512,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+astronaut-q85-opt.jpg,jpeg-already-optimized,5d23a5c528c48071426b9c0998291aaa59105f9e53ab9379f960e045f1ac52ac,53177,512x512,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+astronaut-q85-prog.jpg,jpeg-progressive,96f420d626797e83484e97c32ff5327ec4b42019506723ef99127db7836b1a0b,51507,512x512,JPEG,,derived by tools/gen.py (PIL) from listed skimage image
+astronaut-fast.png,png-photo-fast-deflate,32571624fd04caacbd575365394682aa8d5a63099ef6df7ceb29a3ca3625d24f,469104,512x512,PNG,8,derived by tools/gen.py (PIL) from listed skimage image
+astronaut-max.png,png-photo-max-deflate,7f5d38a7dc6bb6d0090a44e64473cf30b04116d3c3d217565dced3836b7f64f6,424976,512x512,PNG,,derived by tools/gen.py (PIL) from listed skimage image
+coffee-q60-std.jpg,jpeg-standard-tables,93ef1ff27cb84e3ae0a21be5f59c3d729c4101ecc1b78eb45358148b0f273ca8,31347,600x400,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+coffee-q75-std.jpg,jpeg-standard-tables,a7764c745ea9ad02edc14754a1538f8baa30056e802e7112c284acae8484a35b,41606,600x400,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+coffee-q85-std.jpg,jpeg-standard-tables,f9d7fec0b548a0c2e25840eabd21ae46ae4199f98cbe6f907af250bb43f82033,56809,600x400,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+coffee-q95-std.jpg,jpeg-standard-tables,80e2b46bbd310f215a6381ceac2ef7a403c23874ec48b3637cd74177e31ed4ea,104711,600x400,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+coffee-q85-opt.jpg,jpeg-already-optimized,52daa39473f2bb8817f03f5ccafa7bb874cf2b200ef74dc1cdf513fd1c06d594,56155,600x400,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+coffee-q85-prog.jpg,jpeg-progressive,443fe6e5d066d5fb075e6f9811fc45b8bbbf0d689967e26ed9a94643abbf7e6a,54534,600x400,JPEG,,derived by tools/gen.py (PIL) from listed skimage image
+coffee-fast.png,png-photo-fast-deflate,b10bf1bd9c4294c2e8645abc73606ca992b86a16213b4edc768850ae9b110906,483266,600x400,PNG,8,derived by tools/gen.py (PIL) from listed skimage image
+coffee-max.png,png-photo-max-deflate,7cc91c4805735f94919f114660fc75394fa0ca29d8ade7482c1f47b192ec7d58,441801,600x400,PNG,,derived by tools/gen.py (PIL) from listed skimage image
+chelsea-q60-std.jpg,jpeg-standard-tables,c208a34dfecb96c366444f3ce4cebebe7e675761c0491b663888fe45d3881e93,15777,451x300,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+chelsea-q75-std.jpg,jpeg-standard-tables,4f6b66beb3718c367299c77f5b771ca0c5dc02b0012b061f4857f25014b3d2a9,20685,451x300,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+chelsea-q85-std.jpg,jpeg-standard-tables,e95375848355145da6ca546de9ac64af9f2eeece928ec408b7a53c7c5251ddbe,27833,451x300,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+chelsea-q95-std.jpg,jpeg-standard-tables,e8605ae62ddd946bef56bba73435937edcab675f8ef20cdcee29fdbf2d94045f,50163,451x300,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+chelsea-q85-opt.jpg,jpeg-already-optimized,4d0169c5aee1e7aa69698d7465766522f455c85a521f484bb29876453e8b3b1a,27255,451x300,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+chelsea-q85-prog.jpg,jpeg-progressive,35316fb3d6df27aa95ccff1042e33fcea6d417978f7b8bbaa8ec1dfdf238b082,26648,451x300,JPEG,,derived by tools/gen.py (PIL) from listed skimage image
+chelsea-fast.png,png-photo-fast-deflate,d4f7acd967302a017e6480a6bd96984225bc920cd6a63e7f4a32a46f288f42bd,237940,451x300,PNG,8,derived by tools/gen.py (PIL) from listed skimage image
+chelsea-max.png,png-photo-max-deflate,0f03d60a1fa59ec45ffa578939d820a48855684d16a105ad396280edbadf0218,221537,451x300,PNG,,derived by tools/gen.py (PIL) from listed skimage image
+motorcycle_left-q60-std.jpg,jpeg-standard-tables,b7705c0d20d7ea94b19ba23a52a556c96eb4182b87f5b6c95abbfd1b4b2b1b08,54722,741x500,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+motorcycle_left-q75-std.jpg,jpeg-standard-tables,ea2cb306f7e3b6f5c1d07df07d7c61b7433ba82f5708a86a4186787f863c579e,71358,741x500,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+motorcycle_left-q85-std.jpg,jpeg-standard-tables,b1986576ff6bdf9c6fbb497785021ee4227840709bbe42d6c3981e40f6f85569,95079,741x500,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+motorcycle_left-q95-std.jpg,jpeg-standard-tables,756f5fd6423e187549704729857b05c9c22d23ecd13c0582547fe146822d73ab,169946,741x500,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+motorcycle_left-q85-opt.jpg,jpeg-already-optimized,0b878f06140ef8b35d39a6839af2f932dd21d00cdbcb66ed4c5fc3a065fe36d8,94003,741x500,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+motorcycle_left-q85-prog.jpg,jpeg-progressive,e4f2e48b531509768aa1c50d09fda9f9c17b468bec343589c2456cadb50242be,90405,741x500,JPEG,,derived by tools/gen.py (PIL) from listed skimage image
+motorcycle_left-fast.png,png-photo-fast-deflate,3796759135f5c5bf9dc6223fe45e3948cdc05403c9d8954cceb393c773877724,694603,741x500,PNG,8,derived by tools/gen.py (PIL) from listed skimage image
+motorcycle_left-max.png,png-photo-max-deflate,ce37e9997958b4663d550e30b1ce1d9a594b0feee1af4618200a8bf2da755090,637319,741x500,PNG,,derived by tools/gen.py (PIL) from listed skimage image
+stress-16mp-q92.jpg,stress-16mp,81af88533cf2bca623aa40906572f5009b045e5f143195ad8697a033df9b8a00,4758914,4096x4096,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+stress-16mp.png,stress-16mp,5782181d00cc72ea7301644276743829e184948b47f786176b0c8b7a88ec9bf7,3761158,4096x4096,PNG,,derived by tools/gen.py (PIL) from listed skimage image
+coffee-rgba.png,png-rgba,fd344088132237fd416bb07783fba40697a56e6ff0b915d91a5d6e74628b0d7e,516278,600x400,PNG,,derived by tools/gen.py (PIL) from listed skimage image
+camera-16bit.png,png-16bit-gray,157375e5507083a51c034b512734f30c6b44a419532fd98898ed4fd14200d20a,224390,512x512,PNG,16,derived by tools/gen.py (PIL) from listed skimage image
+text-q90.jpg,jpeg-text-drawing,e9ce4a9d3b8fc4593974e719b9f0b71dfab4929a3605cd7d110e7acaa764e05d,20830,448x172,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image
+chelsea-exif-orient6.jpg,jpeg-exif-orientation,e6a8104ad65fb962878395b69b5f218b3a90534a228b5af651fde5c147f18682,35100,451x300,JPEG,8,derived by tools/gen.py (PIL) from listed skimage image

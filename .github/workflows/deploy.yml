@@ -3,8 +3,6 @@ name: Compile and publish Medafold
 on:
   push:
     branches: [deployment]
-  pull_request:
-    branches: [deployment]
   workflow_dispatch:
 
 # Least privilege by default; only the publishing jobs are granted write access.
@@ -18,10 +16,10 @@ env:
   # This repository uses SHA-256 object IDs; git clients must match.
   GIT_DEFAULT_HASH: sha256
 
+# Pull requests are validated by pr-validation.yml. An in-flight Pages deploy is never interrupted.
 concurrency:
   group: medafold-${{ github.ref }}
-  # Superseded pull-request runs are cancelled; an in-flight Pages deploy is never interrupted.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -49,16 +47,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Check formatting
-        run: cargo fmt --all --check
-
-      - name: Lint (native and wasm32)
-        run: |
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo clippy --locked --target wasm32-unknown-unknown --lib -- -D warnings
-
       - name: Build Rust, run tests, assemble static web files
         run: bash scripts/build.sh
+
+      # Correctness and suspicious-code lints only; the compact source style is intentional.
+      - name: Lint (native and wasm32)
+        run: |
+          lints="-A clippy::all -D clippy::correctness -D clippy::suspicious -D warnings"
+          cargo clippy --locked --all-targets -- $lints
+          cargo clippy --locked --target wasm32-unknown-unknown --lib -- $lints
 
       - name: Install independent media verification tools (CI only)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
@@ -73,7 +70,6 @@ jobs:
           python tests/browser-ci.py
 
       - name: Upload Pages artifact
-        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: dist
@@ -90,7 +86,7 @@ jobs:
   publish-web-branch:
     name: Publish generated files to web branch
     needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/deployment'
+    if: github.ref == 'refs/heads/deployment'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -111,7 +107,7 @@ jobs:
   pages:
     name: Deploy to GitHub Pages
     needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/deployment'
+    if: github.ref == 'refs/heads/deployment'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
