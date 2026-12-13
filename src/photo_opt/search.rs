@@ -162,7 +162,10 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
         let (bytes, entropy_optimized) = if verdict.is_ok() {
             // The size that is delivered decides: optimize every passing candidate.
             progress(&format!("Optimizing Huffman coding · quality {q}"));
-            match jpeg::optimize(&bytes) { Ok(o) if o.bytes.len() < bytes.len() => (o.bytes, true), _ => (bytes, false) }
+            // Up to 24 MP the coefficient transcoder also tries progressive
+            // layouts (its coefficient copies fit the search's memory budget).
+            let smaller = if u64::from(w) * u64::from(h) <= 24_000_000 { jpeg::smallest_exact(&bytes).map(|e| e.bytes) } else { jpeg::optimize(&bytes).map(|o| o.bytes) };
+            match smaller { Ok(o) if o.len() < bytes.len() => (o, true), _ => (bytes, false) }
         } else { (bytes, false) };
         let final_bytes = bytes.len() as u64;
         trials.push(QualityTrial { quality: q, bytes: final_bytes, encoder_bytes, passed: verdict.is_ok(), psnr: metrics.psnr, ssim: metrics.ssim_mean,

@@ -157,7 +157,11 @@ fn exact_png(bytes: &[u8], progress: &mut dyn FnMut(&str)) -> std::result::Resul
         candidates: o.candidates,
         notes: vec![
             "Exact lossless PNG optimization: native samples (including alpha and palette indices) are identical to the original, verified by the in-house parser and independently by the image decoder.".into(),
-            format!("All {} non-image chunks are kept byte-for-byte in their original order; only IDAT compression changed.", o.chunk_names.iter().filter(|c| c.as_str() != "IDAT").count()),
+            if o.deinterlaced {
+                format!("Adam7 interlacing removed (rows are stored in order; samples identical). The other {} non-image chunks are kept byte-for-byte in their original order.", o.chunk_names.iter().filter(|c| c.as_str() != "IDAT" && c.as_str() != "IHDR").count())
+            } else {
+                format!("All {} non-image chunks are kept byte-for-byte in their original order; only IDAT compression changed.", o.chunk_names.iter().filter(|c| c.as_str() != "IDAT").count())
+            },
         ],
         bit_depth: Some(o.header.bit_depth),
     })
@@ -165,23 +169,17 @@ fn exact_png(bytes: &[u8], progress: &mut dyn FnMut(&str)) -> std::result::Resul
 
 fn exact_jpeg(bytes: &[u8], progress: &mut dyn FnMut(&str)) -> std::result::Result<Exact, OptError> {
     progress("Inspecting JPEG structure");
-    let p = jpeg::parse(bytes)?;
-    let kinds = jpeg::check_exact_metadata(bytes, &p)?;
-    progress("Exact optimizer pass · JPEG Huffman tables");
-    let o = jpeg::optimize(bytes)?;
+    let kinds = jpeg::check_exact_metadata(bytes)?;
+    progress("Exact optimizer pass · JPEG Huffman tables and scan layout");
+    let o = jpeg::smallest_exact(bytes)?;
     progress("Independently decoding original and optimized JPEG");
     verify::independent_equal(bytes, &o.bytes)?;
-    Ok(Exact {
-        bytes: o.bytes,
-        method: format!("jpeg_exact_huffman_optimization ({}, {} component{}{})", o.sampling, o.components, if o.components == 1 { "" } else { "s" }, if o.restart > 0 { ", restart markers" } else { "" }),
-        kind: "exact_coefficients",
-        candidates: 1,
-        notes: vec![
-            "Exact JPEG optimization: quantized DCT coefficients, quantization tables and sampling are unchanged (verified block by block); only Huffman coding changed. Decoded pixels are independently verified identical. No additional JPEG generation loss.".into(),
-            format!("Metadata segments kept byte-for-byte in order: {}.", if kinds.is_empty() { "none present".to_string() } else { kinds.join(", ") }),
-        ],
-        bit_depth: Some(8),
-    })
+    let mut notes = vec![
+        format!("Exact JPEG optimization: quantized DCT coefficients, quantization tables and sampling are unchanged (verified block by block); only the entropy coding changed ({} Huffman coding with optimal tables). Decoded pixels are independently verified identical. No additional JPEG generation loss.", o.layout),
+        format!("Metadata segments kept byte-for-byte in order: {}.", if kinds.is_empty() { "none present".to_string() } else { kinds.join(", ") }),
+    ];
+    notes.extend(o.notes);
+    Ok(Exact { bytes: o.bytes, method: o.method, kind: "exact_coefficients", candidates: 1, notes, bit_depth: Some(8) })
 }
 
 fn exact_output(bytes: &[u8], id: &Identity, intent: Intent, e: Exact) -> Output {
@@ -394,14 +392,9 @@ fn container_gate(bytes: &[u8], id: &Identity, s: &Settings) -> Result<Gate> {
     Ok(Gate::Proceed(dropped))
 }
 
-/// Report what the re-encode dropped on the delivered result.
-fn note_dropped(out: &mut Output, dropped: &[String], preserve: bool) {
-    if dropped.is_empty() { return; }
-    let why = if preserve { "Metadata preservation is on, but a re-encode cannot carry" } else { "A re-encode cannot carry" };
-    out.info.notes.push(format!("{why} the following, so it is not in the new file (the original is unchanged; keep it if you need them): {}.", dropped.join("; ")));
-    if let Some(a) = out.info.photo_audit.as_mut() {
-        for d in dropped { a.limitations.push(format!("Dropped by re-encode: {d}")); }
-    }
+/// One short line on the delivered result naming what the re-encode left out.
+fn note_dropped(out: &mut Output, dropped: &[String]) {
+    if !dropped.is_empty() { out.info.notes.push(format!("Left out of the new file: {}.", dropped.join("; "))); }
 }
 
 /// Chunk types with payload ranges, and the number of bytes after the container.
@@ -590,7 +583,7 @@ fn reencode(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
         }
         a.limitations.push("Lossy re-encode of a JPEG at its own size: decoded pixels differ from the original within the recorded guards.".into());
     }
-    note_dropped(&mut out, &dropped, s.preserve_metadata);
+    note_dropped(&mut out, &dropped);
     Ok(out)
 }
 
@@ -635,7 +628,7 @@ fn adaptive(bytes: &[u8], ext: &str, s: &Settings, id: &Identity, progress: &mut
         if let Some(q) = q { r.info.notes.push(format!("The smallest resized candidate that passed the quality guards needed JPEG quality {q}; see the trials.")); }
         return Ok(keep_attempt(r, out.info.photo_audit.take(), "not_smaller_than_source", "original", bytes.len() as u64, None));
     }
-    note_dropped(&mut out, &dropped, s.preserve_metadata);
+    note_dropped(&mut out, &dropped);
     Ok(out)
 }
 

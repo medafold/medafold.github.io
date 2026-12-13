@@ -6,6 +6,7 @@
 //! rewritten; every other segment is copied byte-for-byte in order. The
 //! quantized DCT coefficients are re-encoded unchanged with per-image optimal
 //! Huffman tables (T.81 Annex K.2), then verified block-by-block.
+pub(crate) mod coef;
 pub(crate) mod entropy;
 
 use crate::photo_opt::OptError;
@@ -281,6 +282,39 @@ fn symbols(coef: &[i16; 64], pred: i32, mut emit: impl FnMut(bool, u8, u32, u32)
 
 pub(crate) struct JpegOptimized { pub bytes: Vec<u8>, pub components: usize, pub sampling: String, pub restart: u16 }
 
+/// Smallest exact encoding of a JPEG's coefficients: the in-place baseline
+/// Huffman optimizer (keeps scan structure and restart markers) and the
+/// coefficient transcoder (any coding process; baseline or progressive output)
+/// both run, and the smaller verified result wins. Errors are reported by
+/// priority: corrupt input, then a failed verification, then no gain.
+pub(crate) struct Exact { pub bytes: Vec<u8>, pub method: String, pub layout: &'static str, pub notes: Vec<String> }
+pub(crate) fn smallest_exact(b: &[u8]) -> Result<Exact, OptError> {
+    let a = optimize(b);
+    let t = coef::optimize(b);
+    let mut c: Vec<Exact> = Vec::new();
+    if let Ok(o) = &a {
+        c.push(Exact { bytes: o.bytes.clone(), layout: "baseline", notes: vec![],
+            method: format!("jpeg_exact_huffman_optimization ({}, {} component{}{})", o.sampling, o.components, if o.components == 1 { "" } else { "s" }, if o.restart > 0 { ", restart markers" } else { "" }) });
+    }
+    if let Ok(o) = t.as_ref() {
+        let mut notes = Vec::new();
+        let from = if o.source_progressive { format!("progressive ({} scans)", o.source_scans) } else if o.source_scans > 1 { format!("multi-scan ({} scans)", o.source_scans) } else { "baseline".into() };
+        if o.layout != "baseline" || o.source_progressive { notes.push(format!("Scan layout rewritten losslessly: {from} → {}.", o.layout)); }
+        if o.dropped_restart { notes.push("Restart markers removed (they only help damaged-file recovery; decoded pixels are unchanged).".into()); }
+        c.push(Exact { bytes: o.bytes.clone(), layout: o.layout, notes,
+            method: format!("jpeg_exact_transcode ({} → {}, {}, {} component{})", from, o.layout, o.sampling, o.components, if o.components == 1 { "" } else { "s" }) });
+    }
+    if let Some(best) = c.into_iter().min_by_key(|e| e.bytes.len()) { return Ok(best); }
+    let errs = [a.err(), t.err()];
+    for want in [0, 1, 2, 3] {
+        for e in errs.iter().flatten() {
+            let rank = match e { OptError::Corrupt(_) | OptError::Limit(_) => 0, OptError::Verify(_) => 1, OptError::NoGain => 2, _ => 3 };
+            if rank == want { return Err(e.clone()); }
+        }
+    }
+    Err(OptError::NoGain)
+}
+
 /// Re-encode with optimal Huffman tables. Returns `NoGain` when the result is
 /// not strictly smaller.
 pub(crate) fn optimize(b: &[u8]) -> Result<JpegOptimized, OptError> {
@@ -367,13 +401,7 @@ pub(crate) fn optimize(b: &[u8]) -> Result<JpegOptimized, OptError> {
 pub(crate) fn verify_coefficients(a: &[u8], b: &[u8]) -> Result<(), OptError> {
     let pa = parse(a).map_err(|e| OptError::Verify(format!("original: {e}")))?;
     let pb = parse(b).map_err(|e| OptError::Verify(format!("candidate does not parse: {e}")))?;
-    // MPF entry sizes/offsets legitimately change (see `rewrite_mpf`, which
-    // verifies them separately); everything else must be byte-identical.
-    let keep = |p: &Parsed, x: &[u8]| -> Vec<Vec<u8>> { p.segments.iter().filter(|s| s.marker != 0xc4).map(|s| {
-        let mut v = x[s.start..s.end].to_vec();
-        if s.marker == 0xe2 { if let Some(m) = mpf_index(&v[4..]) { for i in 0..m.count { v[4 + m.entries + 16 * i + 4..4 + m.entries + 16 * i + 12].fill(0); } } }
-        v
-    }).collect() };
+    let keep = |p: &Parsed, x: &[u8]| -> Vec<Vec<u8>> { p.segments.iter().filter(|s| s.marker != 0xc4).map(|s| normalized_segment(&x[s.start..s.end])).collect() };
     if keep(&pa, a) != keep(&pb, b) { return Err(OptError::Verify("JPEG segments differ".into())); }
     if a[pa.sos.start..pa.sos.end] != b[pb.sos.start..pb.sos.end] || pa.comps != pb.comps || pa.restart != pb.restart {
         return Err(OptError::Verify("JPEG frame or scan header differs".into()));
@@ -392,6 +420,17 @@ pub(crate) fn verify_coefficients(a: &[u8], b: &[u8]) -> Result<(), OptError> {
             _ => return Err(OptError::Verify("quantized coefficients differ".into())),
         }
     }
+}
+
+/// A segment (marker included) for comparison: MPF entry sizes and offsets
+/// legitimately change (see `rewrite_mpf`, which verifies them separately);
+/// everything else must be byte-identical.
+pub(crate) fn normalized_segment(seg: &[u8]) -> Vec<u8> {
+    let mut v = seg.to_vec();
+    if v.get(1) == Some(&0xe2) && v.len() > 4 {
+        if let Some(m) = mpf_index(&v[4..]) { for i in 0..m.count { v[4 + m.entries + 16 * i + 4..4 + m.entries + 16 * i + 12].fill(0); } }
+    }
+    v
 }
 
 /// MP Index IFD of an APP2 `MPF\0` payload: byte order and the position (in
@@ -560,26 +599,24 @@ pub(crate) fn header_metadata(b: &[u8]) -> Option<Vec<(u8, &[u8])>> {
     None
 }
 
-/// Strict exact route: every segment must have known semantics that do not
-/// depend on scan byte offsets, and no auxiliary images may be present.
-pub(crate) fn check_exact_metadata(b: &[u8], p: &Parsed) -> Result<Vec<String>, OptError> {
+/// Labels of everything the exact route keeps byte for byte (every APPn/COM
+/// segment, in any position, and the data after EOI). Works for any coding
+/// process; `Corrupt` only for a container that does not walk to EOI.
+pub(crate) fn check_exact_metadata(b: &[u8]) -> Result<Vec<String>, OptError> {
+    let (segments, trailer) = container_check(b)?;
     let mut kinds: Vec<String> = Vec::new();
-    for s in &p.segments {
-        if !((0xe0..=0xef).contains(&s.marker) || s.marker == 0xfe) { continue; }
-        let payload = &b[s.start + 4..s.end];
-        // Segments before the scan never move relative to the scan's content,
-        // so they are kept byte for byte whatever they are. MPF offsets are
-        // rewritten by `optimize`.
-        let kind = match classify(s.marker, payload) {
+    for (marker, payload, _) in segments {
+        // APPn/COM segments carry no scan offsets, so they are kept byte for
+        // byte whatever they are. MPF offsets are rewritten by the optimizers.
+        let kind = match classify(marker, payload) {
             Ok(k) => k.to_string(),
-            Err(_) if s.marker == 0xe2 && payload.starts_with(b"MPF\0") => "MPF (offsets updated)".into(),
-            Err(_) if s.marker == 0xe2 => "ISO 21496-1 gain-map".into(),
-            Err(_) if s.marker == 0xeb => "JUMBF/content credentials (kept; a signature over the original bytes no longer matches)".into(),
-            Err(_) => format!("APP{}", s.marker.wrapping_sub(0xe0)),
+            Err(_) if marker == 0xe2 && payload.starts_with(b"MPF\0") => "MPF (offsets updated)".into(),
+            Err(_) if marker == 0xe2 => "ISO 21496-1 gain-map".into(),
+            Err(_) if marker == 0xeb => "JUMBF/content credentials (kept; a signature over the original bytes no longer matches)".into(),
+            Err(_) => format!("APP{}", marker.wrapping_sub(0xe0)),
         };
         if kinds.last() != Some(&kind) { kinds.push(kind); }
     }
-    let trailer = &b[p.trailer.0..p.trailer.1];
     if !trailer.is_empty() {
         let xmp = crate::photo::jpeg_xmp(b);
         let aux = crate::gainmap::jpeg_aux(b);
@@ -740,7 +777,7 @@ pub(crate) mod tests {
         let mut trailing = src.clone(); trailing.extend_from_slice(b"MOTION");
         let p = parse(&trailing).unwrap();
         assert_eq!(&trailing[p.trailer.0..p.trailer.1], b"MOTION");
-        assert!(check_exact_metadata(&trailing, &p).unwrap().iter().any(|k| k.contains("after EOI")));
+        assert!(check_exact_metadata(&trailing).unwrap().iter().any(|k| k.contains("after EOI")));
         // Truncated scan.
         assert!(optimize(&src[..src.len() - 40]).is_err());
         // Garbage.
@@ -749,8 +786,7 @@ pub(crate) mod tests {
         let mut app = src[..2].to_vec();
         app.extend_from_slice(&[0xff, 0xe9, 0, 6, b'a', b'b', b'c', b'd']);
         app.extend_from_slice(&src[2..]);
-        let p = parse(&app).unwrap();
-        assert_eq!(check_exact_metadata(&app, &p).unwrap(), vec!["APP9".to_string(), "JFIF".to_string()]);
+        assert_eq!(check_exact_metadata(&app).unwrap(), vec!["APP9".to_string(), "JFIF".to_string()]);
         // An MPF segment without a readable index cannot be rewritten: refused by `optimize`.
         let mut mpf = src[..2].to_vec();
         mpf.extend_from_slice(&[0xff, 0xe2, 0, 6, b'M', b'P', b'F', 0]);
@@ -800,8 +836,7 @@ pub(crate) mod tests {
         let src = encode(64, 48, 90, false);
         for t in [vec![0u8; 1000], sef_trailer()] {
             let with = [src.clone(), t.clone()].concat();
-            let p = parse(&with).unwrap();
-            assert!(check_exact_metadata(&with, &p).unwrap().last().unwrap().ends_with("after EOI"));
+            assert!(check_exact_metadata(&with).unwrap().last().unwrap().ends_with("after EOI"));
             let o = optimize(&with).unwrap().bytes;
             assert!(o.ends_with(&t) && o.len() < with.len());
             let q = parse(&o).unwrap();
@@ -836,7 +871,7 @@ pub(crate) mod tests {
         with.extend_from_slice(&[0xff, 0xfe, 0, 7, b'h', b'e', b'l', b'l', b'o']);
         with.extend_from_slice(&src[2..]);
         let p = parse(&with).unwrap();
-        assert_eq!(check_exact_metadata(&with, &p).unwrap(), ["EXIF", "COM", "JFIF"]);
+        assert_eq!(check_exact_metadata(&with).unwrap(), ["EXIF", "COM", "JFIF"]);
         let o = optimize(&with).unwrap();
         let q = parse(&o.bytes).unwrap();
         let segs = |p: &Parsed, b: &[u8]| -> Vec<Vec<u8>> { p.segments.iter().filter(|s| s.marker != 0xc4).map(|s| b[s.start..s.end].to_vec()).collect() };
