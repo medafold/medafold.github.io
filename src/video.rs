@@ -117,7 +117,8 @@ fn hvcc(b:&[u8])->Result<(u8,Vec<u8>)>{
 }
 /// Decide how decoded pictures become 8-bit BT.709-compatible planes, which
 /// colour boxes the output carries, and the note that explains it.
-fn color_plan(c:&[B],s:&Settings)->Result<(Plan,Vec<u8>,Option<String>)>{
+/// `deep`: the coded bit depth is above 8 (HEVC Main 10/12).
+fn color_plan(c:&[B],deep:bool,s:&Settings)->Result<(Plan,Vec<u8>,Option<String>)>{
     let mut cols=Vec::new();let mut nclx=None;let mut peak=0f32;let mut dolby=None;
     for &(tag,val) in c{
         match tag{
@@ -147,6 +148,9 @@ fn color_plan(c:&[B],s:&Settings)->Result<(Plan,Vec<u8>,Option<String>)>{
     let nclx=nclx.or_else(||match dolby{Some((_,4))=>Some((9,18,9,false,Vec::new())),Some((_,1|6))=>Some((9,16,9,false,Vec::new())),_=>None});
     let Some((prim,trans,matrix,full,raw))=nclx else{
         if peak>0.0&&!s.allow_color_loss{return Err("HDR metadata without a colour description; original retained for color safety.".into());}
+        // 10/12-bit video without a colour box may still be HLG or PQ (signalled
+        // only in the bitstream VUI, which is not read): do not assume SDR.
+        if deep&&!s.allow_color_loss{return Err("High-bit-depth video without a container colour description (it may be HDR); original retained for color safety. Enable Allow color approximation to treat it as SDR.".into());}
         return Ok((Plan::Requantize,cols,None));
     };
     let tag709=boxout(b"colr",&[b'n',b'c',b'l',b'x',0,1,0,1,0,1,0]);
@@ -172,7 +176,9 @@ fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>,Option<Str
     let b=t.entry.1;let w=u16at(b,24)? as u32;let h=u16at(b,26)? as u32;
     if w==0||h==0||w%2!=0||h%2!=0||w.max(h)>4096||u64::from(w)*u64::from(h)>9_000_000{return Err("Video must be even-sized and no larger than 4K.".into());}
     let c=boxes(b.get(78..).ok_or("Truncated visual sample entry")?)?;
-    let (plan,cols,color_note)=color_plan(&c,s)?;
+    // hvcC byte 17: bitDepthLumaMinus8 (ISO/IEC 14496-15 8.3.3.1.2).
+    let deep=matches!(t.entry.0,b"hvc1"|b"hev1")&&get(&c,b"hvcC").ok().and_then(|v|v.get(17)).is_some_and(|b|b&7!=0);
+    let (plan,cols,color_note)=color_plan(&c,deep,s)?;
     let (ow,oh)=dimensions(w,h,s.video_max_edge);let (ow,oh)=(ow.max(2)&!1,oh.max(2)&!1);
     let total:u64=t.dur.iter().map(|&x|u64::from(x)).sum();
     let fps=t.samples.len() as f64*t.scale as f64/total as f64;
@@ -290,4 +296,12 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     if result.len()>=bytes.len(){notes.push("Encoded output is not smaller than source; retained for review. File size does not cancel processing.".into());}
     Ok(Output{bytes:if skipped{vec![]}else{result},info:Info{extension:"mp4".into(),width:e.ow,height:e.oh,notes,psnr:None,skipped,metadata: Some(MetadataSummary { movie_created_unix, ..Default::default() }),photo_audit:None}})
 }
-#[cfg(test)]mod tests{use super::*;#[test]fn invalid_boxes(){assert!(boxes(b"\0\0\0\x40abcd").is_err());}#[test]fn roundtrip_box(){let b=boxout(b"test",b"abc");assert_eq!(boxes(&b).unwrap()[0],(&b"test"[..],&b"abc"[..]));}#[test]fn annex_split(){assert_eq!(nal_units(b"\0\0\x01\x67\x22\0\0\0\x01\x68"),vec![&b"\x67\x22"[..],&b"\x68"[..]]);}}
+#[cfg(test)]mod tests{use super::*;#[test]fn invalid_boxes(){assert!(boxes(b"\0\0\0\x40abcd").is_err());}#[test]fn roundtrip_box(){let b=boxout(b"test",b"abc");assert_eq!(boxes(&b).unwrap()[0],(&b"test"[..],&b"abc"[..]));}#[test]fn deep_video_without_colour_box_fails_closed(){
+    let s=Settings::default();
+    assert!(matches!(color_plan(&[],false,&s),Ok((Plan::Requantize,_,None))));
+    assert!(color_plan(&[],true,&s).unwrap_err().contains("may be HDR"));
+    let lossy=Settings{allow_color_loss:true,..Settings::default()};
+    assert!(matches!(color_plan(&[],true,&lossy),Ok((Plan::Requantize,_,None))));
+    let hlg=[0u8,9,0,18,0,9,0];let c=[(&b"colr"[..],&[b"nclx".as_slice(),&hlg].concat()[..])];
+    assert!(matches!(color_plan(&c,true,&s),Ok((Plan::Convert(_),_,Some(_)))));
+}#[test]fn annex_split(){assert_eq!(nal_units(b"\0\0\x01\x67\x22\0\0\0\x01\x68"),vec![&b"\x67\x22"[..],&b"\x68"[..]]);}}
