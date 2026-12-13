@@ -3,7 +3,7 @@
 const $=id=>document.getElementById(id);
 const ENGINE_BUILD='__MEDAFOLD_ENGINE_BUILD__';
 const WORKER_URL=new URL('./worker.js',import.meta.url);
-const controls=['photoFormat','jpegSearch','jpegQuality','jpegReencode','photoFidelity','photoMaxEdge','minPsnr','preserveMetadata','timeBudget','allowColorLoss','videoQp','videoMaxEdge','videoPreset','videoBitrate','sidecar','autoSave','suffix'];
+const controls=['photoFormat','jpegSearch','jpegQuality','jpegReencode','photoFidelity','photoMaxEdge','minPsnr','preserveMetadata','timeBudget','allowColorLoss','videoQp','videoMaxEdge','videoPreset','videoBitrate','autoSave','suffix'];
 // [jpegQuality, photoMaxEdge, minPsnr, videoQp, videoMaxEdge, videoPreset, photoFidelity, jpegSearch, jpegReencode]
 // Detail is lossless in Auto (its JPEG quality is a minimum for explicit JPEG).
 // Balanced/Small search for the smallest JPEG that passes their calibrated
@@ -32,9 +32,9 @@ const formatBytes=n=>n===0?'0 B':n>=1e9?(n/1e9).toFixed(2)+' GB':n>=1e6?(n/1e6).
 const msg=s=>{$('notice').textContent=s;};
 const make=(tag,cl,txt)=>{const el=document.createElement(tag);if(cl)el.className=cl;if(txt!==undefined)el.textContent=txt;return el;};
 const fileDate=f=>Number.isFinite(f.lastModified)?new Date(f.lastModified).toISOString():null;
-const needsSave=e=>!!e.output&&(!e.mediaWritten||(e.config?.sidecar&&!e.sidecarWritten))&&e.state!=='Downloaded';
+const needsSave=e=>!!e.output&&!e.mediaWritten&&e.state!=='Downloaded';
 const retainedBytes=()=>entries.reduce((n,e)=>n+(e.output?.size||0)+(e.preview?.output?.size||0)+(e.sourcePreview?.size||0),0);
-function settings(){return {photoFormat:$('photoFormat').value,jpegSearch:$('jpegSearch').value,jpegReencode:$('jpegReencode').checked,photoFidelity:$('photoFidelity').value,jpegQuality:+$('jpegQuality').value,photoMaxEdge:+$('photoMaxEdge').value,minPsnr:+$('minPsnr').value,preserveMetadata:$('preserveMetadata').checked,timeBudget:+$('timeBudget').value,allowColorLoss:$('allowColorLoss').checked,videoQp:+$('videoQp').value,videoMaxEdge:+$('videoMaxEdge').value,videoPreset:$('videoPreset').value,videoBitrate:Math.round(+$('videoBitrate').value*1e6),sidecar:$('sidecar').checked,autoSave:$('autoSave').checked,suffix:$('suffix').value};}
+function settings(){return {photoFormat:$('photoFormat').value,jpegSearch:$('jpegSearch').value,jpegReencode:$('jpegReencode').checked,photoFidelity:$('photoFidelity').value,jpegQuality:+$('jpegQuality').value,photoMaxEdge:+$('photoMaxEdge').value,minPsnr:+$('minPsnr').value,preserveMetadata:$('preserveMetadata').checked,timeBudget:+$('timeBudget').value,allowColorLoss:$('allowColorLoss').checked,videoQp:+$('videoQp').value,videoMaxEdge:+$('videoMaxEdge').value,videoPreset:$('videoPreset').value,videoBitrate:Math.round(+$('videoBitrate').value*1e6),autoSave:$('autoSave').checked,suffix:$('suffix').value};}
 // Cache keys follow the operation that will actually run. Auto at original
 // size, or with a size cap the image already fits (known after the first
 // result), is exact optimization unless a JPEG may be re-encoded at its own
@@ -53,8 +53,8 @@ function showValues(){const name=$('preset').value;for(const b of document.query
 function profile(name){const p=profiles[name];if(!p)return;['jpegQuality','photoMaxEdge','minPsnr','videoQp','videoMaxEdge','videoPreset','photoFidelity','jpegSearch'].forEach((k,i)=>$(k).value=p[i]);$('jpegReencode').checked=p[8];$('photoFormat').value='auto';$('videoBitrate').value='0';showValues();}
 $('preset').onchange=()=>{profile($('preset').value);settingsChanged();};
 for(const b of document.querySelectorAll('button[data-profile]'))b.onclick=()=>{$('preset').value=b.dataset.profile;profile(b.dataset.profile);settingsChanged();};
-controls.forEach(k=>$(k).addEventListener('input',()=>{if(!['sidecar','autoSave','suffix','timeBudget'].includes(k))$('preset').value='custom';showValues();settingsChanged();}));
-$('reset').onclick=()=>{$('preset').value='quality';profile('quality');for(const k of ['preserveMetadata','sidecar','autoSave'])$(k).checked=true;$('allowColorLoss').checked=false;$('timeBudget').value='0';$('suffix').value='_fold';settingsChanged();};
+controls.forEach(k=>$(k).addEventListener('input',()=>{if(!['autoSave','suffix','timeBudget'].includes(k))$('preset').value='custom';showValues();settingsChanged();}));
+$('reset').onclick=()=>{$('preset').value='quality';profile('quality');for(const k of ['preserveMetadata','autoSave'])$(k).checked=true;$('allowColorLoss').checked=false;$('timeBudget').value='0';$('suffix').value='_fold';settingsChanged();};
 function settingsChanged(){if(running)return;if(selected){selected.autoPreviewBlocked=false;selected.sourceError=null;selected.previewError=null;}if(selected&&selected.preview?.key!==mediaKey(selected,settings())){selected.preview=null;previewMessage='';}schedulePreview();render();}
 function engineStatus(state,label){$('engine').className='status '+state;$('engine').lastElementChild.textContent=' '+label;}
 // Bounds are wall-clock safeguards, not estimated encode duration.
@@ -218,7 +218,7 @@ $('folder').onclick=()=>pickFolder(true);$('destination').onclick=()=>pickFolder
 const utf8=new TextEncoder();
 function nameFor(e){
  const suffix=e.config.suffix.replace(/[^A-Za-z0-9_-]/g,'').slice(0,32)||'_fold';
- // Room is left for the '.json' sidecar; common filesystems allow 255 UTF-8 bytes.
+ // Common filesystems allow 255 UTF-8 bytes; stay well below that.
  const tail=suffix+'_'+crypto.randomUUID().replaceAll('-','').slice(0,16)+'.'+e.info.extension;
  const chars=[...e.file.name.replace(/\.[^.]+$/,'').replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g,'_')];
  let bytes=utf8.encode(chars.join('')+tail).length;
@@ -243,14 +243,14 @@ async function safeWrite(dir,filename,blob){
   throw e;
  }
 }
-function downloadEntry(e){if(!e.output)return;download(e.output,e.name);if(e.config.sidecar)download(jsonBlob(provenance(e)),e.name+'.json');}
+function downloadEntry(e){if(!e.output)return;download(e.output,e.name);}
 async function save(e,interactive=false){
  if(e.saving||!e.output)return;e.saving=true;e.saveError=null;render();
  try{const dir=e.dir||dest;if(!dir){downloadEntry(e);e.state='Downloaded';return;}
   if(await dir.queryPermission({mode:'readwrite'})!=='granted'&&(!interactive||await dir.requestPermission({mode:'readwrite'})!=='granted'))throw Error('Folder write permission unavailable. Use Download instead.');
   if(!e.mediaWritten){await safeWrite(dir,e.name,e.output);e.mediaWritten=true;}
-  e.state='Saved';if(e.config.sidecar&&!e.sidecarWritten){await safeWrite(dir,e.name+'.json',jsonBlob(provenance(e)));e.sidecarWritten=true;}
- }catch(err){e.saveError=String(err);e.state=e.mediaWritten?'Saved (sidecar failed)':'Ready to save';}
+  e.state='Saved';
+ }catch(err){e.saveError=String(err);e.state='Ready to save';}
  finally{e.saving=false;render();}
 }
 function currentResult(e){const key=mediaKey(e,settings());if(e.preview?.key===key)return e.preview;if(e.committedKey===key&&e.info)return e;return null;}
@@ -340,7 +340,7 @@ function renderInfo(){
  root.append(dl);if(info){root.append(make('h3','','Result'));dl=make('dl');addFact(dl,'Dimensions',info.width+' × '+info.height);addFact(dl,'Format',info.extension.toUpperCase());if(r.output)addFact(dl,'Output size',formatBytes(r.output.size));if(info.psnr!=null)addFact(dl,'RGB PSNR',info.psnr.toFixed(2)+' dB (not a visual guarantee)');root.append(dl);if(info.photoAudit)renderAudit(root,info.photoAudit,e);if(info.notes?.length){const ul=make('ul','warning');for(const n of info.notes)ul.append(make('li','',n));root.append(ul);}}
  if(e.name){root.append(make('h3','','Saved output'));dl=make('dl');addFact(dl,'Filename',e.name);addFact(dl,'Status',e.state);addFact(dl,'Original SHA-256',e.originalHash);addFact(dl,'Output SHA-256',e.hash);root.append(dl);}
  if(e.error||e.saveError)root.append(make('p','warning',e.error||e.saveError));
- root.append(make('p','description','Filesystem timestamps cannot be restored by a website, including WASM. Original modification time and hashes can be exported in the provenance JSON.'));
+ root.append(make('p','description','Filesystem timestamps cannot be restored by a website, including WASM. Original modification time and hashes can be exported with Report.'));
 }
 function render(){
  renderQueue();renderComparison();renderInfo();const total=entries.reduce((n,e)=>n+e.file.size,0),done=entries.filter(e=>e.output),inDone=done.reduce((n,e)=>n+e.file.size,0),out=done.reduce((n,e)=>n+e.output.size,0);
@@ -396,7 +396,7 @@ $('start').onclick=async()=>{
   if(!e.kind){try{await classify(e);}catch(err){e.error='Could not identify the file: '+(err.message||err);e.state=cancelling?'Cancelled':'Error';closeChannel();render();continue;}}
   if(e.kind==='unsupported'){render();continue;}
   const key=mediaKey(e,conf),cached=e.preview?.key===key?e.preview:null;
-  e.config={...conf};e.autoPreviewBlocked=false;e.previewError=null;e.error=null;e.saveError=null;e.state='Processing';e.info=null;e.output=null;e.name=null;e.mediaWritten=false;e.sidecarWritten=false;e.committedKey=null;render();msg('Processing '+e.file.name+' locally.');
+  e.config={...conf};e.autoPreviewBlocked=false;e.previewError=null;e.error=null;e.saveError=null;e.state='Processing';e.info=null;e.output=null;e.name=null;e.mediaWritten=false;e.committedKey=null;render();msg('Processing '+e.file.name+' locally.');
   try{let result=cached;
    if(!result){const raw=await request(e,conf,'convert',m=>{if(selected===e){if(m.output)e.sourcePreview=new Blob([m.output],{type:'image/png'});else e.sourceError=m.error;renderComparison();}});result=outcome(raw,key);}
    if(cancelling)throw Error('Cancelled');

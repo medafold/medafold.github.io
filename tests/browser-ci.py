@@ -29,8 +29,6 @@ with sync_playwright() as p:
         page.locator('#photoFormat').select_option('jpg')
         page.locator('#quality-tab details').nth(0).locator('summary').click()
         page.locator('#minPsnr').fill('0')
-        page.locator('#quality-tab details').nth(1).locator('summary').click()
-        page.locator('#sidecar').uncheck()
         page.locator('#files').set_input_files({'name':'fixture.png','mimeType':'image/png','buffer':png})
         ensure_preview()
         page.locator('#jpegQuality').fill('82')
@@ -124,8 +122,6 @@ with sync_playwright() as p:
     assert [ap.locator('#'+k).input_value() for k in ('jpegQuality','photoMaxEdge','minPsnr','photoFidelity','jpegSearch')] == ['94','0','38','strict','floor']
     assert not ap.locator('#jpegReencode').is_checked()
     expect(ap.locator('#jpegRole')).to_have_text('minimum')
-    ap.locator('#quality-tab details').nth(1).locator('summary').click()
-    ap.locator('#sidecar').uncheck()
     stored = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 48,48,8,2,0,0,0)) + chunk(b'IDAT', zlib.compress(pixels, 0)) + chunk(b'IEND', b'')
     ap.locator('#files').set_input_files({'name':'stored.png','mimeType':'image/png','buffer':stored})
     ap.locator('#result-media img').wait_for(timeout=60000)
