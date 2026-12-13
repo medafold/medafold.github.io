@@ -15,6 +15,13 @@
 //! * Smooth-region error: worst RGB RMSE over tiles whose reference gradient
 //!   magnitude stays below 0.02 everywhere (banding/blocking in flat areas).
 //!
+//! * Faint-detail loss (`medafold-guard-3-*`): in CIELAB L*, where a step of
+//!   a few code values near black is not compressed away as in linear light,
+//!   the fraction of the reference's fine structure (3x3 high-pass) that the
+//!   candidate loses. Only coherent detail on a quiet background counts (see
+//!   `detail_loss`); pooled over 32x32 regions, worst region overall and
+//!   worst dark region.
+//!
 //! Memory is O(width): luminance rows are computed per 8-row band.
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -38,6 +45,10 @@ pub struct Thresholds {
     pub max_tile_edge_error_p99: f64,
     pub max_smooth_rmse_p99: f64,
     pub max_smooth_blocking: f64,
+    /// Faint-detail guards: worst 32x32 region detail loss overall and in
+    /// dark regions (mean L* <= `DARK_L`). Not part of guard-1.
+    pub max_detail_loss: f64,
+    pub max_dark_detail_loss: f64,
 }
 
 /// Named guard policy. Every policy applies every guard; they differ in the
@@ -56,7 +67,7 @@ impl Fidelity {
         match s { "strict" => Some(Fidelity::Strict), "balanced" => Some(Fidelity::Balanced), "compact" => Some(Fidelity::Compact), _ => None }
     }
     pub fn policy_version(self) -> &'static str {
-        match self { Fidelity::Strict => "medafold-guard-1", Fidelity::Balanced => "medafold-guard-2-balanced", Fidelity::Compact => "medafold-guard-2-compact" }
+        match self { Fidelity::Strict => "medafold-guard-1", Fidelity::Balanced => "medafold-guard-3-balanced", Fidelity::Compact => "medafold-guard-3-compact" }
     }
     /// Lowest JPEG quality the adaptive search evaluates.
     pub fn search_floor(self) -> u8 {
@@ -85,6 +96,8 @@ pub(crate) const STRICT: Thresholds = Thresholds {
     max_smooth_rmse_p99: 4.0,
     // Not part of guard-1: strict decisions are unchanged.
     max_smooth_blocking: f64::MAX,
+    max_detail_loss: f64::MAX,
+    max_dark_detail_loss: f64::MAX,
 };
 /// Calibrated with `examples/guard_calibration.rs` on photographs, noisy
 /// camera images (pristine and after a phone JPEG), fine text, drawings,
@@ -93,7 +106,9 @@ pub(crate) const STRICT: Thresholds = Thresholds {
 /// reproduction on grainy content, so the compression policies hold SSIM to
 /// global/percentile limits with a low worst-tile floor, and protect text,
 /// lines and edges with the error, edge and percentile tile guards.
-/// Balanced lands near JPEG q85 (4:4:4) on photos, text and drawings.
+/// Balanced lands near JPEG q85 (4:4:4) on photos, text and drawings; the
+/// faint-detail limits (guard-3) raise noisy camera images, screenshots and
+/// faint drawings to q86-90.
 pub(crate) const BALANCED: Thresholds = Thresholds {
     min_ssim_mean: 0.94,
     min_tile_ssim: 0.40,
@@ -109,8 +124,11 @@ pub(crate) const BALANCED: Thresholds = Thresholds {
     max_tile_edge_error_p99: 0.20,
     max_smooth_rmse_p99: 5.0,
     max_smooth_blocking: 0.30,
+    max_detail_loss: DETAIL_LOSS_LIMIT,
+    max_dark_detail_loss: DARK_DETAIL_LOSS_LIMIT,
 };
-/// Compact lands near q70-75 on photos; text and drawings stay higher.
+/// Compact lands near q75-85 on photos (q75 before the guard-3 faint-detail
+/// limits, which it shares with Balanced); text and drawings stay higher.
 pub(crate) const COMPACT: Thresholds = Thresholds {
     min_ssim_mean: 0.90,
     min_tile_ssim: 0.30,
@@ -126,7 +144,14 @@ pub(crate) const COMPACT: Thresholds = Thresholds {
     max_tile_edge_error_p99: 0.28,
     max_smooth_rmse_p99: 6.5,
     max_smooth_blocking: 0.45,
+    max_detail_loss: DETAIL_LOSS_LIMIT,
+    max_dark_detail_loss: DARK_DETAIL_LOSS_LIMIT,
 };
+/// Faint-detail limits, shared by Balanced and Compact (guard-3). Both presets
+/// must keep the features of the engineering-detail validation; calibrated in
+/// tests/bench/README.md ("Faint-detail guard").
+pub(crate) const DETAIL_LOSS_LIMIT: f64 = 0.50;
+pub(crate) const DARK_DETAIL_LOSS_LIMIT: f64 = 0.30;
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +184,11 @@ pub struct Metrics {
     /// staircase of flat blocks raises only B; texture (large I) masks it.
     /// None with fewer than 64 smooth tiles.
     pub smooth_blocking: Option<f64>,
+    /// Worst 32x32-region faint-detail loss (0 = kept, 1 = gone; can exceed 1
+    /// when the candidate adds structure there). None without qualifying detail.
+    pub detail_loss: Option<f64>,
+    /// The same over regions whose mean reference L* is at most `DARK_L`.
+    pub dark_detail_loss: Option<f64>,
 }
 
 /// Fixed-bin histogram over [lo, hi] for tile-level percentiles: O(1) memory
@@ -259,6 +289,7 @@ pub(crate) fn evaluate(a: &Image, b: &Image) -> Result<Metrics, String> {
     if a.data.len() != need || b.data.len() != need { return Err("buffer length mismatch".into()); }
     let (w, h, c) = (a.width, a.height, a.channels);
     let lut = linear_lut();
+    let (detail_loss, dark_detail_loss) = detail_loss(a, b, &lut);
     let (la, lb) = (Luma { img: a, lut: &lut }, Luma { img: b, lut: &lut });
     let mut hist = [0u64; 256];
     let mut sq: u64 = 0;
@@ -373,11 +404,164 @@ pub(crate) fn evaluate(a: &Image, b: &Image) -> Result<Metrics, String> {
         tile_rmse_p99: h_rmse.high(0.99).min(worst_rmse),
         tile_edge_error_p99: (h_edge.n > 0).then(|| h_edge.high(0.99).min(worst_edge)),
         smooth_rmse_p99: any_smooth.then(|| h_smooth.high(0.99).min(worst_smooth)),
+        detail_loss, dark_detail_loss,
         smooth_blocking: (blk_bn >= MIN_BLOCKING_TILES * 16 * c as u64 && blk_in > 0).then(|| {
             let (bd, inner) = (blk_b as f64 / blk_bn as f64, blk_i as f64 / blk_in as f64);
             (bd - inner).max(0.0) / (1.0 + inner)
         }),
     })
+}
+
+/// High-pass threshold: a pixel is detail when |H| >= max(FLOOR, K * sigma),
+/// sigma the tile's robust high-pass noise (1.4826 * median |H|).
+const DETAIL_K: f64 = 2.0;
+/// Smallest detail amplitude, in L* (about 3 code values at mid-grey).
+const DETAIL_FLOOR: f64 = 1.25;
+/// Contrast masking: only tiles whose high-pass noise sigma is at most this
+/// (L*) take part. Detail inside texture or grain is masked by it and is left
+/// to the error and edge guards.
+const DETAIL_QUIET: f64 = 1.5;
+/// Pooling region (pixels, multiple of 8) and the detail pixels it needs.
+const DETAIL_REGION: usize = 32;
+const DETAIL_MIN_PX: u32 = 16;
+/// Regions whose mean reference L* is at most this are "dark" (about code 40).
+pub(crate) const DARK_L: f64 = 15.0;
+
+/// L* from relative luminance. The cube root comes from a table built with
+/// Newton iterations (IEEE +, *, / only) and linear interpolation, so native
+/// and wasm32 builds compute identical values.
+struct LStar { table: Vec<f64> }
+impl LStar {
+    const N: usize = 8192;
+    fn new() -> LStar {
+        let table = (0..=Self::N).map(|i| {
+            let y = i as f64 / Self::N as f64;
+            if y <= 216.0 / 24389.0 { return y * 24389.0 / 27.0; }
+            let mut x = 0.5 + 0.5 * y;
+            for _ in 0..8 { x = (2.0 * x + y / (x * x)) / 3.0; }
+            116.0 * x - 16.0
+        }).collect();
+        LStar { table }
+    }
+    #[inline]
+    fn of(&self, y: f64) -> f64 {
+        let p = y.clamp(0.0, 1.0) * Self::N as f64;
+        let i = (p as usize).min(Self::N - 1);
+        let f = p - i as f64;
+        self.table[i] + (self.table[i + 1] - self.table[i]) * f
+    }
+}
+
+/// L* rows y0-2 ..= y0+9 (clamped) for one 8-row band, from index `from`.
+fn lstar_rows(img: &Image, lin: &[f64; 256], ls: &LStar, y0: usize, out: &mut [Vec<f64>], from: usize) {
+    let (w, h, c) = (img.width, img.height, img.channels);
+    for (k, row) in out.iter_mut().enumerate().skip(from) {
+        let y = (y0 as isize - 2 + k as isize).clamp(0, h as isize - 1) as usize;
+        let src = &img.data[y * w * c..(y + 1) * w * c];
+        for x in 0..w {
+            let yl = if c == 1 { lin[usize::from(src[x])] } else {
+                let p = &src[x * c..x * c + 3];
+                0.2126 * lin[usize::from(p[0])] + 0.7152 * lin[usize::from(p[1])] + 0.0722 * lin[usize::from(p[2])]
+            };
+            row[x] = ls.of(yl);
+        }
+    }
+}
+
+/// 3x3 high-pass (value minus the mean of its clamped 3x3 neighbourhood) of
+/// rows y0-1 ..= y0+8 from the L* rows y0-2 ..= y0+9, from index `from`.
+fn highpass(l: &[Vec<f64>], w: usize, out: &mut [Vec<f64>], from: usize) {
+    for (k, row) in out.iter_mut().enumerate().skip(from) {
+        let (r0, r1, r2) = (&l[k], &l[k + 1], &l[k + 2]);
+        for x in 0..w {
+            let (xm, xp) = (x.saturating_sub(1), (x + 1).min(w - 1));
+            let s = r0[xm] + r0[x] + r0[xp] + r1[xm] + r1[x] + r1[xp] + r2[xm] + r2[x] + r2[xp];
+            row[x] = r1[x] - s / 9.0;
+        }
+    }
+}
+
+/// Faint-detail loss: (worst region, worst dark region).
+///
+/// Detail pixels are reference high-pass pixels above the tile's noise
+/// threshold, in tiles with a quiet background, with at least two same-sign
+/// neighbours above the same threshold (lines, strokes, small blobs; isolated
+/// noise rarely qualifies). Per 32x32 region with at least 16 detail pixels,
+/// loss = sum (Ha - Hb)^2 / sum Ha^2 over them: 0 when the candidate keeps
+/// the detail, 1 when it flattens it.
+fn detail_loss(a: &Image, b: &Image, lin: &[f64; 256]) -> (Option<f64>, Option<f64>) {
+    let (w, h) = (a.width, a.height);
+    let ls = LStar::new();
+    let mut la = vec![vec![0.0; w]; 12];
+    let mut lb = vec![vec![0.0; w]; 12];
+    let mut ha = vec![vec![0.0; w]; 10];
+    let mut hb = vec![vec![0.0; w]; 10];
+    let nreg = w.div_ceil(DETAIL_REGION);
+    // Per region column: sum Ha^2, sum (Ha-Hb)^2, detail pixels, sum L*, pixels.
+    let mut acc = vec![(0.0f64, 0.0f64, 0u32, 0.0f64, 0u32); nreg];
+    let (mut worst, mut worst_dark): (Option<f64>, Option<f64>) = (None, None);
+    let mut tile = [0.0f64; 64];
+    for y0 in (0..h).step_by(8) {
+        // Rolling buffers: after the first band, the previous band's last
+        // rows are this band's first ones (clamping included), so only the 8
+        // new rows are computed.
+        let from = if y0 == 0 { 0 } else {
+            for v in [&mut la, &mut lb, &mut ha, &mut hb] { v.rotate_left(8); }
+            usize::MAX
+        };
+        lstar_rows(a, lin, &ls, y0, &mut la, from.min(4));
+        lstar_rows(b, lin, &ls, y0, &mut lb, from.min(4));
+        highpass(&la, w, &mut ha, from.min(2));
+        highpass(&lb, w, &mut hb, from.min(2));
+        let th = 8.min(h - y0);
+        // ha[k] is row y0 - 1 + k.
+        for x0 in (0..w).step_by(8) {
+            let tw = 8.min(w - x0);
+            let r = &mut acc[x0 / DETAIL_REGION];
+            r.3 += la[2..2 + th].iter().map(|row| row[x0..x0 + tw].iter().sum::<f64>()).sum::<f64>();
+            r.4 += (tw * th) as u32;
+            if tw * th < 16 { continue; }
+            let mut n = 0;
+            for row in &ha[1..=th] { for v in &row[x0..x0 + tw] { tile[n] = v.abs(); n += 1; } }
+            let mid = n / 2;
+            let (_, med, _) = tile[..n].select_nth_unstable_by(mid, f64::total_cmp);
+            let sigma = 1.4826 * *med;
+            if sigma > DETAIL_QUIET { continue; }
+            let thr = DETAIL_FLOOR.max(DETAIL_K * sigma);
+            for k in 1..=th {
+                let y = y0 + k - 1;
+                for x in x0..x0 + tw {
+                    let v = ha[k][x];
+                    if v.abs() < thr { continue; }
+                    let mut same = 0;
+                    for dy in -1isize..=1 {
+                        let yy = y as isize + dy;
+                        if yy < 0 || yy >= h as isize { continue; }
+                        for dx in -1isize..=1 {
+                            let xx = x as isize + dx;
+                            if (dx == 0 && dy == 0) || xx < 0 || xx >= w as isize { continue; }
+                            let u = ha[(k as isize + dy) as usize][xx as usize];
+                            if u.abs() >= thr && (u > 0.0) == (v > 0.0) { same += 1; }
+                        }
+                    }
+                    if same < 2 { continue; }
+                    let d = v - hb[k][x];
+                    r.0 += v * v; r.1 += d * d; r.2 += 1;
+                }
+            }
+        }
+        if (y0 + 8) % DETAIL_REGION == 0 || y0 + 8 >= h {
+            for r in acc.iter_mut() {
+                if r.2 >= DETAIL_MIN_PX && r.0 > 0.0 {
+                    let loss = r.1 / r.0;
+                    worst = Some(worst.map_or(loss, |v: f64| v.max(loss)));
+                    if r.3 / f64::from(r.4) <= DARK_L { worst_dark = Some(worst_dark.map_or(loss, |v: f64| v.max(loss))); }
+                }
+                *r = (0.0, 0.0, 0, 0.0, 0);
+            }
+        }
+    }
+    (worst, worst_dark)
 }
 
 /// Every active guard must pass. Returns the first failing guard.
@@ -398,6 +582,8 @@ pub(crate) fn check(m: &Metrics, t: &Thresholds) -> Result<(), String> {
     if let Some(e) = m.tile_edge_error_p99 { if e > t.max_tile_edge_error_p99 { return Err(format!("99th-percentile tile edge error {e:.3} above {:.2}", t.max_tile_edge_error_p99)); } }
     if let Some(e) = m.smooth_rmse_p99 { if e > t.max_smooth_rmse_p99 { return Err(format!("99th-percentile smooth-region RMSE {e:.2} above {:.1}", t.max_smooth_rmse_p99)); } }
     if let Some(e) = m.smooth_blocking { if e > t.max_smooth_blocking { return Err(format!("smooth-region blocking {e:.3} above {:.2}", t.max_smooth_blocking)); } }
+    if let Some(e) = m.detail_loss { if e > t.max_detail_loss { return Err(format!("faint-detail loss {e:.3} above {:.2}", t.max_detail_loss)); } }
+    if let Some(e) = m.dark_detail_loss { if e > t.max_dark_detail_loss { return Err(format!("dark-region faint-detail loss {e:.3} above {:.2}", t.max_dark_detail_loss)); } }
     Ok(())
 }
 
@@ -493,6 +679,8 @@ mod tests {
         assert!(l.max_p99_error >= t.max_p99_error && l.max_abs_error >= t.max_abs_error && l.max_tile_rmse >= t.max_tile_rmse && l.max_tile_rmse_p99 >= t.max_tile_rmse_p99);
         assert!(l.max_edge_error >= t.max_edge_error && l.max_tile_edge_error >= t.max_tile_edge_error && l.max_tile_edge_error_p99 >= t.max_tile_edge_error_p99);
         assert!(l.max_smooth_rmse >= t.max_smooth_rmse && l.max_smooth_rmse_p99 >= t.max_smooth_rmse_p99 && l.max_smooth_blocking >= t.max_smooth_blocking);
+        assert!(l.max_detail_loss >= t.max_detail_loss && l.max_dark_detail_loss >= t.max_dark_detail_loss);
+        const { assert!(STRICT.max_detail_loss == f64::MAX && STRICT.max_dark_detail_loss == f64::MAX, "guard-1 is unchanged") };
         // Balanced vs strict is not a total order by design: SSIM and the
         // worst-tile limits are looser (damage floors), while the aggregate
         // edge, 99th-percentile tile RMSE and blocking limits are tighter.
@@ -511,7 +699,70 @@ mod tests {
         assert!(m.smooth_rmse_p99.zip(m.smooth_rmse).is_none_or(|(p, w)| p <= w));
         assert!(m.tile_edge_error_p99.zip(m.worst_tile_edge_error).is_none_or(|(p, w)| p <= w));
         assert_eq!(Fidelity::parse("strict").unwrap().policy_version(), "medafold-guard-1");
+        assert_eq!(Fidelity::parse("balanced").unwrap().policy_version(), "medafold-guard-3-balanced");
         assert!(Fidelity::parse("lossless").is_none());
+    }
+
+    /// Deterministic noise in [-amp, amp].
+    fn noise(i: usize, seed: u64, amp: f64) -> f64 {
+        let mut z = (i as u64).wrapping_add(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z ^= z >> 29; z = z.wrapping_mul(0xBF58_476D_1CE4_E5B9); z ^= z >> 32;
+        (z % 10_001) as f64 / 10_000.0 * 2.0 * amp - amp
+    }
+    /// Quiet background at `level` with mild noise, optionally a 1 px line `delta` above it.
+    fn faint(w: usize, h: usize, level: f64, delta: f64, line: bool) -> Vec<u8> {
+        (0..w * h).flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let on = line && (y as f64 - (40.0 + x as f64 * 0.37)).abs() < 0.5;
+            let v = (level + noise(i, 7, 1.2) + if on { delta } else { 0.0 }).round().clamp(0.0, 255.0) as u8;
+            [v, v, v]
+        }).collect()
+    }
+    #[test]
+    fn faint_lines_on_quiet_and_dark_backgrounds_must_survive() {
+        let (w, h) = (192, 128);
+        for (level, dark) in [(150.0, false), (22.0, true)] {
+            let a = faint(w, h, level, if dark { 6.0 } else { 10.0 }, true);
+            // The candidate keeps the background exactly but loses the line.
+            let b = faint(w, h, level, 0.0, true);
+            let m = evaluate(&img(w, h, 3, &a), &img(w, h, 3, &b)).unwrap();
+            let loss = m.detail_loss.expect("the line is coherent detail");
+            assert!(loss > 0.9, "{m:?}");
+            assert_eq!(m.dark_detail_loss.is_some(), dark, "{m:?}");
+            assert!(m.psnr.unwrap() > 40.0, "{m:?}");
+            // Near black, linear-light SSIM and the error guards see nothing:
+            // guard-1 is unchanged and accepts it.
+            if dark { assert!(check(&m, &STRICT).is_ok(), "{m:?}"); }
+            for f in [Fidelity::Balanced, Fidelity::Compact] {
+                assert!(check(&m, &f.thresholds(0.0)).unwrap_err().contains("faint-detail"), "{f:?}: {m:?}");
+            }
+            // Keeping the line passes the detail guards.
+            let m = evaluate(&img(w, h, 3, &a), &img(w, h, 3, &a)).unwrap();
+            assert!(check(&m, &COMPACT).is_ok());
+        }
+    }
+    #[test]
+    fn removing_uncorrelated_grain_is_not_detail_loss() {
+        let (w, h) = (192, 128);
+        let a = faint(w, h, 120.0, 0.0, false);
+        let b: Vec<u8> = vec![120; w * h * 3];
+        let m = evaluate(&img(w, h, 3, &a), &img(w, h, 3, &b)).unwrap();
+        assert!(m.detail_loss.is_none_or(|l| l <= DETAIL_LOSS_LIMIT), "{m:?}");
+        // Strong texture masks: tiles above the quiet limit do not take part.
+        let t: Vec<u8> = (0..w * h).flat_map(|i| { let v = (128.0 + noise(i, 3, 40.0)) as u8; [v, v, v] }).collect();
+        let m = evaluate(&img(w, h, 3, &t), &img(w, h, 3, &vec![128; w * h * 3])).unwrap();
+        assert!(m.detail_loss.is_none(), "{m:?}");
+    }
+    #[test]
+    fn lstar_table_matches_the_closed_form() {
+        let ls = LStar::new();
+        for i in 0..=1000 {
+            let y = i as f64 / 1000.0;
+            let exact = if y > 216.0 / 24389.0 { 116.0 * y.cbrt() - 16.0 } else { y * 24389.0 / 27.0 };
+            assert!((ls.of(y) - exact).abs() < 1e-3, "{y}: {} vs {exact}", ls.of(y));
+        }
+        assert_eq!(ls.of(0.0), 0.0);
+        assert!((ls.of(1.0) - 100.0).abs() < 1e-12);
     }
     #[test]
     fn small_noise_passes_and_degenerate_inputs_are_safe() {

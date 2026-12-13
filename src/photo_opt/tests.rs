@@ -678,7 +678,7 @@ fn compact() -> Settings { Settings { jpeg_quality: 75, photo_max_edge: 1920, mi
 fn guarded_reencode_compresses_a_jpeg_that_needs_no_resize() {
     let j = jpeg(320, 200, 97);
     let exact_len = convert_native(&j, "a.jpg", &auto()).unwrap().bytes.len();
-    for (s, version) in [(balanced(), "medafold-guard-2-balanced"), (compact(), "medafold-guard-2-compact")] {
+    for (s, version) in [(balanced(), "medafold-guard-3-balanced"), (compact(), "medafold-guard-3-compact")] {
         let o = convert_native(&j, "a.jpg", &s).unwrap();
         let a = audit(&o);
         assert!(!o.info.skipped, "{:?}", o.info.notes);
@@ -786,7 +786,7 @@ fn failed_searches_keep_the_full_report() {
     // larger than the exact result.
     assert_eq!((r.outcome.as_str(), r.baseline.as_deref(), r.baseline_bytes), ("below_minimum_gain", Some("exact result"), Some(o.bytes.len() as u64)));
     assert!(r.best_bytes.unwrap() > o.bytes.len() as u64 && r.best_metrics.as_ref().unwrap().psnr.unwrap() >= 60.0, "{r:?}");
-    assert_eq!((r.policy_version.as_str(), r.requested_min_psnr, r.quality_floor), ("medafold-guard-2-balanced", 60.0, 60));
+    assert_eq!((r.policy_version.as_str(), r.requested_min_psnr, r.quality_floor), ("medafold-guard-3-balanced", 60.0, 60));
     assert_eq!(r.required_saving_pct, Some(5.0));
     assert!(r.trials.iter().all(|t| t.ssim > 0.0 && t.ssim <= 1.0), "{:?}", r.trials);
     // Explicit conversions report failure as an error that lists the trials.
@@ -822,5 +822,5 @@ fn adaptive_starting_estimates_below_the_policy_floor_start_at_the_floor() {
     assert_eq!((r.selected_quality, r.start_quality, r.quality_floor), (10, 40, 40));
     assert!(r.trials.iter().all(|t| t.quality >= 40), "{:?}", r.trials);
     assert_eq!(r.trials[0].quality, 40);
-    assert!(o.info.notes.iter().any(|n| n.contains("below the medafold-guard-2-compact search floor")) || audit(&o).reason_code != "guarded_reencode_smaller", "{:?}", o.info.notes);
+    assert!(o.info.notes.iter().any(|n| n.contains("below the medafold-guard-3-compact search floor")) || audit(&o).reason_code != "guarded_reencode_smaller", "{:?}", o.info.notes);
 }
