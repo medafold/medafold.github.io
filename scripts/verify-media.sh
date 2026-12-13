@@ -16,9 +16,10 @@ for codec in libx264 libx265; do
   rm "$tmp/in.mp4" "$tmp/out.mp4" "$tmp/in.aac" "$tmp/out.aac"
 done
 # iPhone-style MOV: 10-bit HEVC, HLG/BT.2020 (HDR Video), AAC and an extra
-# QuickTime timecode track. Expect SDR BT.709 H.264, same frame count,
+# QuickTime timecode track (setparams tags the frames too: newer ffmpeg takes
+# the colour description, and so the colr box, from the frames). Expect SDR BT.709 H.264, same frame count,
 # byte-identical audio and the timecode track carried over.
-ffmpeg -v error -f lavfi -i testsrc2=size=96x64:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 1 -c:v libx265 -tag:v hvc1 -pix_fmt yuv420p10le -x265-params "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc" -color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv -c:a aac -timecode 01:00:00:00 -threads 1 "$tmp/in.mov"
+ffmpeg -v error -f lavfi -i testsrc2=size=96x64:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 1 -vf setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv -c:v libx265 -tag:v hvc1 -pix_fmt yuv420p10le -x265-params "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc" -color_primaries bt2020 -color_trc arib-std-b67 -colorspace bt2020nc -color_range tv -c:a aac -timecode 01:00:00:00 -threads 1 "$tmp/in.mov"
 node tests/video-smoke.mjs "$tmp/in.mov" "$tmp/out.mp4"
 ffmpeg -v error -i "$tmp/out.mp4" -f null -
 for f in in.mov out.mp4; do
