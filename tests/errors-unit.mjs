@@ -18,16 +18,26 @@ const divideByZero=trap([0x41,1,0x41,0,0x6d,0x1a]);
 assert.ok(unreachable instanceof WebAssembly.RuntimeError&&divideByZero instanceof WebAssembly.RuntimeError);
 
 // worker.js: explain()
-const w=vm.createContext({WebAssembly,RangeError,String,Math});
+let failedBytes=0;
+const w=vm.createContext({WebAssembly,RangeError,String,Math,Number,engine:{failed_allocation_bytes:()=>failedBytes}});
 vm.runInContext('let wasm={memory:{buffer:{byteLength:900*1048576}}};'+slice('worker.js','// Failures arrive','self.onmessage=')+';globalThis.t={explain,setPanic:m=>{panicMessage=m;}};',w);
 const {explain,setPanic}=w.t;
+// A bare `unreachable` trap (as from these test modules) is not claimed to be memory exhaustion.
 let m=explain(unreachable,'Encoding video');
-assert.match(m,/ran out of memory while encoding video at 900 MiB/);assert.ok(m.includes(unreachable.message),'original trap text kept');
+assert.match(m,/^The engine stopped unexpectedly while encoding video/);assert.match(m,/possibly a memory limit/);
+assert.doesNotMatch(m,/ran out of memory/);assert.ok(m.includes(unreachable.message),'original trap text kept');
+// Confirmed: the engine's allocator recorded a failed allocation.
+failedBytes=64*1048576;
+m=explain(unreachable,'Encoding video');
+assert.match(m,/^The engine ran out of memory while encoding video: 64 MiB more could not be allocated with 900 MiB of engine memory in use/);
+assert.ok(m.includes(unreachable.message));
+failedBytes=0;
 m=explain(divideByZero,'Encoding video');
 assert.match(m,/^Engine fault while encoding video/);assert.doesNotMatch(m,/memory/i);assert.ok(m.includes(divideByZero.message));
+failedBytes=64*1048576;assert.match(explain(divideByZero,'Encoding video'),/^Engine fault/,'only an abort can follow a failed allocation');failedBytes=0;
 setPanic('panicked at src/video.rs:1:2:\nindex out of bounds');
 m=explain(unreachable,'Encoding video');
-assert.match(m,/^Engine error while encoding video: panicked at src\/video.rs/);assert.doesNotMatch(m,/out of memory/);
+assert.match(m,/^Engine error while encoding video: panicked at src\/video.rs/);assert.doesNotMatch(m,/memory/);
 setPanic(null);
 assert.match(explain(new RangeError('Array buffer allocation failed'),'Reading source file'),/browser ran out of memory while reading source file/);
 const unreadable=Object.assign(Error('The I/O read operation failed.'),{name:'NotReadableError'});

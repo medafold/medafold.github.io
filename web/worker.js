@@ -14,20 +14,28 @@ ready.then(revision=>postMessage({type:'ready',revision})).catch(e=>postMessage(
 const sha256=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('');
 // Failures arrive as different kinds of error; each keeps its original text.
 // - A Rust panic: the panic hook reported its message just before the trap.
-// - An `unreachable` trap without a panic message: Rust aborts that way when
-//   an allocation fails (WASM memory could not grow), i.e. out of memory.
+// - A failed allocation: the engine's allocator recorded its size (WASM
+//   memory could not grow) and no allocation succeeded since, so out of
+//   memory is confirmed (read after the trap from the still-readable instance).
+// - An `unreachable` trap with neither report: possibly memory, possibly a
+//   fault; other traps (division by zero, bad access) are engine faults.
 // - A JS allocation failure (RangeError) while reading or hashing the file.
-// - Any other WASM trap: an engine fault, not attributed to memory.
 let panicMessage=null;
 globalThis.medafoldReportPanic=message=>{panicMessage=String(message);};
-const memoryMiB=()=>{const n=wasm?.memory?.buffer?.byteLength;return n?' at '+Math.round(n/1048576)+' MiB of engine memory':'';};
+const failedAllocation=()=>{try{return Number(engine.failed_allocation_bytes?.())||0;}catch{return 0;}};
+const mib=n=>Math.max(1,Math.round(n/1048576))+' MiB';
+const engineMemory=()=>{const n=wasm?.memory?.buffer?.byteLength;return n?mib(n)+' of engine memory in use':'';};
 const explain=(e,stage)=>{
  const text=String(e?.message||e),during=' while '+stage.toLowerCase();
  if(panicMessage)return 'Engine error'+during+': '+panicMessage+' ('+text+'). Original kept.';
- if(e instanceof WebAssembly.RuntimeError&&/unreachable/i.test(text))
-  return 'The engine ran out of memory'+during+memoryMiB()+' ('+text+'). Original kept. Try the Small profile (smaller output), a shorter clip, or a desktop browser.';
+ // A failed allocation ends in an abort, which is an `unreachable` trap.
+ const abort=e instanceof WebAssembly.RuntimeError&&/unreachable/i.test(text),failed=abort?failedAllocation():0;
+ if(failed>0)
+  return 'The engine ran out of memory'+during+': '+mib(failed)+' more could not be allocated'+(engineMemory()?' with '+engineMemory():'')+' ('+text+'). Original kept. Try the Small profile (smaller output), a shorter clip, or a desktop browser.';
  if(e instanceof RangeError&&/out of memory|allocation failed|could not allocate/i.test(text))
   return 'The browser ran out of memory'+during+' ('+text+'). Original kept. Try a shorter clip or a desktop browser.';
+ if(abort)
+  return 'The engine stopped unexpectedly'+during+' ('+text+(engineMemory()?'; '+engineMemory():'')+'). Original kept. This is possibly a memory limit: try the Small profile, a shorter clip, or a desktop browser.';
  if(e instanceof WebAssembly.RuntimeError)return 'Engine fault'+during+' ('+text+'). Original kept.';
  if(e?.name==='NotReadableError'||e?.name==='NotFoundError')
   return 'The browser could not read the file'+during+' ('+(e.name+': '+text)+'). Add it again and retry.';

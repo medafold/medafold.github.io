@@ -12,9 +12,17 @@ type B<'a>=(&'a [u8], &'a [u8]); // type, payload
 fn u32at(b:&[u8],p:usize)->Result<u32>{Ok(u32::from_be_bytes(b.get(p..p+4).ok_or("Truncated MP4 field")?.try_into().unwrap()))}
 fn u64at(b:&[u8],p:usize)->Result<u64>{Ok(u64::from_be_bytes(b.get(p..p+8).ok_or("Truncated MP4 field")?.try_into().unwrap()))}
 fn u16at(b:&[u8],p:usize)->Result<u16>{Ok(u16::from_be_bytes(b.get(p..p+2).ok_or("Truncated MP4 field")?.try_into().unwrap()))}
+/// Child boxes of a container. QuickTime may end a child-atom list with a
+/// 32-bit zero terminator, and Apple writers emit one (QuickTime File Format,
+/// "atom containers"); other writers pad with zeros. An all-zero tail is that
+/// padding, not a box. Any other leftover shorter than a box header is
+/// damage and still fails, so a damaged colour or codec box is never
+/// silently skipped.
 fn boxes(mut b:&[u8])->Result<Vec<B<'_>>> {
     let mut o=Vec::new();
-    while !b.is_empty(){if b.len()<8{return Err("Truncated MP4 box".into());}
+    while !b.is_empty(){
+        if b.iter().all(|&x|x==0){break;}
+        if b.len()<8{return Err(format!("Truncated MP4 box ({} unreadable bytes at the end of a container)",b.len()));}
         let mut n=u32at(b,0)? as u64;let mut h=8;
         if n==1{n=u64at(b,8)?;h=16;}else if n==0{n=b.len() as u64;}
         if n<h as u64||n>b.len() as u64{return Err("Invalid MP4 box size".into());}
@@ -123,7 +131,10 @@ fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
     let video=typ==b"vide";let kind:[u8;4]=typ.try_into().unwrap();let mh=get(&md,b"mdhd")?;
     let scale=u32at(mh,if mh.first()==Some(&1){20}else{12})?;if scale==0{return Err("Invalid media timescale".into());}
     let mi=boxes(get(&md,b"minf")?)?;let stbl=get(&mi,b"stbl")?;let st=boxes(stbl)?;
-    if st.iter().any(|x|matches!(x.0,b"senc"|b"saiz"|b"saio"|b"subs")){return Err("Encrypted or subsample media is unsupported.".into());}
+    // Sample encryption and auxiliary information are refused; `subs`
+    // (sub-sample sizes, informational) is not encryption: the video track's
+    // table is rebuilt without it and other tracks keep it with their samples.
+    if st.iter().any(|x|matches!(x.0,b"senc"|b"saiz"|b"saio")){return Err("Encrypted media (sample auxiliary information) is unsupported.".into());}
     let sd=get(&st,b"stsd")?;
     let nd=u32at(sd,4)?;
     if video&&nd!=1{return Err("Multiple video sample descriptions are unsupported.".into());}
@@ -154,8 +165,9 @@ fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
     if !video{return Ok(Track{raw,stbl,entry,video,kind,samples,desc,dur:vec![],pts:vec![],scale});}
     let table=get(&st,b"stts")?;let mut dur=Vec::new();
     for i in 0..count(table,4,8)?{let n=u32at(table,8+i*8)? as usize;let d=u32at(table,12+i*8)?;
-        if n>ns-dur.len()||d==0{return Err("Invalid timing table".into());}dur.extend(std::iter::repeat(d).take(n));}
+        if n>ns-dur.len(){return Err("Invalid timing table".into());}dur.extend(std::iter::repeat(d).take(n));}
     if dur.len()!=ns{return Err("Timing count mismatch".into());}
+    settle_final_durations(&mut dur)?;
     let mut pts=Vec::with_capacity(ns);let mut dts=0i64;for &d in &dur{pts.push(dts);dts+=i64::from(d);}
     if let Some(ct)=opt(&st,b"ctts"){let signed=ct.first()==Some(&1);let mut k=0;
         for i in 0..count(ct,4,8)?{let n=u32at(ct,8+8*i)? as usize;let d=u32at(ct,12+8*i)?;let d=if signed{i64::from(d as i32)}else{i64::from(d)};
@@ -163,6 +175,14 @@ fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
         if k!=ns{return Err("Composition count mismatch".into());}
     }
     Ok(Track{raw,stbl,entry,video,kind,samples,desc,dur,pts,scale})
+}
+/// Some muxers (phone recorders among them) give the final sample a decode
+/// duration of 0 because no later sample ends it. It takes the duration of
+/// the last sample that has one. A zero anywhere else is a damaged table.
+fn settle_final_durations(dur:&mut [u32])->Result<()>{
+    let Some(k)=dur.iter().rposition(|&d|d!=0) else {return Err("Invalid timing table".into())};
+    if dur[..k].contains(&0){return Err("Invalid timing table".into());}
+    let d=dur[k];for x in &mut dur[k+1..]{*x=d;}Ok(())
 }
 fn nal_units(b:&[u8])->Vec<&[u8]>{
     let mut starts=Vec::new();let mut i=0;
@@ -261,17 +281,39 @@ fn level_for_rate(w:u32,h:u32,fps:f64)->u8{
     const MAX:[(u8,f64);11]=[(30,40_500.0),(31,108_000.0),(32,216_000.0),(40,245_760.0),(42,522_240.0),(50,589_824.0),(51,983_040.0),(52,2_073_600.0),(60,4_177_920.0),(61,8_355_840.0),(62,16_711_680.0)];
     MAX.iter().find(|&&(_,m)|mbps<=m*1.001).map_or(62,|&(l,_)|l)
 }
-/// Highest picture rate the clip reaches. H.264 level limits apply to the
-/// interval between consecutive pictures, not to the clip average, so a
-/// variable-frame-rate clip (a 240 fps Slo-mo section inside 60 fps video)
-/// needs the level of its fastest part. The rate is taken over runs of
-/// `PEAK_WINDOW` pictures so that a single timestamp rounded one tick short
-/// (common with camera timescales such as 600) does not raise the level.
-const PEAK_WINDOW:usize=8;
+/// Durations of the output samples: the H.264 output has no B-frames, so
+/// its pictures are stored in presentation order and each sample lasts until
+/// the next presented picture. Returns them with the first presentation time.
+fn presentation_durations(t:&Track,total:u64)->Result<(Vec<u32>,i64)>{
+    let mut pts=t.pts.clone();pts.sort_unstable();let first=*pts.first().ok_or("Empty video track")?;let mut dur=Vec::with_capacity(pts.len());
+    for x in pts.windows(2){let d=x[1]-x[0];if d<=0||d>u32::MAX as i64{return Err("Non-monotonic video presentation clock".into());}dur.push(d as u32);}
+    let mut last=total as i64-(pts[pts.len()-1]-first);
+    // Variable frame rate with reordering: the presentation span can exceed the decode-time total; keep the last-presented frame's own duration.
+    if last<=0{let (i,_)=t.pts.iter().enumerate().max_by_key(|&(_,&p)|p).ok_or("Empty video track")?;last=i64::from(t.dur[i]);}
+    if last<=0||last>u32::MAX as i64{return Err("Cannot preserve original video duration.".into());}dur.push(last as u32);
+    Ok((dur,first))
+}
+/// Highest rate between consecutive output pictures. `dur` holds the output
+/// sample durations; all but the last are intervals between presentation
+/// times. The last is the final picture's own duration: it is a neighbour
+/// for rounding, but not an interval between pictures.
+/// H.264 level limits (Annex A.3.1) apply to every such interval, so a
+/// burst of even two fast pictures counts, not the clip average.
+///
+/// Container timestamps are whole ticks. Rounding one timestamp moves up to
+/// a tick from one interval to its neighbour (19 + 21 instead of 20 + 20 at
+/// timescale 600 for 30 fps), so each interval is measured as the longer of
+/// itself and its average with either neighbour, but never more than one
+/// tick longer than itself: rounding cancels out, while a real burst
+/// (10 ticks beside 80) keeps its own interval within one tick.
 fn peak_fps(dur:&[u32],scale:u32)->f64{
-    let k=PEAK_WINDOW.min(dur.len());if k==0{return 0.0;}
-    dur.windows(k).map(|w|w.iter().map(|&d|u64::from(d)).sum::<u64>()).filter(|&t|t>0)
-        .map(|t|k as f64*f64::from(scale)/t as f64).fold(0.0,f64::max)
+    let d:Vec<f64>=dur.iter().map(|&x|f64::from(x)).collect();
+    (0..d.len().saturating_sub(1)).map(|i|{
+        let mut e=d[i];
+        if i>0{e=e.max((d[i-1]+d[i])/2.0);}
+        if i+1<d.len(){e=e.max((d[i]+d[i+1])/2.0);}
+        e.min(d[i]+1.0)
+    }).filter(|&e|e>0.0).map(|e|f64::from(scale)/e).fold(0.0,f64::max)
 }
 fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>,Option<String>)>{
     let b=t.entry.1;let w=u16at(b,24)? as u32;let h=u16at(b,26)? as u32;
@@ -286,7 +328,8 @@ fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>,Option<Str
     // 240 fps: iPhone Slo-mo records at 120 or 240 fps.
     if fps<1.0||fps>240.5||total as f64/t.scale as f64>600.0{return Err("Supported video range: 1–240 fps, up to 10 minutes.".into());}
     let mut cfg=EncoderConfig::new(ow as usize,oh as usize);cfg.qp=s.video_qp;cfg.bitrate=s.video_bitrate;cfg.framerate=fps as f32;cfg.gop_size=(fps*2.0).round() as u32;cfg.mbtree=false;cfg.bframes=0;cfg.preset=match s.video_preset.as_str(){"fast"=>Preset::Fast,"quality"=>Preset::Quality,_=>Preset::Balanced};
-    cfg.level_idc=cfg.level_idc.max(level_for_rate(ow,oh,peak_fps(&t.dur,t.scale).max(fps)));
+    let (dur,first)=presentation_durations(t,total)?;
+    cfg.level_idc=cfg.level_idc.max(level_for_rate(ow,oh,peak_fps(&dur,t.scale).max(fps)));
     let enc=Encoder::new(cfg).map_err(|e|e.to_string())?;
     let mut out=Encoded{samples:vec![],bytes:0,keys:vec![],sps:vec![],pps:vec![],enc,w,h,ow,oh};
     if matches!(t.entry.0,b"avc1"|b"avc3"){
@@ -319,12 +362,6 @@ fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>,Option<Str
         while let Some(f)=d.flush(){frame!(f);}
     }
     if out.samples.len()!=t.samples.len()||out.sps.len()<4||out.pps.is_empty(){return Err("Decoded frame count differs from source; original retained.".into());}
-    let mut pts=t.pts.clone();pts.sort_unstable();let first=pts[0];let mut dur=Vec::new();
-    for x in pts.windows(2){let d=x[1]-x[0];if d<=0||d>u32::MAX as i64{return Err("Non-monotonic video presentation clock".into());}dur.push(d as u32);}
-    let mut last=total as i64-(pts[pts.len()-1]-first);
-    // Variable frame rate with reordering: the presentation span can exceed the decode-time total; keep the last-presented frame's own duration.
-    if last<=0{let (i,_)=t.pts.iter().enumerate().max_by_key(|&(_,&p)|p).ok_or("Empty video track")?;last=i64::from(t.dur[i]);}
-    if last<=0||last>u32::MAX as i64{return Err("Cannot preserve original video duration.".into());}dur.push(last as u32);
     Ok((out,dur,first,cols,color_note))
 }
 fn sample_entry(t:&Track,e:&Encoded,cols:&[u8])->Result<Vec<u8>>{
@@ -475,7 +512,22 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     if result.len()>=bytes.len(){notes.push("Encoded output is not smaller than source; retained for review. File size does not cancel processing.".into());}
     Ok(Output{bytes:if skipped{vec![]}else{result},info:Info{extension:"mp4".into(),width:e.ow,height:e.oh,notes,psnr:None,skipped,metadata: Some(MetadataSummary { movie_created_unix, ..Default::default() }),photo_audit:None,losses}})
 }
-#[cfg(test)]mod tests{use super::*;#[test]fn invalid_boxes(){assert!(boxes(b"\0\0\0\x40abcd").is_err());}#[test]fn roundtrip_box(){let b=boxout(b"test",b"abc");assert_eq!(boxes(&b).unwrap()[0],(&b"test"[..],&b"abc"[..]));}#[test]fn deep_video_without_colour_box_fails_closed(){
+#[cfg(test)]mod tests{use super::*;#[test]fn invalid_boxes(){assert!(boxes(b"\0\0\0\x40abcd").is_err());}
+#[test]fn a_zero_final_duration_takes_the_previous_one(){
+    let mut d=vec![20,20,0];settle_final_durations(&mut d).unwrap();assert_eq!(d,vec![20,20,20]);
+    let mut d=vec![20,19,0,0];settle_final_durations(&mut d).unwrap();assert_eq!(d,vec![20,19,19,19]);
+    let mut d=vec![20,21];settle_final_durations(&mut d).unwrap();assert_eq!(d,vec![20,21]);
+    assert!(settle_final_durations(&mut [20,0,20]).is_err());assert!(settle_final_durations(&mut [0,0]).is_err());
+}
+#[test]fn quicktime_zero_terminators_are_not_boxes(){
+    let two=[boxout(b"colr",b"nclx\0\x01\0\x01\0\x01"),boxout(b"pasp",&[0,0,0,1,0,0,0,1])].concat();
+    let want=boxes(&two).unwrap();assert_eq!(want.len(),2);
+    for pad in [&[0u8;4][..],&[0;1],&[0;7],&[0;8],&[0;12]]{assert_eq!(boxes(&[&two[..],pad].concat()).unwrap(),want);}
+    // Leftover bytes that are not zero are damage, as before.
+    assert!(boxes(&[&two[..],&[0,0,0,9]].concat()).unwrap_err().contains("Truncated MP4 box"));
+    assert!(boxes(&[&two[..],&[0,0,0,0,b'x']].concat()).is_err());
+    assert!(boxes(&[0;4]).unwrap().is_empty());
+}#[test]fn roundtrip_box(){let b=boxout(b"test",b"abc");assert_eq!(boxes(&b).unwrap()[0],(&b"test"[..],&b"abc"[..]));}#[test]fn deep_video_without_colour_box_fails_closed(){
     let s=Settings::default();
     assert!(matches!(color_plan(&[],false,&s),Ok((Plan::Requantize,_,None))));
     assert!(color_plan(&[],true,&s).unwrap_err().contains("may be HDR"));
@@ -499,16 +551,42 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     assert!(filter_tref(&boxout(b"tmcd",&[0,0,0,5]),&[5]).unwrap().is_none());
     let mvhd=[&[0u8;16][..],&100u32.to_be_bytes(),&[9;80]].concat();
     assert_eq!(&with_duration(&mvhd,42).unwrap()[16..20],&42u32.to_be_bytes());
-}#[test]fn level_follows_the_fastest_part_of_the_clip(){
-    // 1 s at 240 fps then 2 s at 60 fps (timescale 2400): the average is 120 fps,
-    // which would select level 5.1; the 240 fps section needs 5.2.
+}/// Output level for output sample durations, as `encode` chooses it.
+#[cfg(test)]fn level_of(w:u32,h:u32,dur:&[u32],scale:u32)->u8{
+    let avg=dur.len() as f64*f64::from(scale)/dur.iter().map(|&x|f64::from(x)).sum::<f64>();
+    level_for_rate(w,h,peak_fps(dur,scale).max(avg))
+}
+#[test]fn level_follows_the_fastest_part_of_the_clip(){
+    // 1 s at 240 fps then 2 s at 60 fps (timescale 2400): the average is 120 fps
+    // (level 5.1 at 1080p); the 240 fps part needs 5.2.
     let mut d=vec![10u32;240];d.extend(vec![40u32;120]);
-    let avg=d.len() as f64*2400.0/d.iter().map(|&x|f64::from(x)).sum::<f64>();
-    assert!((avg-120.0).abs()<1e-9);assert_eq!(level_for_rate(1920,1080,avg),51);
-    assert!((peak_fps(&d,2400)-240.0).abs()<1e-9);assert_eq!(level_for_rate(1920,1080,peak_fps(&d,2400)),52);
-    // A lone timestamp one tick short (iPhone 30 fps, timescale 600) is not a new rate.
-    let mut j=vec![20u32;300];j[100]=19;j[101]=21;assert!(peak_fps(&j,600)<30.2);
-    assert_eq!(peak_fps(&[],600),0.0);assert!((peak_fps(&[20,20],600)-30.0).abs()<1e-9);
+    assert_eq!(level_for_rate(1920,1080,120.0),51);assert_eq!(level_of(1920,1080,&d,2400),52);
+    // Constant rates, exact and rounded to the tick: 240 fps at timescale 600 alternates 2 and 3 ticks.
+    assert_eq!(level_of(1920,1080,&[20;299],600),40);
+    assert_eq!(level_of(1920,1080,&[2,3].repeat(120),600),52);assert_eq!(level_of(1280,720,&[2,3].repeat(120),600),51);
+    assert_eq!(level_of(1280,720,&[1;119],120),42);assert_eq!(level_of(3840,2160,&[20;59],600),51);
+    // One timestamp rounded a tick early (iPhone 30 fps, timescale 600) is not a faster rate.
+    let mut j=vec![20u32;299];j[100]=19;j[101]=21;assert_eq!(level_of(1920,1080,&j,600),40);
+    // Also at either end; the last picture's own duration is the final neighbour.
+    j[0]=21;j[1]=19;j[297]=19;j[298]=21;assert_eq!(level_of(1920,1080,&j,600),40);
+    // An uncompensated short interval is a real one (30.8 fps exceeds level 4.0 at 1080p).
+    j[298]=20;assert_eq!(level_of(1920,1080,&j,600),42);
+    // A real burst shorter than any window: one or three 240 fps intervals in 30 fps video.
+    let mut b=vec![80u32;90];b[45]=10;assert_eq!(level_of(1920,1080,&b,2400),52);
+    b[44]=10;b[46]=10;assert_eq!(level_of(1920,1080,&b,2400),52);
+    assert_eq!(peak_fps(&[],600),0.0);assert_eq!(peak_fps(&[5],600),0.0);
+}
+/// The level is chosen from presentation timing, which the output follows,
+/// not from decode timing.
+#[test]fn level_uses_presentation_timing(){
+    // Decoded at 30 fps (80 ticks at 2400), presented at 240 fps (10 ticks) through
+    // signed composition offsets: pts = 10·i.
+    let n=16usize;let dur=vec![80u32;n];let pts:Vec<i64>=(0..n as i64).map(|i|10*i).collect();
+    let t=Track{raw:&[],stbl:&[],entry:(&b"avc1"[..],&[][..]),video:true,kind:*b"vide",samples:vec![],desc:vec![],dur:dur.clone(),pts,scale:2400};
+    let (out,first)=presentation_durations(&t,80*n as u64).unwrap();assert_eq!(first,0);
+    assert!(out[..n-1].iter().all(|&d|d==10));
+    assert_eq!(level_for_rate(1920,1080,peak_fps(&dur,2400)),40);
+    assert_eq!(level_for_rate(1920,1080,peak_fps(&out,2400)),52);
 }
 #[test]fn level_follows_macroblock_rate(){assert_eq!(level_for_rate(1920,1080,30.0),40);assert_eq!(level_for_rate(1920,1080,60.0),42);assert_eq!(level_for_rate(1920,1080,240.0),52);assert_eq!(level_for_rate(3840,2160,30.0),51);assert_eq!(level_for_rate(1280,720,30.0),31);}
 #[test]fn annex_split(){assert_eq!(nal_units(b"\0\0\x01\x67\x22\0\0\0\x01\x68"),vec![&b"\x67\x22"[..],&b"\x68"[..]]);}}

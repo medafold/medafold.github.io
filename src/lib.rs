@@ -183,10 +183,40 @@ extern "C" {
     #[wasm_bindgen(js_namespace = globalThis, js_name = medafoldReportPanic, catch)]
     fn report_worker_panic(message: &str) -> std::result::Result<(), JsValue>;
 }
+/// The WASM allocator, remembering the size of a failed allocation (memory
+/// could not grow) until the next allocation succeeds. Rust aborts right
+/// after an allocation fails unless the caller handles it (`try_reserve`), so
+/// after a trap a non-zero value means the last allocation failed: out of
+/// memory is confirmed rather than inferred. One atomic load per allocation.
+#[cfg(target_arch = "wasm32")]
+static FAILED_ALLOCATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(target_arch = "wasm32")]
+fn note_allocation(p: *mut u8, size: usize) -> *mut u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if p.is_null() { FAILED_ALLOCATION.store(size.max(1), Relaxed); } else if FAILED_ALLOCATION.load(Relaxed) != 0 { FAILED_ALLOCATION.store(0, Relaxed); }
+    p
+}
+/// Size in bytes of an allocation that failed and was not followed by a
+/// successful one, or 0. Read by the worker after the engine traps.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn failed_allocation_bytes() -> f64 { FAILED_ALLOCATION.load(std::sync::atomic::Ordering::Relaxed) as f64 }
+#[cfg(target_arch = "wasm32")]
+struct ReportingAllocator;
+#[cfg(target_arch = "wasm32")]
+unsafe impl std::alloc::GlobalAlloc for ReportingAllocator {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 { note_allocation(unsafe { std::alloc::System.alloc(l) }, l.size()) }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 { note_allocation(unsafe { std::alloc::System.alloc_zeroed(l) }, l.size()) }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) { unsafe { std::alloc::System.dealloc(p, l) } }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 { note_allocation(unsafe { std::alloc::System.realloc(p, l, n) }, n) }
+}
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static ALLOCATOR: ReportingAllocator = ReportingAllocator;
 /// With `panic = "abort"` a panic reaches the browser only as an
 /// `unreachable` trap, the same trap a failed allocation ends in. The hook
-/// hands the panic message to the worker first, so it can tell an engine
-/// bug (message reported) from memory exhaustion (no message).
+/// hands the panic message to the worker first; the allocator reports
+/// failed allocations, so the worker can tell the two apart.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(start)]
 fn install_panic_reporter() {
