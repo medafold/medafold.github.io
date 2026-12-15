@@ -123,9 +123,9 @@ const PASSTHROUGH: [&[u8];7]=[b"meta",b"tmcd",b"text",b"sbtl",b"subt",b"clcp",b"
 /// QuickTime PCM/IMA entries ('sowt', 'twos', 'lpcm', 'ima4', ...) count
 /// samples as audio frames of one byte in `stsz` and are refused.
 const AUDIO: [&[u8];8]=[b"mp4a",b"ac-3",b"ec-3",b"ac-4",b"alac",b"Opus",b"fLaC",b"apac"];
-/// `grown`: the video track's new media duration when repairing its timing
-/// made it longer than its header says (see `settle_final_durations`).
-struct Track<'a>{raw:&'a[u8],stbl:&'a[u8],entry:B<'a>,video:bool,kind:[u8;4],samples:Vec<&'a[u8]>,desc:Vec<u32>,dur:Vec<u32>,pts:Vec<i64>,scale:u32,grown:Option<u64>}
+/// `grown`: set when the video track's final sample durations were repaired
+/// (see `settle_final_durations` and `Growth`).
+struct Track<'a>{raw:&'a[u8],stbl:&'a[u8],entry:B<'a>,video:bool,kind:[u8;4],samples:Vec<&'a[u8]>,desc:Vec<u32>,dur:Vec<u32>,pts:Vec<i64>,scale:u32,grown:Option<Growth>}
 fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
     let tr=boxes(raw)?;let md=boxes(get(&tr,b"mdia")?)?;let hd=get(&md,b"hdlr")?;
     let typ=hd.get(8..12).ok_or("Invalid handler")?;
@@ -169,14 +169,30 @@ fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
     for i in 0..count(table,4,8)?{let n=u32at(table,8+i*8)? as usize;let d=u32at(table,12+i*8)?;
         if n>ns-dur.len(){return Err("Invalid timing table".into());}dur.extend(std::iter::repeat(d).take(n));}
     if dur.len()!=ns{return Err("Timing count mismatch".into());}
-    let grown=settle_final_durations(&mut dur,media_duration(mh)?)?;
-    let mut pts=Vec::with_capacity(ns);let mut dts=0i64;for &d in &dur{pts.push(dts);dts+=i64::from(d);}
+    let mut offsets=vec![0i64;ns];
     if let Some(ct)=opt(&st,b"ctts"){let signed=ct.first()==Some(&1);let mut k=0;
         for i in 0..count(ct,4,8)?{let n=u32at(ct,8+8*i)? as usize;let d=u32at(ct,12+8*i)?;let d=if signed{i64::from(d as i32)}else{i64::from(d)};
-            if n>ns-k{return Err("Invalid composition offsets".into());}for p in &mut pts[k..k+n]{*p+=d;}k+=n;}
+            if n>ns-k{return Err("Invalid composition offsets".into());}for o in &mut offsets[k..k+n]{*o=d;}k+=n;}
         if k!=ns{return Err("Composition count mismatch".into());}
     }
+    let (before,repaired,header)=(presentation_end(&dur,&offsets),dur.last()==Some(&0),media_duration(mh)?);
+    let longer=settle_final_durations(&mut dur,header)?;
+    let grown=repaired.then(||Growth{media:longer.unwrap_or(header),old_end:before,new_end:presentation_end(&dur,&offsets)});
+    let mut pts=Vec::with_capacity(ns);let mut dts=0i64;for (&d,&o) in dur.iter().zip(&offsets){pts.push(dts+o);dts+=i64::from(d);}
     Ok(Track{raw,stbl,entry,video,kind,samples,desc,dur,pts,scale,grown})
+}
+/// A video track whose final sample durations were repaired: its media
+/// (decode) duration afterwards (larger than the header's when the header left
+/// no room), and where its presentation timeline (decode times plus
+/// composition offsets) ended before and after the repair, in media ticks.
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct Growth{media:u64,old_end:i64,new_end:i64}
+/// End of the presentation timeline: the latest composition time plus
+/// duration over all samples.
+fn presentation_end(dur:&[u32],offsets:&[i64])->i64{
+    let mut dts=0i64;let mut end=i64::MIN;
+    for (&d,&o) in dur.iter().zip(offsets){end=end.max(dts+o+i64::from(d));dts+=i64::from(d);}
+    end.max(0)
 }
 /// `mdhd` duration, versions 0 and 1 (media timescale).
 fn media_duration(mdhd:&[u8])->Result<u64>{if mdhd.first()==Some(&1){u64at(mdhd,24)}else{u32at(mdhd,16).map(u64::from)}}
@@ -203,11 +219,15 @@ fn settle_final_durations(dur:&mut [u32],header:u64)->Result<Option<u64>>{
     let d=dur[k];for x in &mut dur[k+1..]{*x=d;}
     Ok(Some(known+zeros*u64::from(d)))
 }
-/// Duration headers of a track whose media became longer (`new` ticks in the
-/// media timescale): `mdhd`, `tkhd` and, when the edit list plays the media to
-/// its end, the last edit, so players show the final picture for its whole
-/// duration. An edit list that stops earlier is an explicit cut and stays,
-/// and so does the track duration it defines.
+/// Duration headers of a track whose final sample durations were repaired:
+/// `mdhd` takes the media duration (`g.media` ticks in the media timescale),
+/// and, without an edit list, `tkhd` grows with it. With one, the last edit
+/// grows (and `tkhd` with it) only when it stopped where the original
+/// presentation timeline (composition offsets included, not the decode
+/// duration) ended, i.e. on the zero-length final picture: it then shows that
+/// picture for its repaired duration. An edit that stops earlier is an
+/// explicit cut, and one that already plays past that end gave the picture a
+/// duration of its own; both stay, and so does the track duration.
 struct Grown{mdhd:Vec<u8>,tkhd:Vec<u8>,elst:Option<Vec<u8>>,track_duration:u64}
 fn put_duration(b:&mut [u8],at32:usize,at64:usize,d:u64)->Result<()>{
     match b.first(){
@@ -216,31 +236,34 @@ fn put_duration(b:&mut [u8],at32:usize,at64:usize,d:u64)->Result<()>{
     }
     Ok(())
 }
-fn grow_track_headers(trak:&[u8],media_scale:u32,movie_scale:u32,new:u64)->Result<Grown>{
+fn grow_track_headers(trak:&[u8],media_scale:u32,movie_scale:u32,g:Growth)->Result<Grown>{
+    let new=g.media;
     let tr=boxes(trak)?;let md=boxes(get(&tr,b"mdia")?)?;
     let mut mdhd=get(&md,b"mdhd")?.to_vec();let old=media_duration(&mdhd)?;put_duration(&mut mdhd,16,24,new)?;
     let mut tkhd=get(&tr,b"tkhd")?.to_vec();
     let old_track=track_duration(trak).ok_or("Invalid tkhd")?;
     let to_movie=|m:u64|(u128::from(m)*u128::from(movie_scale)).div_ceil(u128::from(media_scale.max(1))) as u64;
     let add=to_movie(new.saturating_sub(old));
+    let shown=to_movie(u64::try_from(g.new_end.saturating_sub(g.old_end)).unwrap_or(0));
     let mut elst=opt(&tr,b"edts").and_then(|e|boxes(e).ok()).and_then(|e|opt(&e,b"elst")).map(<[u8]>::to_vec);
     let extend=match elst.as_mut(){
-        None=>true,
+        None=>Some(add),
         Some(e)=>{
             let v1=e.first()==Some(&1);let n=u32at(e,4)? as usize;let size=if v1{20}else{12};
-            if n==0{true}else{
+            if n==0{Some(add)}else{
                 let at=8+(n-1)*size;
                 let seg=if v1{u64at(e,at)?}else{u64::from(u32at(e,at)?)};
                 let start=if v1{u64at(e,at+8)? as i64}else{i64::from(u32at(e,at+4)? as i32)};
-                // Plays to the end: the edit reaches the old media end (within rounding).
+                // Stops on the old presentation end (within rounding).
                 let end=start.saturating_add(i64::try_from((u128::from(seg)*u128::from(media_scale)/u128::from(movie_scale.max(1))) as u64).unwrap_or(i64::MAX));
-                let to_end=start>=0&&end.saturating_add(i64::from(media_scale/movie_scale.max(1))+1)>=old as i64;
-                if to_end{let seg=seg+add;if v1{e[at..at+8].copy_from_slice(&seg.to_be_bytes());}else{e[at..at+4].copy_from_slice(&u32::try_from(seg).map_err(|_|"Edit duration out of range")?.to_be_bytes());}}
-                to_end
+                let slack=i64::from(media_scale/movie_scale.max(1))+1;
+                let to_end=start>=0&&shown>0&&end.saturating_add(slack)>=g.old_end&&end<=g.old_end.saturating_add(slack);
+                if to_end{let seg=seg+shown;if v1{e[at..at+8].copy_from_slice(&seg.to_be_bytes());}else{e[at..at+4].copy_from_slice(&u32::try_from(seg).map_err(|_|"Edit duration out of range")?.to_be_bytes());}}
+                to_end.then_some(shown)
             }
         }
     };
-    let track_duration=if extend{old_track+add}else{old_track};
+    let track_duration=old_track+extend.unwrap_or(0);
     put_duration(&mut tkhd,20,28,track_duration)?;
     Ok(Grown{mdhd,tkhd,elst,track_duration})
 }
@@ -607,16 +630,44 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     let trak=|edts:Option<Vec<u8>>|[boxout(b"tkhd",&tkhd(40)),edts.map(|e|boxout(b"edts",&boxout(b"elst",&e))).unwrap_or_default(),boxout(b"mdia",&boxout(b"mdhd",&mdhd))].concat();
     let dur=|b:&[u8],at:usize|u32::from_be_bytes(b[at..at+4].try_into().unwrap());
     // No edit list: media and track durations grow by the repaired 20 ticks.
-    let g=grow_track_headers(&trak(None),600,600,60).unwrap();
+    // Without composition offsets presentation and decode timelines match: 40 -> 60.
+    let plain=Growth{media:60,old_end:40,new_end:60};
+    let g=grow_track_headers(&trak(None),600,600,plain).unwrap();
     assert_eq!((dur(&g.mdhd,16),dur(&g.tkhd,20),g.track_duration),(60,60,60));assert!(g.elst.is_none());
     // An empty edit then one that plays the media to its end: the last edit grows too.
-    let g=grow_track_headers(&trak(Some(elst(&[(10,-1),(40,0)]))),600,600,60).unwrap();
+    let g=grow_track_headers(&trak(Some(elst(&[(10,-1),(40,0)]))),600,600,plain).unwrap();
     assert_eq!(g.track_duration,60);let e=g.elst.unwrap();assert_eq!((dur(&e,20),dur(&e,8)),(60,10));
     // A different movie timescale (1000 vs media 600): 20 media ticks are 34 movie ticks (rounded up).
-    let g=grow_track_headers(&trak(None),600,1000,60).unwrap();assert_eq!(g.track_duration,74);
+    let g=grow_track_headers(&trak(None),600,1000,plain).unwrap();assert_eq!(g.track_duration,74);
     // An edit that stops before the end is an explicit cut: it and the track duration stay.
-    let g=grow_track_headers(&trak(Some(elst(&[(20,0)]))),600,600,60).unwrap();
+    let g=grow_track_headers(&trak(Some(elst(&[(20,0)]))),600,600,plain).unwrap();
     assert_eq!((dur(&g.mdhd,16),g.track_duration),(60,40));assert_eq!(dur(g.elst.as_ref().unwrap(),8),20);
+    // Composition offsets: decode times 0,20,40 (the last sample's duration
+    // was 0), presented at 0,60,40, so the presentation ran to 80 while the
+    // decode (mdhd) duration was 40. A 40-tick edit from 0 reaches the decode
+    // end but is an intentional trim of the presentation: it stays.
+    let offsets=[0i64,40,0];
+    let (before,after)=(presentation_end(&[20,20,0],&offsets),presentation_end(&[20,20,20],&offsets));assert_eq!((before,after),(80,80));
+    let reordered=Growth{media:60,old_end:before,new_end:after};
+    let g=grow_track_headers(&trak(Some(elst(&[(40,0)]))),600,600,reordered).unwrap();
+    assert_eq!((dur(&g.mdhd,16),g.track_duration,dur(g.elst.as_ref().unwrap(),8)),(60,40,40));
+    // A shorter trim of the same kind stays as well.
+    let mut short=trak(Some(elst(&[(20,0)])));short[28..32].copy_from_slice(&20u32.to_be_bytes());
+    let g=grow_track_headers(&short,600,600,Growth{media:40,old_end:60,new_end:80}).unwrap();
+    assert_eq!((g.track_duration,dur(g.elst.as_ref().unwrap(),8)),(20,20));
+    // An edit that starts after the B-frame delay (media_time 20) and plays the
+    // whole presentation (decode end 40, presentation end 60) grows by what the
+    // repair added to the presentation, not by the decode growth.
+    let g=grow_track_headers(&trak(Some(elst(&[(40,20)]))),600,600,Growth{media:60,old_end:60,new_end:80}).unwrap();
+    assert_eq!((g.track_duration,dur(g.elst.as_ref().unwrap(),8)),(60,60));
+    // The header had room (media stays 40) but the edit stopped on the
+    // zero-length final picture (presentation end 20 -> 40): the edit grows.
+    let mut stop=trak(Some(elst(&[(20,0)])));stop[28..32].copy_from_slice(&20u32.to_be_bytes());
+    let g=grow_track_headers(&stop,600,600,Growth{media:40,old_end:20,new_end:40}).unwrap();
+    assert_eq!((dur(&g.mdhd,16),g.track_duration,dur(g.elst.as_ref().unwrap(),8)),(40,40,40));
+    // An edit already playing past that end gave the picture its time: it stays.
+    let g=grow_track_headers(&trak(Some(elst(&[(40,0)]))),600,600,Growth{media:40,old_end:20,new_end:40}).unwrap();
+    assert_eq!((g.track_duration,dur(g.elst.as_ref().unwrap(),8)),(40,40));
 }
 #[test]fn quicktime_zero_terminators_are_not_boxes(){
     let two=[boxout(b"colr",b"nclx\0\x01\0\x01\0\x01"),boxout(b"pasp",&[0,0,0,1,0,0,0,1])].concat();
