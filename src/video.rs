@@ -123,7 +123,9 @@ const PASSTHROUGH: [&[u8];7]=[b"meta",b"tmcd",b"text",b"sbtl",b"subt",b"clcp",b"
 /// QuickTime PCM/IMA entries ('sowt', 'twos', 'lpcm', 'ima4', ...) count
 /// samples as audio frames of one byte in `stsz` and are refused.
 const AUDIO: [&[u8];8]=[b"mp4a",b"ac-3",b"ec-3",b"ac-4",b"alac",b"Opus",b"fLaC",b"apac"];
-struct Track<'a>{raw:&'a[u8],stbl:&'a[u8],entry:B<'a>,video:bool,kind:[u8;4],samples:Vec<&'a[u8]>,desc:Vec<u32>,dur:Vec<u32>,pts:Vec<i64>,scale:u32}
+/// `grown`: the video track's new media duration when repairing its timing
+/// made it longer than its header says (see `settle_final_durations`).
+struct Track<'a>{raw:&'a[u8],stbl:&'a[u8],entry:B<'a>,video:bool,kind:[u8;4],samples:Vec<&'a[u8]>,desc:Vec<u32>,dur:Vec<u32>,pts:Vec<i64>,scale:u32,grown:Option<u64>}
 fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
     let tr=boxes(raw)?;let md=boxes(get(&tr,b"mdia")?)?;let hd=get(&md,b"hdlr")?;
     let typ=hd.get(8..12).ok_or("Invalid handler")?;
@@ -144,7 +146,7 @@ fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
     if &kind==b"soun"{for e in &entries{if !AUDIO.contains(&e.0){return Err(format!("audio codec '{}' cannot be copied sample for sample; convert the audio separately if it is needed",String::from_utf8_lossy(e.0).trim()));}}}
     let sz=get(&st,b"stsz")?;let fixed=u32at(sz,4)?;let ns=u32at(sz,8)? as usize;
     if (video&&ns==0)||ns>500_000{return Err("Unsupported sample count".into());}
-    if ns==0{return Ok(Track{raw,stbl,entry,video,kind,samples:vec![],desc:vec![],dur:vec![],pts:vec![],scale});}
+    if ns==0{return Ok(Track{raw,stbl,entry,video,kind,samples:vec![],desc:vec![],dur:vec![],pts:vec![],scale,grown:None});}
     let mut sizes=Vec::with_capacity(ns);
     for i in 0..ns{sizes.push(if fixed>0{fixed}else{u32at(sz,12+4*i)?} as usize);}
     let sc=get(&st,b"stsc")?;let n=count(sc,4,12)?;if n==0{return Err("Empty chunk map".into());}
@@ -162,27 +164,85 @@ fn track<'a>(raw:&'a[u8],file:&'a[u8])->Result<Track<'a>>{
     }
     if samples.len()!=ns{return Err("Sample count mismatch".into());}
     // Only the video track's clock is rebuilt; other tracks keep their tables.
-    if !video{return Ok(Track{raw,stbl,entry,video,kind,samples,desc,dur:vec![],pts:vec![],scale});}
+    if !video{return Ok(Track{raw,stbl,entry,video,kind,samples,desc,dur:vec![],pts:vec![],scale,grown:None});}
     let table=get(&st,b"stts")?;let mut dur=Vec::new();
     for i in 0..count(table,4,8)?{let n=u32at(table,8+i*8)? as usize;let d=u32at(table,12+i*8)?;
         if n>ns-dur.len(){return Err("Invalid timing table".into());}dur.extend(std::iter::repeat(d).take(n));}
     if dur.len()!=ns{return Err("Timing count mismatch".into());}
-    settle_final_durations(&mut dur)?;
+    let grown=settle_final_durations(&mut dur,media_duration(mh)?)?;
     let mut pts=Vec::with_capacity(ns);let mut dts=0i64;for &d in &dur{pts.push(dts);dts+=i64::from(d);}
     if let Some(ct)=opt(&st,b"ctts"){let signed=ct.first()==Some(&1);let mut k=0;
         for i in 0..count(ct,4,8)?{let n=u32at(ct,8+8*i)? as usize;let d=u32at(ct,12+8*i)?;let d=if signed{i64::from(d as i32)}else{i64::from(d)};
             if n>ns-k{return Err("Invalid composition offsets".into());}for p in &mut pts[k..k+n]{*p+=d;}k+=n;}
         if k!=ns{return Err("Composition count mismatch".into());}
     }
-    Ok(Track{raw,stbl,entry,video,kind,samples,desc,dur,pts,scale})
+    Ok(Track{raw,stbl,entry,video,kind,samples,desc,dur,pts,scale,grown})
 }
-/// Some muxers (phone recorders among them) give the final sample a decode
-/// duration of 0 because no later sample ends it. It takes the duration of
-/// the last sample that has one. A zero anywhere else is a damaged table.
-fn settle_final_durations(dur:&mut [u32])->Result<()>{
+/// `mdhd` duration, versions 0 and 1 (media timescale).
+fn media_duration(mdhd:&[u8])->Result<u64>{if mdhd.first()==Some(&1){u64at(mdhd,24)}else{u32at(mdhd,16).map(u64::from)}}
+/// Some muxers (phone recorders among them) give the final sample(s) a
+/// decode duration of 0 because no later sample ends them. A zero anywhere
+/// else is a damaged table. The repair keeps the length the track header
+/// (`mdhd`, `header` ticks) already declares whenever that leaves room: the
+/// zero samples share the rest, and every duration header stays as it is.
+/// Only when the header leaves no room do they take the duration of the last
+/// sample that has one; the track is then longer than its headers say, and
+/// the new media duration is returned so they can be updated
+/// (`grow_track_headers`).
+fn settle_final_durations(dur:&mut [u32],header:u64)->Result<Option<u64>>{
     let Some(k)=dur.iter().rposition(|&d|d!=0) else {return Err("Invalid timing table".into())};
     if dur[..k].contains(&0){return Err("Invalid timing table".into());}
-    let d=dur[k];for x in &mut dur[k+1..]{*x=d;}Ok(())
+    let zeros=(dur.len()-k-1) as u64;if zeros==0{return Ok(None);}
+    let known:u64=dur[..=k].iter().map(|&d|u64::from(d)).sum();
+    let left=header.saturating_sub(known);
+    if left>=zeros{
+        if let (Ok(each),Ok(last))=(u32::try_from(left/zeros),u32::try_from(left/zeros+left%zeros)){
+            for x in &mut dur[k+1..]{*x=each;}*dur.last_mut().unwrap()=last;return Ok(None);
+        }
+    }
+    let d=dur[k];for x in &mut dur[k+1..]{*x=d;}
+    Ok(Some(known+zeros*u64::from(d)))
+}
+/// Duration headers of a track whose media became longer (`new` ticks in the
+/// media timescale): `mdhd`, `tkhd` and, when the edit list plays the media to
+/// its end, the last edit, so players show the final picture for its whole
+/// duration. An edit list that stops earlier is an explicit cut and stays,
+/// and so does the track duration it defines.
+struct Grown{mdhd:Vec<u8>,tkhd:Vec<u8>,elst:Option<Vec<u8>>,track_duration:u64}
+fn put_duration(b:&mut [u8],at32:usize,at64:usize,d:u64)->Result<()>{
+    match b.first(){
+        Some(1)=>b.get_mut(at64..at64+8).ok_or("Truncated duration header")?.copy_from_slice(&d.to_be_bytes()),
+        _=>b.get_mut(at32..at32+4).ok_or("Truncated duration header")?.copy_from_slice(&u32::try_from(d).map_err(|_|"Track duration out of range")?.to_be_bytes()),
+    }
+    Ok(())
+}
+fn grow_track_headers(trak:&[u8],media_scale:u32,movie_scale:u32,new:u64)->Result<Grown>{
+    let tr=boxes(trak)?;let md=boxes(get(&tr,b"mdia")?)?;
+    let mut mdhd=get(&md,b"mdhd")?.to_vec();let old=media_duration(&mdhd)?;put_duration(&mut mdhd,16,24,new)?;
+    let mut tkhd=get(&tr,b"tkhd")?.to_vec();
+    let old_track=track_duration(trak).ok_or("Invalid tkhd")?;
+    let to_movie=|m:u64|(u128::from(m)*u128::from(movie_scale)).div_ceil(u128::from(media_scale.max(1))) as u64;
+    let add=to_movie(new.saturating_sub(old));
+    let mut elst=opt(&tr,b"edts").and_then(|e|boxes(e).ok()).and_then(|e|opt(&e,b"elst")).map(<[u8]>::to_vec);
+    let extend=match elst.as_mut(){
+        None=>true,
+        Some(e)=>{
+            let v1=e.first()==Some(&1);let n=u32at(e,4)? as usize;let size=if v1{20}else{12};
+            if n==0{true}else{
+                let at=8+(n-1)*size;
+                let seg=if v1{u64at(e,at)?}else{u64::from(u32at(e,at)?)};
+                let start=if v1{u64at(e,at+8)? as i64}else{i64::from(u32at(e,at+4)? as i32)};
+                // Plays to the end: the edit reaches the old media end (within rounding).
+                let end=start.saturating_add(i64::try_from((u128::from(seg)*u128::from(media_scale)/u128::from(movie_scale.max(1))) as u64).unwrap_or(i64::MAX));
+                let to_end=start>=0&&end.saturating_add(i64::from(media_scale/movie_scale.max(1))+1)>=old as i64;
+                if to_end{let seg=seg+add;if v1{e[at..at+8].copy_from_slice(&seg.to_be_bytes());}else{e[at..at+4].copy_from_slice(&u32::try_from(seg).map_err(|_|"Edit duration out of range")?.to_be_bytes());}}
+                to_end
+            }
+        }
+    };
+    let track_duration=if extend{old_track+add}else{old_track};
+    put_duration(&mut tkhd,20,28,track_duration)?;
+    Ok(Grown{mdhd,tkhd,elst,track_duration})
 }
 fn nal_units(b:&[u8])->Vec<&[u8]>{
     let mut starts=Vec::new();let mut i=0;
@@ -302,16 +362,18 @@ fn presentation_durations(t:&Track,total:u64)->Result<(Vec<u32>,i64)>{
 ///
 /// Container timestamps are whole ticks. Rounding one timestamp moves up to
 /// a tick from one interval to its neighbour (19 + 21 instead of 20 + 20 at
-/// timescale 600 for 30 fps), so each interval is measured as the longer of
-/// itself and its average with either neighbour, but never more than one
-/// tick longer than itself: rounding cancels out, while a real burst
-/// (10 ticks beside 80) keeps its own interval within one tick.
+/// timescale 600 for 30 fps; 2 and 3 alternating for 240 fps), so two
+/// neighbouring intervals at most 2 ticks apart are measured by their
+/// average, never more than one tick longer than the interval itself.
+/// Neighbours further apart are a real change of rate (1 tick beside 8 at
+/// timescale 240): there each interval counts as it is.
 fn peak_fps(dur:&[u32],scale:u32)->f64{
     let d:Vec<f64>=dur.iter().map(|&x|f64::from(x)).collect();
     (0..d.len().saturating_sub(1)).map(|i|{
         let mut e=d[i];
-        if i>0{e=e.max((d[i-1]+d[i])/2.0);}
-        if i+1<d.len(){e=e.max((d[i]+d[i+1])/2.0);}
+        let rounding=|n:f64|(n-d[i]).abs()<=2.0;
+        if i>0&&rounding(d[i-1]){e=e.max((d[i-1]+d[i])/2.0);}
+        if i+1<d.len()&&rounding(d[i+1]){e=e.max((d[i]+d[i+1])/2.0);}
         e.min(d[i]+1.0)
     }).filter(|&e|e>0.0).map(|e|f64::from(scale)/e).fold(0.0,f64::max)
 }
@@ -372,7 +434,7 @@ fn sample_entry(t:&Track,e:&Encoded,cols:&[u8])->Result<Vec<u8>>{
     let mut sd=vec![0,0,0,0,0,0,0,1];sd.extend(boxout(b"avc1",&b));Ok(boxout(b"stsd",&sd))
 }
 fn timing(d:&[u32])->Vec<u8>{let mut runs:Vec<(u32,u32)>=vec![];for &x in d{if let Some((n,v))=runs.last_mut(){if *v==x{*n+=1;continue;}}runs.push((1,x));}let mut a=vec![runs.len() as u32];for (n,d) in runs{a.extend([n,d]);}full(b"stts",&a)}
-fn rewrite_track(t:&Track,offsets:&[u32],sizes:&[u32],new:Option<(&Encoded,&[u32],i64,&[u8])>,gone:&[u32],enable:bool)->Result<Vec<u8>>{
+fn rewrite_track(t:&Track,offsets:&[u32],sizes:&[u32],new:Option<(&Encoded,&[u32],i64,&[u8])>,gone:&[u32],enable:bool,grown:Option<&Grown>)->Result<Vec<u8>>{
     let mut st=Vec::new();let old=boxes(t.stbl)?;
     if let Some((e,d,first,cols))=new{st.extend(sample_entry(t,e,cols)?);st.extend(timing(d));
         if first!=0{if first<i32::MIN as i64||first>i32::MAX as i64{return Err("Composition offset out of range".into());}let mut c=vec![1,0,0,0];for x in [1,sizes.len() as u32,first as i32 as u32]{push32(&mut c,x);}st.extend(boxout(b"ctts",&c));}
@@ -389,9 +451,11 @@ fn rewrite_track(t:&Track,offsets:&[u32],sizes:&[u32],new:Option<(&Encoded,&[u32
     let mut tr=vec![];for (tag,v) in boxes(t.raw)?{
         if resized&&tag==b"tapt"{continue;}
         if tag==b"tref"&&!gone.is_empty(){if let Some(r)=filter_tref(v,gone)?{tr.extend(boxout(tag,&r));}continue;}
-        if tag==b"tkhd"&&enable{let mut h=v.to_vec();if let Some(f)=h.get_mut(3){*f|=3;}tr.extend(boxout(tag,&h));continue;}
+        if tag==b"tkhd"&&(enable||grown.is_some()){let mut h=grown.map_or_else(||v.to_vec(),|g|g.tkhd.clone());if enable{if let Some(f)=h.get_mut(3){*f|=3;}}tr.extend(boxout(tag,&h));continue;}
+        if tag==b"edts"{if let Some(e)=grown.and_then(|g|g.elst.as_ref()){let mut ed=vec![];for (tag,v) in boxes(v)?{ed.extend(boxout(tag,if tag==b"elst"{e}else{v}));}tr.extend(boxout(b"edts",&ed));continue;}}
         if tag!=b"mdia"{tr.extend(boxout(tag,v));continue;}
         let mut md=vec![];for (tag,v) in boxes(v)?{
+            if tag==b"mdhd"{if let Some(g)=grown{md.extend(boxout(tag,&g.mdhd));continue;}}
             if tag!=b"minf"{md.extend(boxout(tag,v));continue;}
             let mut mi=vec![];for (tag,v) in boxes(v)?{mi.extend(boxout(tag,if tag==b"stbl"{&st}else{v}));}md.extend(boxout(b"minf",&mi));
         }tr.extend(boxout(b"mdia",&md));
@@ -452,8 +516,19 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     // The only video track must play: one that was disabled is enabled.
     let enable_main=!enabled(traks[main]);
     // Movie duration: the longest track that stays (in the movie timescale).
-    let movie_duration=if gone.is_empty(){None}else{traks.iter().zip(&keep).filter(|x|*x.1).filter_map(|(t,_)|track_duration(t)).max()};
-    let v=tracks.iter().find(|t|t.video).ok_or("No readable video track.")?;let (e,d,first,cols,color_note)=encode(v,s)?;
+    let v=tracks.iter().find(|t|t.video).ok_or("No readable video track.")?;
+    // Repaired final-sample timing made the video longer than its headers: grow them.
+    let mvhd=get(&moov,b"mvhd")?;let movie_scale=u32at(mvhd,if mvhd.first()==Some(&1){20}else{12})?;
+    let grown=match v.grown{Some(n)=>Some(grow_track_headers(traks[main],v.scale,movie_scale,n)?),None=>None};
+    // Movie duration: the longest track that stays (in the movie timescale), when
+    // tracks were left out or the video track grew; never shorter than before
+    // unless tracks were left out.
+    let movie_duration=if gone.is_empty()&&grown.is_none(){None}else{
+        let longest=traks.iter().enumerate().zip(&keep).filter(|x|*x.1).filter_map(|((i,t),_)|if i==main{grown.as_ref().map(|g|g.track_duration).or_else(||track_duration(t))}else{track_duration(t)}).max();
+        let before=if mvhd.first()==Some(&1){u64at(mvhd,24).ok()}else{u32at(mvhd,16).ok().map(u64::from)};
+        if gone.is_empty(){longest.max(before)}else{longest}
+    };
+    let (e,d,first,cols,color_note)=encode(v,s)?;
     let ftyp=boxout(b"ftyp",b"isom\0\0\x02\0isomiso2avc1mp41");
     let track_samples:Vec<Vec<&[u8]>>=tracks.iter().map(|t|if t.video{e.samples.iter().map(Vec::as_slice).collect()}else{t.samples.clone()}).collect();
     let media_len:usize=track_samples.iter().flatten().map(|x|x.len()).sum();
@@ -471,7 +546,7 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
         for (ti,(t,samples)) in tracks.iter().zip(&track_samples).enumerate(){
             let mut offsets=Vec::with_capacity(samples.len());let mut sizes=Vec::with_capacity(samples.len());
             for (si,x) in samples.iter().enumerate(){offsets.push(u32::try_from(base+relative[ti][si]).map_err(|_|"Output too large for 32-bit offsets")?);sizes.push(x.len() as u32);}
-            rebuilt.push(rewrite_track(t,&offsets,&sizes,if t.video{Some((&e,&d,first,&cols))}else{None},&gone,t.video&&enable_main)?);
+            rebuilt.push(rewrite_track(t,&offsets,&sizes,if t.video{Some((&e,&d,first,&cols))}else{None},&gone,t.video&&enable_main,if t.video{grown.as_ref()}else{None})?);
         }
         let mut m=vec![];let mut i=0;let mut k=0;
         for &(tag,v) in &moov{if tag==b"trak"{if keep[k]{m.extend_from_slice(&rebuilt[i]);i+=1;}k+=1;}
@@ -513,11 +588,35 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     Ok(Output{bytes:if skipped{vec![]}else{result},info:Info{extension:"mp4".into(),width:e.ow,height:e.oh,notes,psnr:None,skipped,metadata: Some(MetadataSummary { movie_created_unix, ..Default::default() }),photo_audit:None,losses}})
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn invalid_boxes(){assert!(boxes(b"\0\0\0\x40abcd").is_err());}
-#[test]fn a_zero_final_duration_takes_the_previous_one(){
-    let mut d=vec![20,20,0];settle_final_durations(&mut d).unwrap();assert_eq!(d,vec![20,20,20]);
-    let mut d=vec![20,19,0,0];settle_final_durations(&mut d).unwrap();assert_eq!(d,vec![20,19,19,19]);
-    let mut d=vec![20,21];settle_final_durations(&mut d).unwrap();assert_eq!(d,vec![20,21]);
-    assert!(settle_final_durations(&mut [20,0,20]).is_err());assert!(settle_final_durations(&mut [0,0]).is_err());
+#[test]fn zero_final_durations_follow_the_track_header(){
+    // The header leaves room: the zero samples share it, headers stay (Ok(None)).
+    let mut d=vec![20,20,0];assert_eq!(settle_final_durations(&mut d,60).unwrap(),None);assert_eq!(d,vec![20,20,20]);
+    let mut d=vec![20,19,0,0];assert_eq!(settle_final_durations(&mut d,80).unwrap(),None);assert_eq!(d,vec![20,19,20,21]);
+    // No room (header = known samples only): previous duration, and the track grows.
+    let mut d=vec![20,20,0];assert_eq!(settle_final_durations(&mut d,40).unwrap(),Some(60));assert_eq!(d,vec![20,20,20]);
+    let mut d=vec![20,20,0];assert_eq!(settle_final_durations(&mut d,0).unwrap(),Some(60));
+    // Nothing to repair.
+    let mut d=vec![20,21];assert_eq!(settle_final_durations(&mut d,10).unwrap(),None);assert_eq!(d,vec![20,21]);
+    assert!(settle_final_durations(&mut [20,0,20],60).is_err());assert!(settle_final_durations(&mut [0,0],60).is_err());
+}
+#[test]fn grown_tracks_update_their_duration_headers(){
+    // trak: tkhd v0 (duration 40 at movie timescale 600), optional edts, mdia/mdhd v0 (duration 40 at 600).
+    let tkhd=|d:u32|{let mut t=vec![0u8;84];t[20..24].copy_from_slice(&d.to_be_bytes());t};
+    let mdhd={let mut m=vec![0u8;24];m[12..16].copy_from_slice(&600u32.to_be_bytes());m[16..20].copy_from_slice(&40u32.to_be_bytes());m};
+    let elst=|entries:&[(u32,i32)]|{let mut e=vec![0,0,0,0];e.extend((entries.len() as u32).to_be_bytes());for &(seg,t) in entries{e.extend(seg.to_be_bytes());e.extend(t.to_be_bytes());e.extend([0,1,0,0]);}e};
+    let trak=|edts:Option<Vec<u8>>|[boxout(b"tkhd",&tkhd(40)),edts.map(|e|boxout(b"edts",&boxout(b"elst",&e))).unwrap_or_default(),boxout(b"mdia",&boxout(b"mdhd",&mdhd))].concat();
+    let dur=|b:&[u8],at:usize|u32::from_be_bytes(b[at..at+4].try_into().unwrap());
+    // No edit list: media and track durations grow by the repaired 20 ticks.
+    let g=grow_track_headers(&trak(None),600,600,60).unwrap();
+    assert_eq!((dur(&g.mdhd,16),dur(&g.tkhd,20),g.track_duration),(60,60,60));assert!(g.elst.is_none());
+    // An empty edit then one that plays the media to its end: the last edit grows too.
+    let g=grow_track_headers(&trak(Some(elst(&[(10,-1),(40,0)]))),600,600,60).unwrap();
+    assert_eq!(g.track_duration,60);let e=g.elst.unwrap();assert_eq!((dur(&e,20),dur(&e,8)),(60,10));
+    // A different movie timescale (1000 vs media 600): 20 media ticks are 34 movie ticks (rounded up).
+    let g=grow_track_headers(&trak(None),600,1000,60).unwrap();assert_eq!(g.track_duration,74);
+    // An edit that stops before the end is an explicit cut: it and the track duration stay.
+    let g=grow_track_headers(&trak(Some(elst(&[(20,0)]))),600,600,60).unwrap();
+    assert_eq!((dur(&g.mdhd,16),g.track_duration),(60,40));assert_eq!(dur(g.elst.as_ref().unwrap(),8),20);
 }
 #[test]fn quicktime_zero_terminators_are_not_boxes(){
     let two=[boxout(b"colr",b"nclx\0\x01\0\x01\0\x01"),boxout(b"pasp",&[0,0,0,1,0,0,0,1])].concat();
@@ -574,6 +673,12 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     // A real burst shorter than any window: one or three 240 fps intervals in 30 fps video.
     let mut b=vec![80u32;90];b[45]=10;assert_eq!(level_of(1920,1080,&b,2400),52);
     b[44]=10;b[46]=10;assert_eq!(level_of(1920,1080,&b,2400),52);
+    // One-tick 240 fps intervals at timescale 240 beside 30 fps (8 ticks): a real burst, 5.2, not 120 fps (5.1).
+    let mut c=vec![8u32;60];c[30]=1;assert_eq!(level_of(1920,1080,&c,240),52);
+    c[31]=1;c[32]=1;assert_eq!(level_of(1920,1080,&c,240),52);
+    // Rounding at the edge of a 240 fps run at timescale 600 (2/3 alternating beside 20) still reads as 240 fps.
+    let mut r=vec![20u32;30];r.extend([2,3].repeat(10));r.extend(vec![20u32;30]);assert_eq!(level_of(1920,1080,&r,600),52);
+    assert!((peak_fps(&r,600)-240.0).abs()<1e-9);
     assert_eq!(peak_fps(&[],600),0.0);assert_eq!(peak_fps(&[5],600),0.0);
 }
 /// The level is chosen from presentation timing, which the output follows,
@@ -582,7 +687,7 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     // Decoded at 30 fps (80 ticks at 2400), presented at 240 fps (10 ticks) through
     // signed composition offsets: pts = 10·i.
     let n=16usize;let dur=vec![80u32;n];let pts:Vec<i64>=(0..n as i64).map(|i|10*i).collect();
-    let t=Track{raw:&[],stbl:&[],entry:(&b"avc1"[..],&[][..]),video:true,kind:*b"vide",samples:vec![],desc:vec![],dur:dur.clone(),pts,scale:2400};
+    let t=Track{raw:&[],stbl:&[],entry:(&b"avc1"[..],&[][..]),video:true,kind:*b"vide",samples:vec![],desc:vec![],dur:dur.clone(),pts,scale:2400,grown:None};
     let (out,first)=presentation_durations(&t,80*n as u64).unwrap();assert_eq!(first,0);
     assert!(out[..n-1].iter().all(|&d|d==10));
     assert_eq!(level_for_rate(1920,1080,peak_fps(&dur,2400)),40);

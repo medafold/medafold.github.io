@@ -103,6 +103,40 @@ node tests/video-smoke.mjs "$tmp/retimed.mp4" "$tmp/out.mp4" > "$tmp/info.txt"
 ffmpeg -nostdin -y -v error -xerror -i "$tmp/out.mp4" -f null - 2>&1 | { grep -v "non monotonically\|repeated" || true; }
 level=$(ffprobe -v error -select_streams v:0 -show_entries stream=level -of csv=p=0 "$tmp/out.mp4")
 test "$level" = 51 || { echo "decode 30 / present 240 fps case: H.264 level $level, expected 51" >&2; exit 1; }
+# A final sample with a zero decode duration (some phone muxers): repaired within
+# the declared length, or, when the headers leave no room, with the duration
+# headers and the edit list grown to match. Either way every frame plays.
+ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=size=96x64:rate=12 -t 1 -c:v libx264 "${tags[@]}" -threads 1 "$tmp/whole.mp4"
+for mode in "" --short-headers; do
+  python3 tests/media/zero_final.py "$tmp/whole.mp4" "$tmp/zero.mp4" $mode
+  check "$tmp/zero.mp4"
+  python3 - "$tmp/out.mp4" <<'PY'
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+def find(p, end, path):
+    while p < end:
+        size, kind = struct.unpack('>I4s', b[p:p + 8])
+        if kind == path[0]:
+            return p if len(path) == 1 else find(p + 8, p + size, path[1:])
+        p += size
+    raise SystemExit('missing ' + path[0].decode())
+trak = [b'moov', b'trak']
+mvhd, tkhd, mdhd = find(0, len(b), [b'moov', b'mvhd']), find(0, len(b), trak + [b'tkhd']), find(0, len(b), trak + [b'mdia', b'mdhd'])
+stts = find(0, len(b), trak + [b'mdia', b'minf', b'stbl', b'stts'])
+runs = struct.unpack('>I', b[stts + 12:stts + 16])[0]
+samples = sum(n * d for n, d in (struct.unpack('>II', b[stts + 16 + 8 * k:stts + 24 + 8 * k]) for k in range(runs)))
+media_scale, media = struct.unpack('>II', b[mdhd + 20:mdhd + 28])
+movie_scale, movie = struct.unpack('>II', b[mvhd + 20:mvhd + 28])
+track = struct.unpack('>I', b[tkhd + 28:tkhd + 32])[0]
+assert media == samples, ('mdhd', media, 'samples', samples)
+elst = find(0, len(b), trak + [b'edts', b'elst']) if b.find(b'elst') > 0 else None
+edits = sum(struct.unpack('>I', b[elst + 16 + 12 * k:elst + 20 + 12 * k])[0] for k in range(struct.unpack('>I', b[elst + 12:elst + 16])[0])) if elst else None
+assert track * media_scale >= media * movie_scale - media_scale, ('tkhd', track, 'media', media)
+assert edits is None or edits == track, ('elst', edits, 'tkhd', track)
+assert movie >= track, ('mvhd', movie, 'tkhd', track)
+PY
+  ffprobe -v error -show_entries format=duration -of csv=p=0 "$tmp/out.mp4" | awk '$1 < 0.999 {print "zero final duration case: movie lasts " $1 " s" > "/dev/stderr"; exit 1}'
+done
 # A real out-of-memory abort is recognised as one.
 ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 0.2 -c:v libx264 "${tags[@]}" -threads 1 "$tmp/hd.mov"
 node tests/oom-smoke.mjs "$tmp/hd.mov"
@@ -141,4 +175,4 @@ tracks "$tmp/out.mp4" | grep -q "^1:vide:3:" || { echo "disabled case: $(tracks 
 # An MP4 without a file name extension is still recognized by content.
 cp "$tmp/disabled.mp4" "$tmp/noextension"
 node tests/video-smoke.mjs "$tmp/noextension" "$tmp/out.mp4" > /dev/null
-echo "Video verification: H.264/HEVC, iPhone HLG MOV with timecode, VFR B-frames, fast start, interleaving, audio identity, dropped PCM audio, partial audio loss, second angle with timecode, disabled track, extension-less file, 240 fps VFR level, QuickTime terminators, presentation-timed level, out-of-memory detection passed"
+echo "Video verification: H.264/HEVC, iPhone HLG MOV with timecode, VFR B-frames, fast start, interleaving, audio identity, dropped PCM audio, partial audio loss, second angle with timecode, disabled track, extension-less file, 240 fps VFR level, QuickTime terminators, presentation-timed level, zero final duration (header repair), out-of-memory detection passed"
