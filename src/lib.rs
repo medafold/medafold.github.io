@@ -180,6 +180,17 @@ extern "C" {
     fn report_worker_progress(stage: &str) -> std::result::Result<(), JsValue>;
     #[wasm_bindgen(js_namespace = globalThis, js_name = medafoldReportReference, catch)]
     fn report_worker_reference(bytes: &[u8]) -> std::result::Result<(), JsValue>;
+    #[wasm_bindgen(js_namespace = globalThis, js_name = medafoldReportPanic, catch)]
+    fn report_worker_panic(message: &str) -> std::result::Result<(), JsValue>;
+}
+/// With `panic = "abort"` a panic reaches the browser only as an
+/// `unreachable` trap, the same trap a failed allocation ends in. The hook
+/// hands the panic message to the worker first, so it can tell an engine
+/// bug (message reported) from memory exhaustion (no message).
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(start)]
+fn install_panic_reporter() {
+    std::panic::set_hook(Box::new(|info| { let _ = report_worker_panic(&info.to_string()); }));
 }
 
 #[wasm_bindgen]

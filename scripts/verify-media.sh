@@ -83,6 +83,13 @@ for t, v in boxes(moov):
 print(' '.join(out), f"{movie:.1f}")
 PY
 }
+# iPhone Slo-mo: 240 fps is accepted. Variable frame rate: 1 s at 240 fps then
+# 2 s at 60 fps averages 120 fps (level 4.2 at 720p); the H.264 level must
+# cover the 240 fps part (5.1).
+ffmpeg -nostdin -y -v error -f lavfi -i testsrc2=size=1280x720:rate=240 -t 3 -vf "select='lt(t,1)+not(mod(n,4))'" -fps_mode vfr -c:v libx264 "${tags[@]}" -threads 1 "$tmp/slomo.mov"
+check "$tmp/slomo.mov"
+level=$(ffprobe -v error -select_streams v:0 -show_entries stream=level -of csv=p=0 "$tmp/out.mp4")
+test "$level" = 51 || { echo "VFR 240/60 fps case: H.264 level $level, expected 51" >&2; exit 1; }
 # Lenient conversions: what cannot be carried is left out with a note, and the result stays consistent.
 convert_only() { node tests/video-smoke.mjs "$1" "$tmp/out.mp4" > "$tmp/info.txt"; ffmpeg -nostdin -y -v error -xerror -i "$tmp/out.mp4" -f null -; }
 # QuickTime PCM audio (3 s, longer than the 1 s video): dropped, flagged as lost, movie duration follows the video.
@@ -118,4 +125,4 @@ tracks "$tmp/out.mp4" | grep -q "^1:vide:3:" || { echo "disabled case: $(tracks 
 # An MP4 without a file name extension is still recognized by content.
 cp "$tmp/disabled.mp4" "$tmp/noextension"
 node tests/video-smoke.mjs "$tmp/noextension" "$tmp/out.mp4" > /dev/null
-echo "Video verification: H.264/HEVC, iPhone HLG MOV with timecode, VFR B-frames, fast start, interleaving, audio identity, dropped PCM audio, partial audio loss, second angle with timecode, disabled track, extension-less file passed"
+echo "Video verification: H.264/HEVC, iPhone HLG MOV with timecode, VFR B-frames, fast start, interleaving, audio identity, dropped PCM audio, partial audio loss, second angle with timecode, disabled track, extension-less file, 240 fps VFR level passed"

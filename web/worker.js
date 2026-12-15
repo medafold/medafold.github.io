@@ -2,29 +2,40 @@
 import * as engine from './pkg/medafold.js';
 const ENGINE_BUILD='__MEDAFOLD_ENGINE_BUILD__';
 const {convert_with_progress,convert_with_reference,preview_photo,media_kind,classify_head_bytes}=engine;
+let wasm=null;
 const ready=(async()=>{
  if(!self.crypto?.subtle)throw Error('Secure context required: open Medafold over HTTPS or localhost.');
- await engine.default();
+ wasm=await engine.default();
  if(typeof engine.engine_revision!=='function'||engine.engine_revision()!==ENGINE_BUILD)
   throw Error('WASM engine release mismatch. Open Medafold online and reload.');
  return ENGINE_BUILD;
 })();
 ready.then(revision=>postMessage({type:'ready',revision})).catch(e=>postMessage({type:'fatal',error:String(e)}));
 const sha256=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('');
-// A Rust panic or failed allocation aborts the WASM instance with a trap
-// ("unreachable", "out of memory"), not a readable error. Phones hit this
-// first: name the stage and the likely cause instead of the bare trap text.
+// Failures arrive as different kinds of error; each keeps its original text.
+// - A Rust panic: the panic hook reported its message just before the trap.
+// - An `unreachable` trap without a panic message: Rust aborts that way when
+//   an allocation fails (WASM memory could not grow), i.e. out of memory.
+// - A JS allocation failure (RangeError) while reading or hashing the file.
+// - Any other WASM trap: an engine fault, not attributed to memory.
+let panicMessage=null;
+globalThis.medafoldReportPanic=message=>{panicMessage=String(message);};
+const memoryMiB=()=>{const n=wasm?.memory?.buffer?.byteLength;return n?' at '+Math.round(n/1048576)+' MiB of engine memory':'';};
 const explain=(e,stage)=>{
- const text=String(e?.message||e);
- if(e instanceof WebAssembly.RuntimeError||/out of memory|unreachable|memory access out of bounds/i.test(text))
-  return 'The engine stopped while '+stage.toLowerCase()+' ('+text+'). This usually means the browser ran out of memory for this file. Try the Small profile (smaller output), a shorter clip, or a desktop browser.';
+ const text=String(e?.message||e),during=' while '+stage.toLowerCase();
+ if(panicMessage)return 'Engine error'+during+': '+panicMessage+' ('+text+'). Original kept.';
+ if(e instanceof WebAssembly.RuntimeError&&/unreachable/i.test(text))
+  return 'The engine ran out of memory'+during+memoryMiB()+' ('+text+'). Original kept. Try the Small profile (smaller output), a shorter clip, or a desktop browser.';
+ if(e instanceof RangeError&&/out of memory|allocation failed|could not allocate/i.test(text))
+  return 'The browser ran out of memory'+during+' ('+text+'). Original kept. Try a shorter clip or a desktop browser.';
+ if(e instanceof WebAssembly.RuntimeError)return 'Engine fault'+during+' ('+text+'). Original kept.';
  if(e?.name==='NotReadableError'||e?.name==='NotFoundError')
-  return 'The browser could not read the file ('+text+'). Add it again and retry.';
+  return 'The browser could not read the file'+during+' ('+(e.name+': '+text)+'). Add it again and retry.';
  return text;
 };
 self.onmessage=async ({data:m})=>{
  if(!['preview','convert','source','kind'].includes(m.type))return;
- let result,stage='Starting';
+ let result,stage='Starting';panicMessage=null;
  const progress=s=>{stage=String(s);postMessage({type:'progress',id:m.id,stage});};
  try{
   await ready;

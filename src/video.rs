@@ -261,6 +261,18 @@ fn level_for_rate(w:u32,h:u32,fps:f64)->u8{
     const MAX:[(u8,f64);11]=[(30,40_500.0),(31,108_000.0),(32,216_000.0),(40,245_760.0),(42,522_240.0),(50,589_824.0),(51,983_040.0),(52,2_073_600.0),(60,4_177_920.0),(61,8_355_840.0),(62,16_711_680.0)];
     MAX.iter().find(|&&(_,m)|mbps<=m*1.001).map_or(62,|&(l,_)|l)
 }
+/// Highest picture rate the clip reaches. H.264 level limits apply to the
+/// interval between consecutive pictures, not to the clip average, so a
+/// variable-frame-rate clip (a 240 fps Slo-mo section inside 60 fps video)
+/// needs the level of its fastest part. The rate is taken over runs of
+/// `PEAK_WINDOW` pictures so that a single timestamp rounded one tick short
+/// (common with camera timescales such as 600) does not raise the level.
+const PEAK_WINDOW:usize=8;
+fn peak_fps(dur:&[u32],scale:u32)->f64{
+    let k=PEAK_WINDOW.min(dur.len());if k==0{return 0.0;}
+    dur.windows(k).map(|w|w.iter().map(|&d|u64::from(d)).sum::<u64>()).filter(|&t|t>0)
+        .map(|t|k as f64*f64::from(scale)/t as f64).fold(0.0,f64::max)
+}
 fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>,Option<String>)>{
     let b=t.entry.1;let w=u16at(b,24)? as u32;let h=u16at(b,26)? as u32;
     if w==0||h==0||w%2!=0||h%2!=0||w.max(h)>4096||u64::from(w)*u64::from(h)>9_000_000{return Err("Video must be even-sized and no larger than 4K.".into());}
@@ -274,7 +286,7 @@ fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>,Option<Str
     // 240 fps: iPhone Slo-mo records at 120 or 240 fps.
     if fps<1.0||fps>240.5||total as f64/t.scale as f64>600.0{return Err("Supported video range: 1–240 fps, up to 10 minutes.".into());}
     let mut cfg=EncoderConfig::new(ow as usize,oh as usize);cfg.qp=s.video_qp;cfg.bitrate=s.video_bitrate;cfg.framerate=fps as f32;cfg.gop_size=(fps*2.0).round() as u32;cfg.mbtree=false;cfg.bframes=0;cfg.preset=match s.video_preset.as_str(){"fast"=>Preset::Fast,"quality"=>Preset::Quality,_=>Preset::Balanced};
-    cfg.level_idc=cfg.level_idc.max(level_for_rate(ow,oh,fps));
+    cfg.level_idc=cfg.level_idc.max(level_for_rate(ow,oh,peak_fps(&t.dur,t.scale).max(fps)));
     let enc=Encoder::new(cfg).map_err(|e|e.to_string())?;
     let mut out=Encoded{samples:vec![],bytes:0,keys:vec![],sps:vec![],pps:vec![],enc,w,h,ow,oh};
     if matches!(t.entry.0,b"avc1"|b"avc3"){
@@ -487,5 +499,16 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     assert!(filter_tref(&boxout(b"tmcd",&[0,0,0,5]),&[5]).unwrap().is_none());
     let mvhd=[&[0u8;16][..],&100u32.to_be_bytes(),&[9;80]].concat();
     assert_eq!(&with_duration(&mvhd,42).unwrap()[16..20],&42u32.to_be_bytes());
-}#[test]fn level_follows_macroblock_rate(){assert_eq!(level_for_rate(1920,1080,30.0),40);assert_eq!(level_for_rate(1920,1080,60.0),42);assert_eq!(level_for_rate(1920,1080,240.0),52);assert_eq!(level_for_rate(3840,2160,30.0),51);assert_eq!(level_for_rate(1280,720,30.0),31);}
+}#[test]fn level_follows_the_fastest_part_of_the_clip(){
+    // 1 s at 240 fps then 2 s at 60 fps (timescale 2400): the average is 120 fps,
+    // which would select level 5.1; the 240 fps section needs 5.2.
+    let mut d=vec![10u32;240];d.extend(vec![40u32;120]);
+    let avg=d.len() as f64*2400.0/d.iter().map(|&x|f64::from(x)).sum::<f64>();
+    assert!((avg-120.0).abs()<1e-9);assert_eq!(level_for_rate(1920,1080,avg),51);
+    assert!((peak_fps(&d,2400)-240.0).abs()<1e-9);assert_eq!(level_for_rate(1920,1080,peak_fps(&d,2400)),52);
+    // A lone timestamp one tick short (iPhone 30 fps, timescale 600) is not a new rate.
+    let mut j=vec![20u32;300];j[100]=19;j[101]=21;assert!(peak_fps(&j,600)<30.2);
+    assert_eq!(peak_fps(&[],600),0.0);assert!((peak_fps(&[20,20],600)-30.0).abs()<1e-9);
+}
+#[test]fn level_follows_macroblock_rate(){assert_eq!(level_for_rate(1920,1080,30.0),40);assert_eq!(level_for_rate(1920,1080,60.0),42);assert_eq!(level_for_rate(1920,1080,240.0),52);assert_eq!(level_for_rate(3840,2160,30.0),51);assert_eq!(level_for_rate(1280,720,30.0),31);}
 #[test]fn annex_split(){assert_eq!(nal_units(b"\0\0\x01\x67\x22\0\0\0\x01\x68"),vec![&b"\x67\x22"[..],&b"\x68"[..]]);}}

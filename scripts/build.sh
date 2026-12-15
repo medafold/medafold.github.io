@@ -33,5 +33,6 @@ node --check dist/sw.js
 node tests/wasm-smoke.mjs
 python3 tests/photo-fixtures.py
 node tests/timeout-unit.mjs
+node tests/errors-unit.mjs
 node tests/release-unit.mjs
 python3 tests/release-assemble.py
