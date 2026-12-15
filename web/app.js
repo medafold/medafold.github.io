@@ -92,7 +92,7 @@ function openChannel(){
   if(!['result','error'].includes(m.type))return;
   clearInterval(t.timer);c.task=null;m.type==='error'?t.reject(Error(m.error)):t.resolve(m);
  };
- w.onerror=e=>{if(channel===c){engineStatus('failed','Engine unavailable');closeChannel(e.message||'WASM worker stopped; possible memory limit.');}};
+ w.onerror=e=>{if(channel===c){engineStatus('failed','Engine unavailable');closeChannel((e.message||'The engine stopped')+(c.task?' while '+c.task.stage.toLowerCase():'')+'. This usually means the browser ran out of memory for this file. Try the Small profile (smaller output), a shorter clip, or a desktop browser.');}};
  w.onmessageerror=()=>{if(channel===c){engineStatus('failed','Engine unavailable');closeChannel('Could not receive a worker message. Please retry.');}};
  c.ready.catch(()=>{});return c;
 }
@@ -405,10 +405,12 @@ $('start').onclick=async()=>{
     // A result missing content of the original (audio, animation, images) is never saved automatically.
     if(e.info.losses?.length){e.state='Review: '+lossText(e.info.losses);msg(e.file.name+': the new file has '+lossText(e.info.losses)+'. Not saved automatically; check Info, then save it yourself if acceptable.');}
     else if(e.config.autoSave&&(e.dir||dest))await save(e);else if(singleDownload){downloadEntry(e);e.state='Downloaded';}}
-  }catch(err){e.error=String(err.message||err);e.state=cancelling?'Cancelled':e.error.startsWith('Timed out')?'Timed out':'Error';e.preview=null;e.autoPreviewBlocked=true;e.previewError=e.error;if(!e.sourcePreview)e.sourceError=e.error;}
+  }catch(err){e.error=String(err.message||err);e.state=cancelling?'Cancelled':e.error.startsWith('Timed out')?'Timed out':'Error';e.preview=null;e.autoPreviewBlocked=true;e.previewError=e.error;if(!e.sourcePreview)e.sourceError=e.error;if(!cancelling)msg(e.file.name+': '+e.error);}
   finally{closeChannel();$('preview-elapsed').hidden=true;render();}
  }
- running=false;previewMessage='';render();msg(cancelling?'Batch cancelled. Completed files are available.':retainedBytes()>400*1024*1024?'Output memory budget reached. Save and remove completed files.':'Batch finished. Review file info and quality.');restartIdle();schedulePreview();
+ // A failure stays in the status line: on phones the per-file note and Info tab are easy to miss.
+ const failed=pending.filter(e=>['Error','Timed out'].includes(e.state));
+ running=false;previewMessage='';render();msg(cancelling?'Batch cancelled. Completed files are available.':retainedBytes()>400*1024*1024?'Output memory budget reached. Save and remove completed files.':failed.length?(failed.length===1&&pending.length===1?'':failed.length+' of '+pending.length+' file(s) failed. ')+failed[0].file.name+': '+failed[0].error:'Batch finished. Review file info and quality.');restartIdle();schedulePreview();
 };
 $('cancel').onclick=()=>{cancelling=true;closeChannel('Cancelled by user');msg('Cancelling after any active file write…');};
 $('clear').onclick=()=>{if(!running&&!entries.some(e=>e.saving)){clearPreviewJob();entries=[];select(null);render();msg('Workspace cleared. Saved files are unaffected.');restartIdle();}};

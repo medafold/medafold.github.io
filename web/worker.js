@@ -11,10 +11,21 @@ const ready=(async()=>{
 })();
 ready.then(revision=>postMessage({type:'ready',revision})).catch(e=>postMessage({type:'fatal',error:String(e)}));
 const sha256=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('');
+// A Rust panic or failed allocation aborts the WASM instance with a trap
+// ("unreachable", "out of memory"), not a readable error. Phones hit this
+// first: name the stage and the likely cause instead of the bare trap text.
+const explain=(e,stage)=>{
+ const text=String(e?.message||e);
+ if(e instanceof WebAssembly.RuntimeError||/out of memory|unreachable|memory access out of bounds/i.test(text))
+  return 'The engine stopped while '+stage.toLowerCase()+' ('+text+'). This usually means the browser ran out of memory for this file. Try the Small profile (smaller output), a shorter clip, or a desktop browser.';
+ if(e?.name==='NotReadableError'||e?.name==='NotFoundError')
+  return 'The browser could not read the file ('+text+'). Add it again and retry.';
+ return text;
+};
 self.onmessage=async ({data:m})=>{
  if(!['preview','convert','source','kind'].includes(m.type))return;
- let result;
- const progress=stage=>postMessage({type:'progress',id:m.id,stage:String(stage)});
+ let result,stage='Starting';
+ const progress=s=>{stage=String(s);postMessage({type:'progress',id:m.id,stage});};
  try{
   await ready;
   // Content classification by the engine itself: only the file head is read.
@@ -42,6 +53,6 @@ self.onmessage=async ({data:m})=>{
   progress('Calculating output SHA-256');
   const hash=output.length?await sha256(output):null;
   postMessage({type:'result',id:m.id,info,originalHash,hash,output},[output.buffer]);
- }catch(e){postMessage({type:'error',id:m.id,error:String(e)});}
+ }catch(e){postMessage({type:'error',id:m.id,error:explain(e,stage)});}
  finally{delete globalThis.medafoldReportProgress;delete globalThis.medafoldReportReference;result?.free();}
 };
