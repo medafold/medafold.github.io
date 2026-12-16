@@ -176,6 +176,7 @@ with sync_playwright() as p:
             return out.read_bytes()
     mp4 = ffmpeg('-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=12', '-t', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', 'clip.mp4')
     pcm = ffmpeg('-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=12', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'pcm_s16le', 'pcm.mov')
+    fast = ffmpeg('-f', 'lavfi', '-i', 'testsrc2=size=96x64:rate=300', '-t', '0.5', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', 'fast.mov')
     kinds = browser.new_context(viewport={'width':1280,'height':800}, accept_downloads=True)
     kp = kinds.new_page()
     kp.on('pageerror', lambda e: errors.append(str(e)))
@@ -217,6 +218,23 @@ with sync_playwright() as p:
         kp.locator('#start').click()
     assert dl.value.suggested_filename.endswith('.mp4')
     expect(kp.locator('#queue')).to_contain_text('Unsupported', timeout=60000)
+    # Failures and unsupported files stay in the status line after the batch.
+    expect(kp.locator('#notice')).to_contain_text('1 file(s) not supported. notes: ')
+    kp.locator('#clear').click()
+    # A lone unsupported file: its reason is shown as soon as it is identified; there is nothing to compress.
+    kp.locator('#files').set_input_files({'name':'notes','mimeType':'','buffer':b'just some text, not media'})
+    expect(kp.locator('#notice')).to_contain_text('notes: Unrecognized file content', timeout=60000)
+    expect(kp.locator('#start')).to_be_disabled()
+    kp.locator('#clear').click()
+    kp.locator('#files').set_input_files([{'name':'clip.mp4','mimeType':'video/mp4','buffer':mp4},{'name':'notes','mimeType':'','buffer':b'just some text, not media'}])
+    kp.locator('#start').click()
+    expect(kp.locator('#notice')).to_contain_text('1 file(s) not supported. notes: ', timeout=120000)
+    kp.locator('#clear').click()
+    kp.locator('#files').set_input_files({'name':'fast.mov','mimeType':'video/quicktime','buffer':fast})
+    expect(kp.locator('#selected-subtitle')).to_contain_text('Video', timeout=60000)
+    kp.locator('#start').click()
+    expect(kp.locator('#notice')).to_contain_text('fast.mov: Supported video range: 1–240 fps', timeout=120000)
+    expect(kp.locator('#selected-subtitle')).to_contain_text('Error')
     kinds.close()
     assert not errors, errors
     # A deliberately stalled worker must time out without relaxing CSP or
@@ -266,4 +284,4 @@ with sync_playwright() as p:
     expect(insecure.locator('#engine')).to_contain_text('Secure context required')
     insecure_browser.close()
 server.shutdown()
-print('Content classification, kind-aware preview cache, no auto-save on lost audio, strict Auto exact output, retained originals, preset values, actual WASM preview, matching download, metadata inspector, offline reload and mobile controls passed')
+print('Content classification, kind-aware preview cache, no auto-save on lost audio, strict Auto exact output, retained originals, preset values, actual WASM preview, matching download, metadata inspector, offline reload, mobile controls and failure reporting passed')

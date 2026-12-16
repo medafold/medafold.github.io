@@ -82,7 +82,7 @@ function openChannel(){
  w.onmessage=({data:m})=>{
   if(channel!==c)return;
   if(m.type==='ready'&&m.revision!==ENGINE_BUILD){closeChannel('Engine release mismatch. Open Medafold online and reload to install the current release.');engineStatus('failed','Update required');return;}
-  if(m.type==='ready'){clearTimeout(c.startTimer);ready=true;engineStatus('ready','Engine ready');$('engine').title='Rust/WASM release '+ENGINE_BUILD;resolveReady();render();return;}
+  if(m.type==='ready'){clearTimeout(c.startTimer);ready=true;c.started=true;engineStatus('ready','Engine ready');$('engine').title='Rust/WASM release '+ENGINE_BUILD;resolveReady();render();return;}
   if(m.type==='fatal'){closeChannel(String(m.error));engineStatus('failed','Engine unavailable');return;}
   if(!c.task||m.id!==c.task.id)return;
   const t=c.task;
@@ -92,7 +92,13 @@ function openChannel(){
   if(!['result','error'].includes(m.type))return;
   clearInterval(t.timer);c.task=null;m.type==='error'?t.reject(Error(m.error)):t.resolve(m);
  };
- w.onerror=e=>{if(channel===c){engineStatus('failed','Engine unavailable');closeChannel(e.message||'WASM worker stopped; possible memory limit.');}};
+ // A worker that never became ready failed to load (missing or blocked
+ // module, unsupported browser); one that stops mid-task with no message was
+ // ended by the browser, which on phones is usually its memory limit.
+ w.onerror=e=>{if(channel!==c)return;engineStatus('failed','Engine unavailable');
+  const detail=e.message||'';
+  closeChannel(!c.started?'The engine could not start'+(detail?': '+detail:' (its script failed to load)')+'. Reload the page online and retry.'
+   :'The engine worker stopped'+(c.task?' while '+c.task.stage.toLowerCase():'')+(detail?': '+detail+'.':' without an error message; the browser may have ended it, for example for using too much memory. Try the Small profile, a shorter clip, or a desktop browser.'));};
  w.onmessageerror=()=>{if(channel===c){engineStatus('failed','Engine unavailable');closeChannel('Could not receive a worker message. Please retry.');}};
  c.ready.catch(()=>{});return c;
 }
@@ -383,6 +389,19 @@ $('inspector').addEventListener('keydown',e=>{
  else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}
 });
 $('settings-toggle').onclick=()=>settingsOpen(!$('inspector').classList.contains('open'));$('close-settings').onclick=()=>settingsOpen(false);document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('inspector').classList.contains('open'))settingsOpen(false);});
+// Status line after a batch: failures and unsupported files stay visible
+// there, because on phones the per-file note and the Info tab are easy to
+// miss. `processed` are the files this batch tried to convert; unsupported
+// files in the queue are never converted and are reported with them.
+function batchProblems(processed){
+ const failed=processed.filter(e=>e.kind!=='unsupported'&&['Error','Timed out'].includes(e.state));
+ const refused=entries.filter(e=>e.kind==='unsupported');
+ const first=failed[0]||refused[0];if(!first)return null;
+ const reason=first.file.name+': '+(first.error||KIND_ERROR+'.');
+ if(failed.length+refused.length===1&&entries.length===1)return reason;
+ const tried=processed.filter(e=>e.kind!=='unsupported').length;
+ return [failed.length?failed.length+' of '+tried+' file(s) failed':'',refused.length?refused.length+' file(s) not supported':''].filter(Boolean).join('; ')+'. '+reason;
+}
 $('start').onclick=async()=>{
  if(running)return;const conf=settings();if(!valid(conf)){msg('Invalid bitrate.');return;}
  clearPreviewJob();running=true;cancelling=false;render();
@@ -390,7 +409,7 @@ $('start').onclick=async()=>{
  for(const e of entries){if(e.kind||cancelling)continue;try{await classify(e);}catch(err){e.error='Could not identify the file: '+(err.message||err);e.state='Error';}}
  closeChannel();render();
  const pending=entries.filter(e=>eligible(e,conf));const singleDownload=entries.length===1&&pending.length===1&&conf.autoSave&&!pending[0].dir&&!dest;
- if(!pending.length){for(const e of entries.filter(needsSave)){if(cancelling)break;await save(e,true);}running=false;render();return;}
+ if(!pending.length){for(const e of entries.filter(needsSave)){if(cancelling)break;await save(e,true);}running=false;render();const problems=cancelling?null:batchProblems([]);if(problems)msg(problems);return;}
  for(const e of pending){
   if(cancelling)break;if(retainedBytes()>400*1024*1024){msg('Output memory limit reached. Save and remove completed files before resuming.');break;}
   if(!e.kind){try{await classify(e);}catch(err){e.error='Could not identify the file: '+(err.message||err);e.state=cancelling?'Cancelled':'Error';closeChannel();render();continue;}}
@@ -405,10 +424,10 @@ $('start').onclick=async()=>{
     // A result missing content of the original (audio, animation, images) is never saved automatically.
     if(e.info.losses?.length){e.state='Review: '+lossText(e.info.losses);msg(e.file.name+': the new file has '+lossText(e.info.losses)+'. Not saved automatically; check Info, then save it yourself if acceptable.');}
     else if(e.config.autoSave&&(e.dir||dest))await save(e);else if(singleDownload){downloadEntry(e);e.state='Downloaded';}}
-  }catch(err){e.error=String(err.message||err);e.state=cancelling?'Cancelled':e.error.startsWith('Timed out')?'Timed out':'Error';e.preview=null;e.autoPreviewBlocked=true;e.previewError=e.error;if(!e.sourcePreview)e.sourceError=e.error;}
+  }catch(err){e.error=String(err.message||err);e.state=cancelling?'Cancelled':e.error.startsWith('Timed out')?'Timed out':'Error';e.preview=null;e.autoPreviewBlocked=true;e.previewError=e.error;if(!e.sourcePreview)e.sourceError=e.error;if(!cancelling)msg(e.file.name+': '+e.error);}
   finally{closeChannel();$('preview-elapsed').hidden=true;render();}
  }
- running=false;previewMessage='';render();msg(cancelling?'Batch cancelled. Completed files are available.':retainedBytes()>400*1024*1024?'Output memory budget reached. Save and remove completed files.':'Batch finished. Review file info and quality.');restartIdle();schedulePreview();
+ running=false;previewMessage='';render();msg(cancelling?'Batch cancelled. Completed files are available.':retainedBytes()>400*1024*1024?'Output memory budget reached. Save and remove completed files.':batchProblems(pending)||'Batch finished. Review file info and quality.');restartIdle();schedulePreview();
 };
 $('cancel').onclick=()=>{cancelling=true;closeChannel('Cancelled by user');msg('Cancelling after any active file write…');};
 $('clear').onclick=()=>{if(!running&&!entries.some(e=>e.saving)){clearPreviewJob();entries=[];select(null);render();msg('Workspace cleared. Saved files are unaffected.');restartIdle();}};
