@@ -302,23 +302,27 @@ pub(crate) fn smallest_exact(b: &[u8]) -> Result<Exact, OptError> {
     // considered (and verified) instead, exactly as if both had been verified
     // up front.
     let mut a = optimize_unverified(b);
-    let mut t = coef::optimize_unverified(b);
+    let (mut t, mut im) = match coef::optimize_unverified(b) { Ok((o, im)) => (Ok(o), Some(im)), Err(e) => (Err(e), None) };
     loop {
-        let (la, lt) = (a.as_ref().map(|o| o.bytes.len()).ok(), t.as_ref().map(|o| o.0.bytes.len()).ok());
+        let (la, lt) = (a.as_ref().map(|o| o.bytes.len()).ok(), t.as_ref().map(|o| o.bytes.len()).ok());
         match (la, lt) {
             // Ties go to the in-place result, as `min_by_key` keeps the first.
             (Some(x), y) if y.is_none_or(|y| x <= y) => {
+                // The transcoder's decoded coefficients are not needed unless
+                // this fails: free them first, so they never coexist with the
+                // two coefficient sets this verification decodes.
+                im = None;
                 if let Err(e) = verify_coefficients(b, &a.as_ref().expect("Some").bytes) { a = Err(e); continue; }
             }
             (_, Some(_)) => {
-                let (o, im) = t.as_ref().expect("Some");
-                if let Err(e) = coef::verify(b, im, &o.bytes) { t = Err(e); continue; }
+                let src = match im.take() { Some(x) => x, None => coef::decode(b)? };
+                if let Err(e) = coef::verify(b, &src, &t.as_ref().expect("Some").bytes) { t = Err(e); continue; }
             }
             _ => {}
         }
         break;
     }
-    let t = t.map(|(o, _)| o);
+    drop(im);
     let mut c: Vec<Exact> = Vec::new();
     if let Ok(o) = &a {
         c.push(Exact { bytes: o.bytes.clone(), layout: "baseline", notes: vec![],

@@ -372,8 +372,8 @@ pub(crate) fn evaluate(a: &Image, b: &Image) -> Result<Metrics, String> { evalua
 
 /// Reference-only per-tile results, computed by the first evaluation against
 /// a reference and reused, bit for bit, by later ones (the quality search
-/// compares several candidates with the same prepared reference). 40 bytes
-/// per 8x8 tile; not kept above `CACHE_MAX_PIXELS`.
+/// compares several candidates with the same prepared reference). At most
+/// `cache_bytes(w, h)`; not kept above `CACHE_MAX_PIXELS`.
 pub(crate) struct Cache {
     enabled: bool, key: (usize, usize, usize), tiles: Vec<RefTile>, quiet_bands: Vec<bool>,
     /// Faint-detail pixels of the reference, in visiting order: band row
@@ -397,8 +397,25 @@ struct RefTile {
     /// Any strong reference edge; smooth tile (max gradient below SMOOTH).
     strong: bool, smooth: bool,
 }
-const CACHE_MAX_PIXELS: usize = 24_000_000;
+/// Above this the search's peak is already large (a 24 MP 4:4:4 re-encode
+/// peaks near 400 MiB in WASM), so the cache is not added to it; at 12 MP
+/// phone sizes it is at most about 19 MiB.
+const CACHE_MAX_PIXELS: usize = 13_000_000;
+/// Upper bound of what a `Cache` holds for a `w` x `h` reference (any channel
+/// count): one `RefTile` per 8x8 tile, at most one detail entry per 16
+/// pixels, and two small per-band arrays. Zero above `CACHE_MAX_PIXELS`,
+/// where nothing is cached.
+pub(crate) fn cache_bytes(w: u32, h: u32) -> u64 {
+    let (w, h) = (u64::from(w), u64::from(h));
+    if w * h > CACHE_MAX_PIXELS as u64 { return 0; }
+    let tiles = w.div_ceil(8) * h.div_ceil(8) * std::mem::size_of::<RefTile>() as u64;
+    let detail = (w * h / 16).max(64) * (std::mem::size_of::<u32>() + std::mem::size_of::<f64>()) as u64;
+    let bands = h.div_ceil(8) * (std::mem::size_of::<bool>() + std::mem::size_of::<u32>()) as u64;
+    tiles + detail + bands
+}
 impl Cache {
+    /// A cache when `allowed`, else one that never stores anything.
+    pub(crate) fn when(allowed: bool) -> Cache { if allowed { Cache::new() } else { Cache::off() } }
     pub(crate) fn new() -> Cache { Cache { enabled: true, key: (0, 0, 0), tiles: Vec::new(), quiet_bands: Vec::new(), detail_ok: false, dpos: Vec::new(), dval: Vec::new(), band_detail: Vec::new(), cap: None } }
     fn off() -> Cache { Cache { enabled: false, ..Cache::new() } }
 }
@@ -648,6 +665,13 @@ pub(crate) fn evaluate_cached(a: &Image, b: &Image, cache: &mut Cache) -> Result
                     r.0 += v * v; r.1 += d * d; r.2 += 1;
                     if fill && cache.detail_ok {
                         if cache.dpos.len() < detail_cap {
+                            // Grow by doubling, but never past the cap, so the
+                            // allocation stays within `cache_bytes`.
+                            if cache.dpos.len() == cache.dpos.capacity() {
+                                let add = cache.dpos.len().max(1024).min(detail_cap - cache.dpos.len());
+                                cache.dpos.reserve_exact(add);
+                                cache.dval.reserve_exact(add);
+                            }
                             cache.dpos.push(((x << 3) | (k - 1)) as u32);
                             cache.dval.push(v);
                             cache.band_detail[y0 / 8] += 1;
@@ -941,6 +965,10 @@ mod tests {
                     assert_eq!(format!("{:?}", evaluate_cached(&x, &y, &mut cache).unwrap()), format!("{:?}", reference::evaluate(&x, &y).unwrap()), "{w}x{h}x{c} cap {cap:?}");
                 }
             }
+            // What the cache holds stays within the bound the budget counts.
+            let held = cache.tiles.capacity() * std::mem::size_of::<RefTile>() + cache.dpos.capacity() * 4 + cache.dval.capacity() * 8
+                + cache.quiet_bands.capacity() + cache.band_detail.capacity() * 4;
+            assert!(held as u64 <= cache_bytes(*w as u32, *h as u32), "{w}x{h}x{c}: {held} > {}", cache_bytes(*w as u32, *h as u32));
             }
         }
     }

@@ -154,7 +154,9 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
     // Highest quality whose 4:2:0 candidate failed a guard.
     let mut fail420: Option<u8> = None;
     // Reference-only metric work is done once and reused by every trial.
-    let mut metric_cache = quality::Cache::new();
+    // Its memory is part of `budget::adaptive_estimate`; when that would not
+    // fit, trials are evaluated without it (identical metrics).
+    let mut metric_cache = quality::Cache::when(budget::metric_cache_fits(w, h, channels as u64));
     let result = drive(&plan, |q| -> Result<Evaluated<Candidate>, String> {
         let samplings: &[Option<Sampling>] = if !color { &[None] }
             else if fail420.is_some_and(|f| q <= f) { &[Some(Sampling::S444)] }

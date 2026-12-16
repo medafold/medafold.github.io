@@ -612,22 +612,27 @@ pub(crate) fn optimize_unverified(b: &[u8]) -> Result<(Transcoded, Image), OptEr
     let mut head = vec![0xff, 0xd8];
     for &(s, e) in &im.keep { head.extend_from_slice(&b[s..e]); }
     let trailer = &b[im.end..];
-    let mut best: Option<(Vec<u8>, &'static str)> = None;
+    let mut best: Option<&'static str> = None;
+    // The result buffer is allocated before the masks (and only a result
+    // smaller than the source is used, so it rarely grows): freeing the masks
+    // then leaves no hole below it, which matters to the WASM allocator, whose
+    // memory never shrinks and which places the verification's decode next.
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let masks = Masks::new(&im);
     for (script, baseline, layout) in scripts(im.geo.comps.len()) {
         let body = encode(&im, &masks, &script, baseline, false)?;
-        if best.as_ref().is_some_and(|(x, _)| head.len() + body.len() + 2 + trailer.len() >= x.len()) { continue; }
-        let mut out = Vec::with_capacity(head.len() + body.len() + 2 + trailer.len());
+        if best.is_some() && head.len() + body.len() + 2 + trailer.len() >= out.len() { continue; }
+        out.clear();
         out.extend_from_slice(&head);
         out.extend_from_slice(&body);
         out.extend_from_slice(&[0xff, 0xd9]);
         let primary_end = out.len();
         out.extend_from_slice(trailer);
         rewrite_mpf(b, im.end, &mut out, primary_end)?;
-        best = Some((out, layout));
+        best = Some(layout);
     }
     drop(masks);
-    let (bytes, layout) = best.ok_or(OptError::NoGain)?;
+    let (bytes, layout) = (out, best.ok_or(OptError::NoGain)?);
     if bytes.len() >= b.len() { return Err(OptError::NoGain); }
     let t = Transcoded { bytes, layout, source_progressive: im.progressive, source_scans: im.scans, components: im.geo.comps.len(), sampling: im.sampling(), dropped_restart: im.restart };
     Ok((t, im))
