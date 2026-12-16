@@ -227,7 +227,8 @@ fn settle_final_durations(dur:&mut [u32],header:u64)->Result<Option<u64>>{
 /// duration) ended, i.e. on the zero-length final picture: it then shows that
 /// picture for its repaired duration. An edit that stops earlier is an
 /// explicit cut, and one that already plays past that end gave the picture a
-/// duration of its own; both stay, and so does the track duration.
+/// duration of its own; both stay, and so does the track duration. So does an
+/// edit whose media rate is not 1x (a dwell or a speed change).
 struct Grown{mdhd:Vec<u8>,tkhd:Vec<u8>,elst:Option<Vec<u8>>,track_duration:u64}
 fn put_duration(b:&mut [u8],at32:usize,at64:usize,d:u64)->Result<()>{
     match b.first(){
@@ -254,10 +255,13 @@ fn grow_track_headers(trak:&[u8],media_scale:u32,movie_scale:u32,g:Growth)->Resu
                 let at=8+(n-1)*size;
                 let seg=if v1{u64at(e,at)?}else{u64::from(u32at(e,at)?)};
                 let start=if v1{u64at(e,at+8)? as i64}else{i64::from(u32at(e,at+4)? as i32)};
+                // Media rate (16.16): only a 1x edit maps its duration onto the
+                // media one for one; a dwell or speed change is left as it is.
+                let normal=u32at(e,at+if v1{16}else{8})?==0x0001_0000;
                 // Stops on the old presentation end (within rounding).
                 let end=start.saturating_add(i64::try_from((u128::from(seg)*u128::from(media_scale)/u128::from(movie_scale.max(1))) as u64).unwrap_or(i64::MAX));
                 let slack=i64::from(media_scale/movie_scale.max(1))+1;
-                let to_end=start>=0&&shown>0&&end.saturating_add(slack)>=g.old_end&&end<=g.old_end.saturating_add(slack);
+                let to_end=normal&&start>=0&&shown>0&&end.saturating_add(slack)>=g.old_end&&end<=g.old_end.saturating_add(slack);
                 if to_end{let seg=seg+shown;if v1{e[at..at+8].copy_from_slice(&seg.to_be_bytes());}else{e[at..at+4].copy_from_slice(&u32::try_from(seg).map_err(|_|"Edit duration out of range")?.to_be_bytes());}}
                 to_end.then_some(shown)
             }
@@ -668,6 +672,16 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     // An edit already playing past that end gave the picture its time: it stays.
     let g=grow_track_headers(&trak(Some(elst(&[(40,0)]))),600,600,Growth{media:40,old_end:20,new_end:40}).unwrap();
     assert_eq!((g.track_duration,dur(g.elst.as_ref().unwrap(),8)),(40,40));
+    // Media rate other than 1x: a half-speed edit of 40 movie ticks plays 20
+    // media ticks, stopping on the old end only if read as 1x. It stays.
+    let rated=|seg:u32,rate:u32|{let mut e=elst(&[(seg,0)]);e[16..20].copy_from_slice(&rate.to_be_bytes());e};
+    for rate in [0x8000,0,0x2_0000]{
+        let g=grow_track_headers(&trak(Some(rated(40,rate))),600,600,Growth{media:60,old_end:40,new_end:60}).unwrap();
+        assert_eq!((g.track_duration,dur(g.elst.as_ref().unwrap(),8)),(40,40),"rate {rate:#x}");
+    }
+    // The same edit at 1x grows, so the rate is what keeps the others.
+    let g=grow_track_headers(&trak(Some(rated(40,0x1_0000))),600,600,Growth{media:60,old_end:40,new_end:60}).unwrap();
+    assert_eq!((g.track_duration,dur(g.elst.as_ref().unwrap(),8)),(60,60));
 }
 #[test]fn quicktime_zero_terminators_are_not_boxes(){
     let two=[boxout(b"colr",b"nclx\0\x01\0\x01\0\x01"),boxout(b"pasp",&[0,0,0,1,0,0,0,1])].concat();
