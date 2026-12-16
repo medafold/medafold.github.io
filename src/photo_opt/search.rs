@@ -153,6 +153,8 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
     let a = quality::Image { width: w as usize, height: h as usize, channels, data: &reference };
     // Highest quality whose 4:2:0 candidate failed a guard.
     let mut fail420: Option<u8> = None;
+    // Reference-only metric work is done once and reused by every trial.
+    let mut metric_cache = quality::Cache::new();
     let result = drive(&plan, |q| -> Result<Evaluated<Candidate>, String> {
         let samplings: &[Option<Sampling>] = if !color { &[None] }
             else if fail420.is_some_and(|f| q <= f) { &[Some(Sampling::S444)] }
@@ -169,7 +171,7 @@ pub(crate) fn adaptive_jpeg(src: &Source, s: &Settings, progress: &mut dyn FnMut
             let cand = if color { decoded.into_rgb8().into_raw() } else { decoded.into_luma8().into_raw() };
             progress(&format!("Comparing pixels · quality {q}{tag}"));
             let b = quality::Image { width: w as usize, height: h as usize, channels, data: &cand };
-            let metrics = quality::evaluate(&a, &b)?;
+            let metrics = quality::evaluate_cached(&a, &b, &mut metric_cache)?;
             drop(cand);
             let verdict = quality::check(&metrics, &thresholds);
             let encoder_bytes = bytes.len() as u64;

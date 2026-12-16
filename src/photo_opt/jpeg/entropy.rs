@@ -8,7 +8,7 @@ fn corrupt(msg: &str) -> OptError { OptError::Corrupt(format!("JPEG scan: {msg}"
 pub(crate) struct Table { pub counts: [u8; 16], pub values: Vec<u8> }
 
 pub(crate) struct Decoder { lookup: Vec<u16>, maxcode: [i32; 18], valptr: [i32; 17], mincode: [i32; 17], values: Vec<u8> }
-const LOOK: u32 = 9;
+const LOOK: u32 = 11;
 const NONE: u16 = u16::MAX;
 
 /// Annex C: code sizes and codes; rejects over-subscribed tables.
@@ -81,9 +81,29 @@ pub(crate) struct Reader<'a> { d: &'a [u8], pos: usize, buf: u64, bits: u32, fil
 impl<'a> Reader<'a> {
     pub fn new(d: &'a [u8]) -> Self { Self { d, pos: 0, buf: 0, bits: 0, fill: 0, marker: None } }
     fn push(&mut self, b: u8) { self.buf |= u64::from(b) << (56 - self.bits); self.bits += 8; }
-    pub fn ensure(&mut self, n: u32) {
-        while self.bits < n.max(25) && self.bits <= 56 {
+    /// At least `n` bits buffered (zero fill bits after a marker). Reading
+    /// further ahead than needed changes nothing observable: the same bytes
+    /// are read in the same order, and fill bits are tracked separately.
+    #[inline(always)]
+    pub fn ensure(&mut self, n: u32) { if self.bits < n { self.refill(); } }
+    #[inline(never)]
+    fn refill(&mut self) {
+        while self.bits <= 56 {
             if self.marker.is_some() { self.bits += 8; self.fill += 8; continue; }
+            // Fast path: the next eight bytes hold no 0xFF (no stuffing, no
+            // marker), so as many whole bytes as fit are taken at once.
+            if let Some(chunk) = self.d.get(self.pos..self.pos + 8) {
+                let x = u64::from_be_bytes(chunk.try_into().expect("8 bytes"));
+                let nx = !x;
+                if nx.wrapping_sub(0x0101_0101_0101_0101) & !nx & 0x8080_8080_8080_8080 == 0 {
+                    let k = (64 - self.bits) / 8;
+                    let v = if k == 8 { x } else { x >> (64 - 8 * k) };
+                    self.buf |= v << (64 - self.bits - 8 * k);
+                    self.bits += 8 * k;
+                    self.pos += k as usize;
+                    continue;
+                }
+            }
             let Some(&b) = self.d.get(self.pos) else { self.marker = Some(0xd9); continue };
             if b != 0xff { self.pos += 1; self.push(b); continue; }
             match self.d.get(self.pos + 1) {
@@ -137,21 +157,43 @@ impl Writer {
     pub fn new(cap: usize) -> Self { Self { out: Vec::with_capacity(cap), acc: 0, n: 0 } }
     /// Append entropy-coded data to an existing buffer (e.g. after the headers).
     pub fn from_vec(out: Vec<u8>) -> Self { Self { out, acc: 0, n: 0 } }
-    #[inline]
+    /// Bits are written out 32 at a time (`out` is complete after `pad`).
+    #[inline(always)]
     pub fn put(&mut self, v: u32, size: u32) {
         if size == 0 { return; }
-        debug_assert!(size <= 24);
-        self.acc = (self.acc << size) | u64::from(v & ((1u32 << size) - 1));
+        debug_assert!(size <= 32);
+        self.acc = (self.acc << size) | (u64::from(v) & ((1u64 << size) - 1));
         self.n += size;
+        if self.n >= 32 { self.word(); }
+    }
+    #[inline(always)]
+    fn word(&mut self) {
+        {
+            self.n -= 32;
+            let word = (self.acc >> self.n) as u32;
+            if (!word).wrapping_sub(0x0101_0101) & word & 0x8080_8080 == 0 {
+                self.out.extend_from_slice(&word.to_be_bytes());
+            } else {
+                for b in word.to_be_bytes() { self.out.push(b); if b == 0xff { self.out.push(0); } }
+            }
+            self.acc &= (1u64 << self.n) - 1;
+        }
+    }
+    /// Whole buffered bytes to `out`.
+    fn flush(&mut self) {
         while self.n >= 8 {
-            let b = (self.acc >> (self.n - 8)) as u8;
+            self.n -= 8;
+            let b = (self.acc >> self.n) as u8;
             self.out.push(b);
             if b == 0xff { self.out.push(0); }
-            self.n -= 8;
         }
         self.acc &= (1u64 << self.n) - 1;
     }
-    pub fn pad(&mut self) { if self.n % 8 != 0 { let k = 8 - self.n % 8; self.put((1 << k) - 1, k); } }
+    pub fn pad(&mut self) {
+        self.flush();
+        if self.n % 8 != 0 { let k = 8 - self.n % 8; self.put((1 << k) - 1, k); }
+        self.flush();
+    }
     pub fn marker(&mut self, m: u8) { self.pad(); self.out.push(0xff); self.out.push(m); }
 }
 
@@ -173,6 +215,16 @@ impl Encoder {
         let s = self.size[usize::from(sym)];
         if s == 0 { return Err(OptError::Verify(format!("symbol {sym:#04x} missing from Huffman table"))); }
         w.put(u32::from(self.code[usize::from(sym)]), u32::from(s));
+        Ok(())
+    }
+    /// The symbol's code followed by `n` (at most 16) extra bits, in one write.
+    #[inline(always)]
+    pub fn put_with(&self, w: &mut Writer, sym: u8, bits: u32, n: u32) -> Result<(), OptError> {
+        let s = u32::from(self.size[usize::from(sym)]);
+        if s == 0 { return Err(OptError::Verify(format!("symbol {sym:#04x} missing from Huffman table"))); }
+        debug_assert!(n <= 16);
+        let extra = if n == 0 { 0 } else { bits & ((1u32 << n) - 1) };
+        w.put((u32::from(self.code[usize::from(sym)]) << n) | extra, s + n);
         Ok(())
     }
 }
@@ -282,6 +334,69 @@ mod tests {
         assert_eq!(empty.values.len(), 1);
         // Over-subscribed DHT is rejected.
         assert!(Decoder::new(&Table { counts: [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], values: vec![1, 2, 3] }).is_err());
+    }
+    /// The byte-at-a-time writer and reader these replaced.
+    struct RefWriter { out: Vec<u8>, acc: u64, n: u32 }
+    impl RefWriter {
+        fn put(&mut self, v: u32, size: u32) {
+            if size == 0 { return; }
+            self.acc = (self.acc << size) | u64::from(v & ((1u32 << size) - 1));
+            self.n += size;
+            while self.n >= 8 { let b = (self.acc >> (self.n - 8)) as u8; self.out.push(b); if b == 0xff { self.out.push(0); } self.n -= 8; }
+            self.acc &= (1u64 << self.n) - 1;
+        }
+        fn pad(&mut self) { if self.n % 8 != 0 { let k = 8 - self.n % 8; self.put((1 << k) - 1, k); } }
+    }
+    struct RefReader<'a> { d: &'a [u8], pos: usize, buf: u64, bits: u32, fill: u32, marker: Option<u8> }
+    impl RefReader<'_> {
+        fn push(&mut self, b: u8) { self.buf |= u64::from(b) << (56 - self.bits); self.bits += 8; }
+        fn ensure(&mut self, n: u32) {
+            while self.bits < n.max(25) && self.bits <= 56 {
+                if self.marker.is_some() { self.bits += 8; self.fill += 8; continue; }
+                let Some(&b) = self.d.get(self.pos) else { self.marker = Some(0xd9); continue };
+                if b != 0xff { self.pos += 1; self.push(b); continue; }
+                match self.d.get(self.pos + 1) {
+                    Some(0x00) => { self.pos += 2; self.push(0xff); }
+                    Some(0xff) => { self.pos += 1; }
+                    Some(&m) => { self.marker = Some(m); }
+                    None => { self.marker = Some(0xd9); }
+                }
+            }
+        }
+        fn get(&mut self, n: u32) -> Option<u32> {
+            if n == 0 { return Some(0); }
+            self.ensure(n);
+            let v = (self.buf >> (64 - n)) as u32;
+            if self.bits < n || self.bits - n < self.fill { return None; }
+            self.buf <<= n; self.bits -= n;
+            Some(v)
+        }
+    }
+    #[test]
+    fn word_writer_and_bulk_reader_match_the_bytewise_ones() {
+        let mut z = 0x9e37_79b9_u32;
+        let mut rnd = |m: u32| { z ^= z << 13; z ^= z >> 17; z ^= z << 5; z % m };
+        for case in 0..200 {
+            // Dense 1-bits make 0xFF bytes (stuffing) frequent in some cases.
+            let ones = case % 3 == 0;
+            let items: Vec<(u32, u32)> = (0..rnd(400)).map(|_| { let n = rnd(17); (if ones { u32::MAX } else { rnd(u32::MAX) }, n) }).collect();
+            let (mut a, mut b) = (Writer::new(0), RefWriter { out: Vec::new(), acc: 0, n: 0 });
+            for &(v, n) in &items { a.put(v, n); b.put(v, n); if rnd(50) == 0 { a.pad(); b.pad(); } }
+            a.pad(); b.pad();
+            assert_eq!(a.out, b.out, "case {case}");
+            // Read back with arbitrary trailing bytes, fill bytes and markers.
+            let mut data = a.out.clone();
+            match case % 4 { 0 => data.extend_from_slice(&[0xff, 0xd9]), 1 => data.extend_from_slice(&[0xff, 0xff, 0xd0, 1, 2]), 2 => data.push(0xff), _ => {} }
+            let (mut r, mut q) = (Reader::new(&data), RefReader { d: &data, pos: 0, buf: 0, bits: 0, fill: 0, marker: None });
+            loop {
+                let n = rnd(17);
+                let (x, y) = (r.get(n).ok(), q.get(n));
+                assert_eq!(x, y, "case {case}");
+                if x.is_none() { break; }
+            }
+            assert_eq!(r.marker, q.marker, "case {case}");
+            assert_eq!(r.position(), q.pos, "case {case}");
+        }
     }
     #[test]
     fn writer_stuffs_and_reader_unstuffs_with_padding() {

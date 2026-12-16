@@ -181,15 +181,35 @@ fn ycc(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
 /// integer, ties away from zero. The truncation is a slight dead zone: plain
 /// rounding of the scaled value was 0.2–2.3 % larger at the same quality on
 /// the calibration set, at about the same PSNR.
+///
+/// The division by 2q is done as a multiplication by a 32.32 fixed-point
+/// reciprocal, exact for every dividend below 2^17 (see the exhaustive test);
+/// DCT outputs stay far below that.
 #[inline]
-fn quantize(d: &[i32; 64], qt: &[i32; 64], z: &mut [i16; 64]) {
-    for (k, o) in z.iter_mut().enumerate() {
-        let i = ZIGZAG[k];
-        let (t, q) = (d[i] / 8, qt[i]);
-        let v = if t < 0 { -((-2 * t + q) / (2 * q)) } else { (2 * t + q) / (2 * q) };
-        *o = v.clamp(-1023, 1023) as i16;
+fn quantize(d: &[i32; 64], qt: &Divisors, z: &mut [i16; 64]) {
+    // Natural order first (contiguous, vectorizable), then the zigzag gather.
+    let mut nat = [0i16; 64];
+    for i in 0..64 {
+        let t = d[i] / 8;
+        let n = 2 * t.unsigned_abs() + qt.q[i];
+        debug_assert!(n < 1 << 17);
+        let v = ((u64::from(n) * u64::from(qt.recip[i])) >> 32) as i32;
+        let v = if t < 0 { -v } else { v };
+        nat[i] = v.clamp(-1023, 1023) as i16;
+    }
+    for (o, &i) in z.iter_mut().zip(ZIGZAG.iter()) { *o = nat[i]; }
+}
+
+/// Quantization divisors (natural order) with the reciprocal of 2q.
+struct Divisors { q: [u32; 64], recip: [u32; 64] }
+impl Divisors {
+    fn new(t: &[u16; 64]) -> Divisors {
+        let q = t.map(u32::from);
+        Divisors { q, recip: q.map(|q| u32::try_from(recip2(q)).expect("2^32 / 2q < 2^32")) }
     }
 }
+/// floor(2^32 / (2q)) + 1: `(n * recip2(q)) >> 32 == n / (2q)` for n < 2^17, 1 <= q <= 255.
+fn recip2(q: u32) -> u64 { (1u64 << 32) / u64::from(2 * q) + 1 }
 
 fn segment(out: &mut Vec<u8>, marker: u8, parts: &[&[u8]]) -> Result<(), String> {
     let n: usize = parts.iter().map(|p| p.len()).sum::<usize>() + 2;
@@ -218,7 +238,7 @@ pub(crate) fn encode(px: &[u8], width: u32, height: u32, channels: usize, qualit
         for id in [2, 3] { comps.push(Comp { id, h: 1, v: 1, tq: 1, dc: enc(&DC_CHROMA)?, ac: enc(&AC_CHROMA)? }); }
     }
     let qt = [quant_table(&STD_LUMA_Q, quality), quant_table(&STD_CHROMA_Q, quality)];
-    let div: [[i32; 64]; 2] = [qt[0].map(i32::from), qt[1].map(i32::from)];
+    let div = [Divisors::new(&qt[0]), Divisors::new(&qt[1])];
 
     let mut out = Vec::with_capacity(1024 + w * h * channels / 8);
     out.extend_from_slice(&[0xff, 0xd8]);
@@ -316,9 +336,8 @@ pub(crate) fn encode(px: &[u8], width: u32, height: u32, channels: usize, qualit
                         fdct(&mut d);
                         quantize(&d, &div[c.tq], &mut z);
                         symbols(&z, pred[ci], |is_dc, sym, bits, size| {
-                            let r = if is_dc { c.dc.put(&mut wr, sym) } else { c.ac.put(&mut wr, sym) };
+                            let r = if is_dc { c.dc.put_with(&mut wr, sym, bits, size) } else { c.ac.put_with(&mut wr, sym, bits, size) };
                             if let Err(e) = r { fail.get_or_insert(e.to_string()); }
-                            wr.put(bits, size);
                         });
                         pred[ci] = i32::from(z[0]);
                     }
@@ -337,6 +356,13 @@ pub(crate) fn encode(px: &[u8], width: u32, height: u32, channels: usize, qualit
 mod tests {
     use super::*;
     use crate::photo_opt::jpeg::{parse, tests::sample_rgb};
+    #[test]
+    fn reciprocal_division_is_exact() {
+        for q in 1..=255u32 {
+            let r = recip2(q);
+            for n in 0..1u64 << 17 { assert_eq!((n * r) >> 32, n / u64::from(2 * q), "n={n} q={q}"); }
+        }
+    }
     use image::GenericImageView;
 
     fn decode(b: &[u8]) -> image::DynamicImage { image::load_from_memory(b).expect("independent decode") }

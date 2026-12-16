@@ -342,7 +342,13 @@ fn spec(comps: &[usize], ss: usize, se: usize, ah: u32, al: u32) -> Spec { Spec 
 
 /// Huffman symbol and raw-bit stream of a scan; slots 0..4 are DC tables,
 /// 4..8 AC tables.
-trait Sink { fn sym(&mut self, slot: usize, s: u8); fn bits(&mut self, v: u32, n: u32); }
+trait Sink {
+    fn sym(&mut self, slot: usize, s: u8);
+    fn bits(&mut self, v: u32, n: u32);
+    /// `sym` followed by `bits`.
+    #[inline(always)]
+    fn sym_bits(&mut self, slot: usize, s: u8, v: u32, n: u32) { self.sym(slot, s); self.bits(v, n); }
+}
 struct Count([[u32; 256]; 8]);
 impl Sink for Count { fn sym(&mut self, slot: usize, s: u8) { self.0[slot][usize::from(s)] += 1; } fn bits(&mut self, _: u32, _: u32) {} }
 struct Emit<'a> { w: &'a mut Writer, enc: Vec<Option<Encoder>>, err: Option<OptError> }
@@ -354,17 +360,24 @@ impl Sink for Emit<'_> {
         }
     }
     fn bits(&mut self, v: u32, n: u32) { self.w.put(v, n); }
+    #[inline(always)]
+    fn sym_bits(&mut self, slot: usize, s: u8, v: u32, n: u32) {
+        match self.enc[slot].as_ref() {
+            Some(e) => if let Err(x) = e.put_with(self.w, s, v, n) { self.err.get_or_insert(x); },
+            None => { self.err.get_or_insert(OptError::Verify("missing Huffman table".into())); }
+        }
+    }
 }
 
-fn coded(v: i32, sink: &mut dyn Sink, slot: usize, run: u32, max: u32) -> Result<(), OptError> {
+#[inline(always)]
+fn coded<S: Sink>(v: i32, sink: &mut S, slot: usize, run: u32, max: u32) -> Result<(), OptError> {
     let s = category(v);
     if s > max { return Err(unsupported("coefficient too large for 8-bit Huffman coding")); }
-    sink.sym(slot, ((run << 4) | s) as u8);
-    sink.bits(if v < 0 { (v - 1) as u32 } else { v as u32 }, s);
+    sink.sym_bits(slot, ((run << 4) | s) as u8, if v < 0 { (v - 1) as u32 } else { v as u32 }, s);
     Ok(())
 }
 
-fn emit_eobrun(sink: &mut dyn Sink, eobrun: &mut u32, pending: &mut Vec<u8>, slot: usize) {
+fn emit_eobrun<S: Sink>(sink: &mut S, eobrun: &mut u32, pending: &mut Vec<u8>, slot: usize) {
     if *eobrun > 0 {
         let n = 31 - eobrun.leading_zeros();
         sink.sym(slot, (n << 4) as u8);
@@ -375,58 +388,97 @@ fn emit_eobrun(sink: &mut dyn Sink, eobrun: &mut u32, pending: &mut Vec<u8>, slo
     pending.clear();
 }
 
+/// Per block: bit i of `[al]` set when |k[i]| >> al is not zero (al = 0, 1, 2,
+/// the point transforms the output scripts use). Computed once per image and
+/// shared by every scan and pass.
+struct Masks(Vec<Vec<[u64; 3]>>);
+impl Masks {
+    fn new(im: &Image) -> Masks {
+        Masks(im.coefs.iter().map(|blocks| blocks.iter().map(|k| {
+            let mut m = [0u64; 3];
+            for (i, &x) in k.iter().enumerate() {
+                let a = i32::from(x).unsigned_abs();
+                m[0] |= u64::from(a != 0) << i;
+                m[1] |= u64::from(a >> 1 != 0) << i;
+                m[2] |= u64::from(a >> 2 != 0) << i;
+            }
+            m
+        }).collect()).collect())
+    }
+}
+/// Bits ss..=se.
+#[inline(always)]
+fn band(ss: usize, se: usize) -> u64 { (u64::MAX >> (63 - se)) & (u64::MAX << ss) }
+
 /// Produce the symbol stream of one scan (libjpeg's jchuff/jcphuff rules).
-fn encode_scan(im: &Image, sp: &Spec, dc_slot: &dyn Fn(usize) -> usize, ac_slot: &dyn Fn(usize) -> usize, sink: &mut dyn Sink) -> Result<(), OptError> {
+/// Zero coefficients are skipped with a bit mask; the symbols are those of
+/// visiting every coefficient in order.
+fn encode_scan<S: Sink>(im: &Image, masks: &Masks, sp: &Spec, dc_slot: impl Fn(usize) -> usize, ac_slot: impl Fn(usize) -> usize, sink: &mut S) -> Result<(), OptError> {
     let geo = &im.geo;
     let mut pred = [0i32; 4];
     let (mut eobrun, mut pending, mut block_bits) = (0u32, Vec::<u8>::new(), Vec::<u8>::new());
     let progressive_ac = sp.ss > 0;
+    let (ss, se, al) = (sp.ss, sp.se, sp.al);
+    if al > 2 { return Err(OptError::Verify("unsupported point transform".into())); }
+    let range = band(ss, se);
     geo.each(&sp.comps, |_, c, bi| {
         let k = &im.coefs[c][bi];
-        if sp.ss == 0 && sp.se == 63 {
+        let mask = masks.0[c][bi][al as usize] & range;
+        if ss == 0 && se == 63 {
             // Sequential.
             let v = i32::from(k[0]);
             coded(v - pred[c], sink, dc_slot(c), 0, 11)?;
             pred[c] = v;
-            let mut run = 0u32;
-            for &x in &k[1..] {
-                if x == 0 { run += 1; continue; }
-                while run > 15 { sink.sym(ac_slot(c), 0xf0); run -= 16; }
-                coded(i32::from(x), sink, ac_slot(c), run, 10)?;
-                run = 0;
+            let slot = ac_slot(c);
+            let mut nz = mask & !1;
+            let mut pos = 1usize;
+            while nz != 0 {
+                let i = nz.trailing_zeros() as usize;
+                nz &= nz - 1;
+                let mut run = (i - pos) as u32;
+                while run > 15 { sink.sym(slot, 0xf0); run -= 16; }
+                coded(i32::from(k[i]), sink, slot, run, 10)?;
+                pos = i + 1;
             }
-            if run > 0 { sink.sym(ac_slot(c), 0); }
+            if pos <= 63 { sink.sym(slot, 0); }
             return Ok(());
         }
-        if sp.ss == 0 {
-            let v = i32::from(k[0]) >> sp.al;
+        if ss == 0 {
+            let v = i32::from(k[0]) >> al;
             if sp.ah == 0 { coded(v - pred[c], sink, dc_slot(c), 0, 11)?; pred[c] = v; }
             else { sink.bits((v & 1) as u32, 1); }
             return Ok(());
         }
         let slot = ac_slot(c);
-        let abs = |i: usize| (i32::from(k[i]).abs() >> sp.al) as u32;
+        let abs = |i: usize| (i32::from(k[i]).abs() >> al) as u32;
+        let mut nz = mask;
         if sp.ah == 0 {
-            let mut run = 0u32;
-            for (i, &x) in k.iter().enumerate().take(sp.se + 1).skip(sp.ss) {
+            let mut pos = ss;
+            while nz != 0 {
+                let i = nz.trailing_zeros() as usize;
+                nz &= nz - 1;
                 let a = abs(i);
-                if a == 0 { run += 1; continue; }
                 emit_eobrun(sink, &mut eobrun, &mut pending, slot);
+                let mut run = (i - pos) as u32;
                 while run > 15 { sink.sym(slot, 0xf0); run -= 16; }
-                let v = if x < 0 { -(a as i32) } else { a as i32 };
+                let v = if k[i] < 0 { -(a as i32) } else { a as i32 };
                 coded(v, sink, slot, run, 10)?;
-                run = 0;
+                pos = i + 1;
             }
-            if run > 0 { eobrun += 1; if eobrun == 0x7fff { emit_eobrun(sink, &mut eobrun, &mut pending, slot); } }
+            if pos <= se { eobrun += 1; if eobrun == 0x7fff { emit_eobrun(sink, &mut eobrun, &mut pending, slot); } }
             return Ok(());
         }
-        // Refinement.
-        let last_new = (sp.ss..=sp.se).filter(|&i| abs(i) == 1).max().unwrap_or(0);
+        // Refinement. Positions whose value is exactly 1 are newly significant.
+        let last_new = { let mut m = nz; let mut last = 0usize; while m != 0 { let i = m.trailing_zeros() as usize; m &= m - 1; if abs(i) == 1 { last = i; } } last };
         let mut run = 0u32;
+        let mut pos = ss;
         block_bits.clear();
-        for (i, &x) in k.iter().enumerate().take(sp.se + 1).skip(sp.ss) {
+        while nz != 0 {
+            let i = nz.trailing_zeros() as usize;
+            nz &= nz - 1;
+            run += (i - pos) as u32;
+            pos = i + 1;
             let a = abs(i);
-            if a == 0 { run += 1; continue; }
             while run > 15 && i <= last_new {
                 emit_eobrun(sink, &mut eobrun, &mut pending, slot);
                 sink.sym(slot, 0xf0);
@@ -437,11 +489,12 @@ fn encode_scan(im: &Image, sp: &Spec, dc_slot: &dyn Fn(usize) -> usize, ac_slot:
             if a > 1 { block_bits.push((a & 1) as u8); continue; }
             emit_eobrun(sink, &mut eobrun, &mut pending, slot);
             sink.sym(slot, ((run << 4) | 1) as u8);
-            sink.bits(u32::from(x >= 0), 1);
+            sink.bits(u32::from(k[i] >= 0), 1);
             for &b in &block_bits { sink.bits(u32::from(b), 1); }
             block_bits.clear();
             run = 0;
         }
+        run += (se + 1 - pos) as u32;
         if run > 0 || !block_bits.is_empty() {
             eobrun += 1;
             pending.extend_from_slice(&block_bits);
@@ -456,7 +509,7 @@ fn encode_scan(im: &Image, sp: &Spec, dc_slot: &dyn Fn(usize) -> usize, ac_slot:
 /// Frame header, tables and scans for a script (no SOI, APPn or EOI).
 /// `flat` (tests only) gives every symbol a code, producing a valid but
 /// deliberately suboptimal file.
-fn encode(im: &Image, script: &[Spec], baseline: bool, flat: bool) -> Result<Vec<u8>, OptError> {
+fn encode(im: &Image, masks: &Masks, script: &[Spec], baseline: bool, flat: bool) -> Result<Vec<u8>, OptError> {
     let mut out = vec![0xff, if baseline { 0xc0 } else { 0xc2 }];
     out.extend_from_slice(&((im.sof.len() + 2) as u16).to_be_bytes());
     out.extend_from_slice(&im.sof);
@@ -465,7 +518,7 @@ fn encode(im: &Image, script: &[Spec], baseline: bool, flat: bool) -> Result<Vec
         let dc_slot = |c: usize| if baseline { usize::from(c > 0) } else { c };
         let ac_slot = |c: usize| 4 + if baseline { usize::from(c > 0) } else { 0 };
         let mut count = Count([[0; 256]; 8]);
-        encode_scan(im, sp, &dc_slot, &ac_slot, &mut count)?;
+        encode_scan(im, masks, sp, dc_slot, ac_slot, &mut count)?;
         let mut used: Vec<usize> = Vec::new();
         for &c in &sp.comps {
             if sp.ss == 0 && sp.ah == 0 { used.push(dc_slot(c)); }
@@ -501,7 +554,7 @@ fn encode(im: &Image, script: &[Spec], baseline: bool, flat: bool) -> Result<Vec
         out.extend_from_slice(&[sp.ss as u8, sp.se as u8, ((sp.ah << 4) | sp.al) as u8]);
         let mut w = Writer::new(1 << 16);
         let mut emit = Emit { w: &mut w, enc, err: None };
-        encode_scan(im, sp, &dc_slot, &ac_slot, &mut emit)?;
+        encode_scan(im, masks, sp, dc_slot, ac_slot, &mut emit)?;
         if let Some(e) = emit.err { return Err(e); }
         w.pad();
         out.extend_from_slice(&w.out);
@@ -545,14 +598,24 @@ pub(crate) struct Transcoded {
 
 /// Re-encode the coefficients in the smallest layout. `NoGain` when nothing
 /// is strictly smaller. The result is verified coefficient by coefficient.
+#[cfg(test)]
 pub(crate) fn optimize(b: &[u8]) -> Result<Transcoded, OptError> {
+    let (t, im) = optimize_unverified(b)?;
+    verify(b, &im, &t.bytes)?;
+    Ok(t)
+}
+
+/// `optimize` without the final verification, and the decoded source it
+/// must be verified against (`verify(b, &im, &t.bytes)`).
+pub(crate) fn optimize_unverified(b: &[u8]) -> Result<(Transcoded, Image), OptError> {
     let im = decode(b)?;
     let mut head = vec![0xff, 0xd8];
     for &(s, e) in &im.keep { head.extend_from_slice(&b[s..e]); }
     let trailer = &b[im.end..];
     let mut best: Option<(Vec<u8>, &'static str)> = None;
+    let masks = Masks::new(&im);
     for (script, baseline, layout) in scripts(im.geo.comps.len()) {
-        let body = encode(&im, &script, baseline, false)?;
+        let body = encode(&im, &masks, &script, baseline, false)?;
         if best.as_ref().is_some_and(|(x, _)| head.len() + body.len() + 2 + trailer.len() >= x.len()) { continue; }
         let mut out = Vec::with_capacity(head.len() + body.len() + 2 + trailer.len());
         out.extend_from_slice(&head);
@@ -563,10 +626,11 @@ pub(crate) fn optimize(b: &[u8]) -> Result<Transcoded, OptError> {
         rewrite_mpf(b, im.end, &mut out, primary_end)?;
         best = Some((out, layout));
     }
+    drop(masks);
     let (bytes, layout) = best.ok_or(OptError::NoGain)?;
     if bytes.len() >= b.len() { return Err(OptError::NoGain); }
-    verify(b, &im, &bytes)?;
-    Ok(Transcoded { bytes, layout, source_progressive: im.progressive, source_scans: im.scans, components: im.geo.comps.len(), sampling: im.sampling(), dropped_restart: im.restart })
+    let t = Transcoded { bytes, layout, source_progressive: im.progressive, source_scans: im.scans, components: im.geo.comps.len(), sampling: im.sampling(), dropped_restart: im.restart };
+    Ok((t, im))
 }
 
 /// Decode the candidate and prove: same frame (dimensions, components,
@@ -602,13 +666,151 @@ pub(crate) mod tests {
         let mut out = vec![0xff, 0xd8];
         for &(s, e) in &im.keep { out.extend_from_slice(&b[s..e]); }
         let (script, baseline, _) = scripts(im.geo.comps.len()).swap_remove(i);
-        out.extend_from_slice(&encode(&im, &script, baseline, flat).unwrap());
+        out.extend_from_slice(&encode(&im, &Masks::new(&im), &script, baseline, flat).unwrap());
         out.extend_from_slice(&[0xff, 0xd9]);
         out.extend_from_slice(&b[im.end..]);
         out
     }
     fn pixels(b: &[u8]) -> Vec<u8> { image::load_from_memory(b).unwrap().into_bytes() }
 
+
+    // The straightforward symbol writer (one dynamically dispatched call per
+    // coefficient), kept as the oracle for the optimized `encode_scan`.
+    fn coded_ref(v: i32, sink: &mut dyn Sink, slot: usize, run: u32, max: u32) -> Result<(), OptError> {
+        let s = category(v);
+        if s > max { return Err(unsupported("coefficient too large for 8-bit Huffman coding")); }
+        sink.sym(slot, ((run << 4) | s) as u8);
+        sink.bits(if v < 0 { (v - 1) as u32 } else { v as u32 }, s);
+        Ok(())
+    }
+
+    fn emit_eobrun_ref(sink: &mut dyn Sink, eobrun: &mut u32, pending: &mut Vec<u8>, slot: usize) {
+        if *eobrun > 0 {
+            let n = 31 - eobrun.leading_zeros();
+            sink.sym(slot, (n << 4) as u8);
+            if n > 0 { sink.bits(*eobrun, n); }
+            *eobrun = 0;
+        }
+        for &b in pending.iter() { sink.bits(u32::from(b), 1); }
+        pending.clear();
+    }
+
+    /// Produce the symbol stream of one scan (libjpeg's jchuff/jcphuff rules).
+    pub(super) fn encode_scan_ref(im: &Image, sp: &Spec, dc_slot: &dyn Fn(usize) -> usize, ac_slot: &dyn Fn(usize) -> usize, sink: &mut dyn Sink) -> Result<(), OptError> {
+        let geo = &im.geo;
+        let mut pred = [0i32; 4];
+        let (mut eobrun, mut pending, mut block_bits) = (0u32, Vec::<u8>::new(), Vec::<u8>::new());
+        let progressive_ac = sp.ss > 0;
+        geo.each(&sp.comps, |_, c, bi| {
+            let k = &im.coefs[c][bi];
+            if sp.ss == 0 && sp.se == 63 {
+                // Sequential.
+                let v = i32::from(k[0]);
+                coded_ref(v - pred[c], sink, dc_slot(c), 0, 11)?;
+                pred[c] = v;
+                let mut run = 0u32;
+                for &x in &k[1..] {
+                    if x == 0 { run += 1; continue; }
+                    while run > 15 { sink.sym(ac_slot(c), 0xf0); run -= 16; }
+                    coded_ref(i32::from(x), sink, ac_slot(c), run, 10)?;
+                    run = 0;
+                }
+                if run > 0 { sink.sym(ac_slot(c), 0); }
+                return Ok(());
+            }
+            if sp.ss == 0 {
+                let v = i32::from(k[0]) >> sp.al;
+                if sp.ah == 0 { coded_ref(v - pred[c], sink, dc_slot(c), 0, 11)?; pred[c] = v; }
+                else { sink.bits((v & 1) as u32, 1); }
+                return Ok(());
+            }
+            let slot = ac_slot(c);
+            let abs = |i: usize| (i32::from(k[i]).abs() >> sp.al) as u32;
+            if sp.ah == 0 {
+                let mut run = 0u32;
+                for (i, &x) in k.iter().enumerate().take(sp.se + 1).skip(sp.ss) {
+                    let a = abs(i);
+                    if a == 0 { run += 1; continue; }
+                    emit_eobrun_ref(sink, &mut eobrun, &mut pending, slot);
+                    while run > 15 { sink.sym(slot, 0xf0); run -= 16; }
+                    let v = if x < 0 { -(a as i32) } else { a as i32 };
+                    coded_ref(v, sink, slot, run, 10)?;
+                    run = 0;
+                }
+                if run > 0 { eobrun += 1; if eobrun == 0x7fff { emit_eobrun_ref(sink, &mut eobrun, &mut pending, slot); } }
+                return Ok(());
+            }
+            // Refinement.
+            let last_new = (sp.ss..=sp.se).filter(|&i| abs(i) == 1).max().unwrap_or(0);
+            let mut run = 0u32;
+            block_bits.clear();
+            for (i, &x) in k.iter().enumerate().take(sp.se + 1).skip(sp.ss) {
+                let a = abs(i);
+                if a == 0 { run += 1; continue; }
+                while run > 15 && i <= last_new {
+                    emit_eobrun_ref(sink, &mut eobrun, &mut pending, slot);
+                    sink.sym(slot, 0xf0);
+                    run -= 16;
+                    for &b in &block_bits { sink.bits(u32::from(b), 1); }
+                    block_bits.clear();
+                }
+                if a > 1 { block_bits.push((a & 1) as u8); continue; }
+                emit_eobrun_ref(sink, &mut eobrun, &mut pending, slot);
+                sink.sym(slot, ((run << 4) | 1) as u8);
+                sink.bits(u32::from(x >= 0), 1);
+                for &b in &block_bits { sink.bits(u32::from(b), 1); }
+                block_bits.clear();
+                run = 0;
+            }
+            if run > 0 || !block_bits.is_empty() {
+                eobrun += 1;
+                pending.extend_from_slice(&block_bits);
+                if eobrun == 0x7fff || pending.len() > 1000 - 64 + 1 { emit_eobrun_ref(sink, &mut eobrun, &mut pending, slot); }
+            }
+            Ok(())
+        })?;
+        if progressive_ac { emit_eobrun_ref(sink, &mut eobrun, &mut pending, ac_slot(sp.comps[0])); }
+        Ok(())
+    }
+
+
+    #[derive(Default)]
+    struct Record(Vec<(u8, u8, u32, u32)>);
+    impl Sink for Record {
+        fn sym(&mut self, slot: usize, s: u8) { self.0.push((0, slot as u8, u32::from(s), 0)); }
+        fn bits(&mut self, v: u32, n: u32) { self.0.push((1, 0, v & if n >= 32 { u32::MAX } else { (1u32 << n) - 1 }, n)); }
+    }
+    fn noisy_jpeg(w: u32, h: u32, q: u8, gray: bool, amp: u32) -> Vec<u8> {
+        let mut z = 0x2545_f491_u32;
+        let px: Vec<u8> = (0..w * h * 3).map(|i| { z ^= z << 13; z ^= z >> 17; z ^= z << 5; let (x, y) = ((i / 3) % w, (i / 3) / w); ((x * 3 + y * 2 + (i % 3) * 40) % 256).wrapping_add(if amp == 0 { 0 } else { z % amp }) as u8 }).collect();
+        let mut out = Vec::new();
+        let img = image::RgbImage::from_raw(w, h, px).unwrap();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q);
+        if gray { enc.encode(image::DynamicImage::ImageRgb8(img).to_luma8().as_raw(), w, h, image::ExtendedColorType::L8).unwrap(); } else { enc.encode(img.as_raw(), w, h, image::ExtendedColorType::Rgb8).unwrap(); }
+        out
+    }
+    #[test]
+    fn optimized_symbol_stream_equals_the_reference() {
+        let mut srcs = Vec::new();
+        for (w, h, gray) in [(97u32, 61u32, false), (64, 48, true), (33, 130, false), (8, 8, true)] {
+            for q in [40u8, 85, 98] { srcs.push(base_jpeg(w, h, q, gray)); }
+        }
+        for (w, h, q, gray, amp) in [(160u32, 120u32, 100u8, false, 255u32), (96, 64, 95, true, 60), (1600, 1600, 50, true, 0), (300, 200, 75, false, 9)] { srcs.push(noisy_jpeg(w, h, q, gray, amp)); }
+        for src in &srcs {
+            let im = decode(src).unwrap();
+            let masks = Masks::new(&im);
+            for (script, baseline, _) in scripts(im.geo.comps.len()) {
+                let dc_slot = |c: usize| if baseline { usize::from(c > 0) } else { c };
+                let ac_slot = |c: usize| 4 + if baseline { usize::from(c > 0) } else { 0 };
+                for sp in &script {
+                    let (mut a, mut b) = (Record::default(), Record::default());
+                    encode_scan(&im, &masks, sp, dc_slot, ac_slot, &mut a).unwrap();
+                    encode_scan_ref(&im, sp, &dc_slot, &ac_slot, &mut b).unwrap();
+                    assert!(a.0 == b.0, "scan {}..{} ah {} al {}: {} vs {} events", sp.ss, sp.se, sp.ah, sp.al, a.0.len(), b.0.len());
+                }
+            }
+        }
+    }
     #[test]
     fn every_layout_round_trips_coefficients_and_pixels() {
         // Odd sizes exercise partial MCUs; gray and colour; several qualities.

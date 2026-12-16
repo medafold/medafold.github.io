@@ -270,17 +270,22 @@ pub(crate) fn symbols(coef: &[i16; 64], pred: i32, mut emit: impl FnMut(bool, u8
     let s = category(diff);
     let bits = if diff < 0 { (diff - 1) as u32 } else { diff as u32 };
     emit(true, s as u8, bits, s);
-    let mut run = 0u8;
-    for &v in &coef[1..] {
-        if v == 0 { run += 1; continue; }
+    // Visit only the nonzero AC coefficients; runs are the gaps between them.
+    let mut nz = 0u64;
+    for (i, &v) in coef.iter().enumerate().skip(1) { nz |= u64::from(v != 0) << i; }
+    let mut pos = 1usize;
+    while nz != 0 {
+        let i = nz.trailing_zeros() as usize;
+        nz &= nz - 1;
+        let mut run = (i - pos) as u8;
         while run > 15 { emit(false, 0xf0, 0, 0); run -= 16; }
-        let v = i32::from(v);
+        let v = i32::from(coef[i]);
         let s = category(v);
         let bits = if v < 0 { (v - 1) as u32 } else { v as u32 };
         emit(false, (run << 4) | s as u8, bits, s);
-        run = 0;
+        pos = i + 1;
     }
-    if run > 0 { emit(false, 0x00, 0, 0); }
+    if pos <= 63 { emit(false, 0x00, 0, 0); }
 }
 
 pub(crate) struct JpegOptimized { pub bytes: Vec<u8>, pub components: usize, pub sampling: String, pub restart: u16 }
@@ -292,8 +297,28 @@ pub(crate) struct JpegOptimized { pub bytes: Vec<u8>, pub components: usize, pub
 /// priority: corrupt input, then a failed verification, then no gain.
 pub(crate) struct Exact { pub bytes: Vec<u8>, pub method: String, pub layout: &'static str, pub notes: Vec<String> }
 pub(crate) fn smallest_exact(b: &[u8]) -> Result<Exact, OptError> {
-    let a = optimize(b);
-    let t = coef::optimize(b);
+    // Both are built first and only the one that is used is verified: a
+    // failed verification turns that result into its error and the other is
+    // considered (and verified) instead, exactly as if both had been verified
+    // up front.
+    let mut a = optimize_unverified(b);
+    let mut t = coef::optimize_unverified(b);
+    loop {
+        let (la, lt) = (a.as_ref().map(|o| o.bytes.len()).ok(), t.as_ref().map(|o| o.0.bytes.len()).ok());
+        match (la, lt) {
+            // Ties go to the in-place result, as `min_by_key` keeps the first.
+            (Some(x), y) if y.is_none_or(|y| x <= y) => {
+                if let Err(e) = verify_coefficients(b, &a.as_ref().expect("Some").bytes) { a = Err(e); continue; }
+            }
+            (_, Some(_)) => {
+                let (o, im) = t.as_ref().expect("Some");
+                if let Err(e) = coef::verify(b, im, &o.bytes) { t = Err(e); continue; }
+            }
+            _ => {}
+        }
+        break;
+    }
+    let t = t.map(|(o, _)| o);
     let mut c: Vec<Exact> = Vec::new();
     if let Ok(o) = &a {
         c.push(Exact { bytes: o.bytes.clone(), layout: "baseline", notes: vec![],
@@ -321,6 +346,13 @@ pub(crate) fn smallest_exact(b: &[u8]) -> Result<Exact, OptError> {
 /// Re-encode with optimal Huffman tables. Returns `NoGain` when the result is
 /// not strictly smaller.
 pub(crate) fn optimize(b: &[u8]) -> Result<JpegOptimized, OptError> {
+    let o = optimize_unverified(b)?;
+    verify_coefficients(b, &o.bytes)?;
+    Ok(o)
+}
+
+/// `optimize` without the final `verify_coefficients(b, &o.bytes)`.
+fn optimize_unverified(b: &[u8]) -> Result<JpegOptimized, OptError> {
     let p = parse(b)?;
     let nc = p.comps.len();
     // Pass 1: symbol frequencies per table id, honoring restart predictor resets.
@@ -366,9 +398,8 @@ pub(crate) fn optimize(b: &[u8]) -> Result<JpegOptimized, OptError> {
         if interval > 0 && n > 0 && n % interval == 0 { pred.fill(0); w.marker(0xd0 + rst); rst = (rst + 1) & 7; }
         n += 1;
         symbols(coef, pred[ci], |is_dc, sym, bits, size| {
-            let r = if is_dc { enc_dc[ci].put(&mut w, sym) } else { enc_ac[ci].put(&mut w, sym) };
+            let r = if is_dc { enc_dc[ci].put_with(&mut w, sym, bits, size) } else { enc_ac[ci].put_with(&mut w, sym, bits, size) };
             if let Err(e) = r { err.get_or_insert(e); }
-            w.put(bits, size);
         });
         pred[ci] = i32::from(coef[0]);
         Ok(())
@@ -395,7 +426,6 @@ pub(crate) fn optimize(b: &[u8]) -> Result<JpegOptimized, OptError> {
     if out.len() >= b.len() { return Err(OptError::NoGain); }
     // MPF addresses the appended images by offset: move them with the scan.
     rewrite_mpf(b, p.trailer.0, &mut out, primary_end)?;
-    verify_coefficients(b, &out)?;
     Ok(JpegOptimized { bytes: out, components: nc, sampling: p.sampling(), restart: p.restart })
 }
 
@@ -851,6 +881,36 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn symbol_stream_matches_the_coefficient_by_coefficient_definition() {
+        fn reference(coef: &[i16; 64], pred: i32, out: &mut Vec<(bool, u8, u32, u32)>) {
+            let diff = i32::from(coef[0]) - pred;
+            let s = category(diff);
+            out.push((true, s as u8, if diff < 0 { (diff - 1) as u32 } else { diff as u32 }, s));
+            let mut run = 0u8;
+            for &v in &coef[1..] {
+                if v == 0 { run += 1; continue; }
+                while run > 15 { out.push((false, 0xf0, 0, 0)); run -= 16; }
+                let v = i32::from(v);
+                let s = category(v);
+                out.push((false, (run << 4) | s as u8, if v < 0 { (v - 1) as u32 } else { v as u32 }, s));
+                run = 0;
+            }
+            if run > 0 { out.push((false, 0x00, 0, 0)); }
+        }
+        let mut z = 0x1234_5678_u32;
+        for case in 0..5000 {
+            let mut c = [0i16; 64];
+            let density = case % 9;
+            for v in c.iter_mut() { z ^= z << 13; z ^= z >> 17; z ^= z << 5; if z % 8 < density { *v = (z >> 8) as i16 % 1024; } }
+            if case % 7 == 0 { c[63] = 0; }
+            if case % 11 == 0 { c[63] = 5; }
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            symbols(&c, (case as i32 % 300) - 150, |d, s, v, n| a.push((d, s, v, n)));
+            reference(&c, (case as i32 % 300) - 150, &mut b);
+            assert_eq!(a, b, "case {case}");
+        }
+    }
     #[test]
     fn verifier_detects_coefficient_tampering() {
         let src = encode(48, 48, 85, false);
