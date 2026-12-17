@@ -29,11 +29,22 @@ pub(crate) fn check_png_raw(filtered_len: usize) -> Result<(), OptError> {
 }
 
 /// Estimate of the adaptive JPEG working set: prepared RGB reference, one
-/// decoded candidate, and two encoded candidates bounded by raw size.
+/// decoded candidate, and two encoded candidates bounded by raw size. The
+/// reference-metric cache comes on top, see `metric_cache_fits`.
 pub(crate) fn adaptive_estimate(w: u32, h: u32, channels: u64) -> u64 {
     let px = u64::from(w) * u64::from(h);
     px * channels * 2 + px * channels
 }
+
+/// Reference-metric cache held for a whole quality search (zero above 13 MP,
+/// where the search does not cache). About 1.5 bytes per pixel: 17 MiB at
+/// 12 MP.
+pub(crate) fn metric_cache_estimate(w: u32, h: u32) -> u64 { crate::photo_opt::quality::cache_bytes(w, h) }
+
+/// Whether the search may keep the metric cache: only while the working set
+/// including it stays within `ADAPTIVE_LIMIT`. Otherwise every trial is
+/// evaluated without it (same results, more time).
+pub(crate) fn metric_cache_fits(w: u32, h: u32, channels: u64) -> bool { adaptive_estimate(w, h, channels) + metric_cache_estimate(w, h) <= ADAPTIVE_LIMIT }
 
 /// Auto's same-size JPEG re-encode is optional, so it is skipped (the exact
 /// result is kept) when its measured working set would be large: in WASM the
@@ -42,7 +53,7 @@ pub(crate) fn adaptive_estimate(w: u32, h: u32, channels: u64) -> u64 {
 pub(crate) const REENCODE_LIMIT: u64 = 320 << 20;
 
 pub(crate) fn reencode_estimate(w: u32, h: u32, channels: u64) -> u64 {
-    u64::from(w) * u64::from(h) * channels * 4
+    u64::from(w) * u64::from(h) * channels * 4 + metric_cache_estimate(w, h)
 }
 
 /// Deterministic trial cap for the JPEG quality search: enough to bisect a
@@ -67,5 +78,23 @@ mod tests {
         assert!(reencode_estimate(6000, 4000, 3) <= REENCODE_LIMIT);
         assert!(reencode_estimate(8000, 6000, 3) > REENCODE_LIMIT);
         assert!(reencode_estimate(8000, 6000, 1) <= REENCODE_LIMIT);
+        // The metric cache is counted: about 17 MiB at 12 MP, none above 13 MP.
+        let c = metric_cache_estimate(4032, 3024);
+        assert!(c > 16 << 20 && c < 19 << 20, "{c}");
+        assert_eq!(metric_cache_estimate(6000, 4000), 0);
+        assert!(metric_cache_fits(4032, 3024, 3));
+    }
+    /// Counting the cache must not change which images are accepted: every
+    /// allowed size passes or fails each limit exactly as without it.
+    #[test]
+    fn cache_accounting_changes_no_decision() {
+        for (w, h) in [(6000, 4000), (4899, 4899), (8000, 3000), (4000, 6000), (12000, 2000), (5657, 5657), (6928, 6928)] {
+            for c in [1u64, 3] {
+                let px = u64::from(w) * u64::from(h);
+                // Every size the search accepts also has room for the cache.
+                if adaptive_estimate(w, h, c) <= ADAPTIVE_LIMIT { assert!(metric_cache_fits(w, h, c), "{w}x{h}x{c}"); }
+                assert_eq!(reencode_estimate(w, h, c) > REENCODE_LIMIT, px * c * 4 > REENCODE_LIMIT, "{w}x{h}x{c}");
+            }
+        }
     }
 }

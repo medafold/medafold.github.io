@@ -227,190 +227,10 @@ fn linear_lut() -> [f64; 256] {
     t
 }
 
-struct Luma<'a> { img: &'a Image<'a>, lut: &'a [f64; 256] }
-impl Luma<'_> {
-    #[inline]
-    fn row(&self, y: usize, out: &mut [f64]) {
-        let w = self.img.width;
-        let c = self.img.channels;
-        let row = &self.img.data[y * w * c..(y + 1) * w * c];
-        for x in 0..w {
-            out[x] = if c == 1 { self.lut[usize::from(row[x])] } else {
-                let p = &row[x * c..x * c + 3];
-                0.2126 * self.lut[usize::from(p[0])] + 0.7152 * self.lut[usize::from(p[1])] + 0.0722 * self.lut[usize::from(p[2])]
-            };
-        }
-    }
-}
-
-/// Rolling window of luminance rows y-1..=y+8 (clamped) for a band.
-struct Band { rows: Vec<Vec<f64>>, first: isize }
-impl Band {
-    fn load(l: &Luma, y0: usize, h: usize, w: usize) -> Band {
-        let first = y0 as isize - 1;
-        let n = 10.min(h - y0 + 2);
-        let mut rows = Vec::with_capacity(n);
-        for k in 0..n {
-            let y = (first + k as isize).clamp(0, h as isize - 1) as usize;
-            let mut r = vec![0.0; w];
-            l.row(y, &mut r);
-            rows.push(r);
-        }
-        Band { rows, first }
-    }
-    #[inline]
-    fn at(&self, x: isize, y: isize, w: usize, h: usize) -> f64 {
-        let y = y.clamp(0, h as isize - 1);
-        let idx = (y - self.first).clamp(0, self.rows.len() as isize - 1) as usize;
-        self.rows[idx][x.clamp(0, w as isize - 1) as usize]
-    }
-    #[inline]
-    fn sobel(&self, x: usize, y: usize, w: usize, h: usize) -> (f64, f64) {
-        let (x, y) = (x as isize, y as isize);
-        let p = |dx: isize, dy: isize| self.at(x + dx, y + dy, w, h);
-        let gx = (p(1, -1) + 2.0 * p(1, 0) + p(1, 1)) - (p(-1, -1) + 2.0 * p(-1, 0) + p(-1, 1));
-        let gy = (p(-1, 1) + 2.0 * p(0, 1) + p(1, 1)) - (p(-1, -1) + 2.0 * p(0, -1) + p(1, -1));
-        (gx / 8.0, gy / 8.0)
-    }
-}
-
 pub(crate) const STRONG_EDGE: f64 = 0.08;
 /// Smooth tiles needed before the blocking metric applies.
 const MIN_BLOCKING_TILES: u64 = 64;
 pub(crate) const SMOOTH: f64 = 0.02;
-
-/// Compute every metric. Panics never; mismatched shapes return an error.
-pub(crate) fn evaluate(a: &Image, b: &Image) -> Result<Metrics, String> {
-    if a.width != b.width || a.height != b.height || a.channels != b.channels || a.width == 0 || a.height == 0 {
-        return Err("quality reference and candidate shapes differ".into());
-    }
-    if !matches!(a.channels, 1 | 3) { return Err("unsupported channel layout for quality metrics".into()); }
-    let need = a.width.checked_mul(a.height).and_then(|v| v.checked_mul(a.channels)).ok_or("size overflow")?;
-    if a.data.len() != need || b.data.len() != need { return Err("buffer length mismatch".into()); }
-    let (w, h, c) = (a.width, a.height, a.channels);
-    let lut = linear_lut();
-    let (detail_loss, dark_detail_loss) = detail_loss(a, b, &lut);
-    let (la, lb) = (Luma { img: a, lut: &lut }, Luma { img: b, lut: &lut });
-    let mut hist = [0u64; 256];
-    let mut sq: u64 = 0;
-    let (mut ssim_sum, mut ssim_weight, mut worst_ssim) = (0.0f64, 0.0f64, 1.0f64);
-    let mut worst_rmse = 0.0f64;
-    let (mut edge_num, mut edge_den, mut worst_edge, mut any_edge) = (0.0f64, 0.0f64, 0.0f64, false);
-    let (mut worst_smooth, mut any_smooth) = (0.0f64, false);
-    let mut h_ssim = Hist::new(-1.0, 1.0, 0.001);
-    let mut h_rmse = Hist::new(0.0, 128.0, 0.01);
-    let mut h_edge = Hist::new(0.0, 4.0, 0.001);
-    let mut h_smooth = Hist::new(0.0, 64.0, 0.01);
-    let (mut blk_b, mut blk_bn, mut blk_i, mut blk_in) = (0u64, 0u64, 0u64, 0u64);
-    let step_err = |p: usize, q: usize| -> u64 {
-        let d = (i32::from(b.data[p]) - i32::from(b.data[q])) - (i32::from(a.data[p]) - i32::from(a.data[q]));
-        u64::from(d.unsigned_abs())
-    };
-    const C1: f64 = 0.0001; // (0.01 * L)^2, L = 1
-    const C2: f64 = 0.0009; // (0.03 * L)^2
-    for y0 in (0..h).step_by(8) {
-        let (ba, bb) = (Band::load(&la, y0, h, w), Band::load(&lb, y0, h, w));
-        let th = 8.min(h - y0);
-        for x0 in (0..w).step_by(8) {
-            let tw = 8.min(w - x0);
-            let n = (tw * th) as f64;
-            let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0, 0.0, 0.0, 0.0, 0.0);
-            let mut tile_sq: u64 = 0;
-            let (mut t_num, mut t_den, mut strong) = (0.0, 0.0, 0usize);
-            let mut max_grad = 0.0f64;
-            for y in y0..y0 + th {
-                for x in x0..x0 + tw {
-                    let base = (y * w + x) * c;
-                    for k in 0..c {
-                        let d = i32::from(a.data[base + k]) - i32::from(b.data[base + k]);
-                        hist[d.unsigned_abs() as usize] += 1;
-                        tile_sq += (d * d) as u64;
-                    }
-                    let ya = ba.at(x as isize, y as isize, w, h);
-                    let yb = bb.at(x as isize, y as isize, w, h);
-                    sa += ya; sb += yb; saa += ya * ya; sbb += yb * yb; sab += ya * yb;
-                    let (gax, gay) = ba.sobel(x, y, w, h);
-                    let mag = (gax * gax + gay * gay).sqrt();
-                    max_grad = max_grad.max(mag);
-                    if mag >= STRONG_EDGE {
-                        let (gbx, gby) = bb.sobel(x, y, w, h);
-                        let e = ((gax - gbx).powi(2) + (gay - gby).powi(2)).sqrt();
-                        t_num += e; t_den += mag; strong += 1;
-                    }
-                }
-            }
-            sq += tile_sq;
-            let rmse = (tile_sq as f64 / (n * c as f64)).sqrt();
-            worst_rmse = worst_rmse.max(rmse);
-            h_rmse.add(rmse);
-            let (ma, mb) = (sa / n, sb / n);
-            let va = (saa / n - ma * ma).max(0.0);
-            let vb = (sbb / n - mb * mb).max(0.0);
-            let cov = sab / n - ma * mb;
-            let ssim = ((2.0 * ma * mb + C1) * (2.0 * cov + C2)) / ((ma * ma + mb * mb + C1) * (va + vb + C2));
-            let ssim = ssim.clamp(-1.0, 1.0);
-            ssim_sum += ssim * n;
-            ssim_weight += n;
-            worst_ssim = worst_ssim.min(ssim);
-            h_ssim.add(ssim);
-            if strong > 0 {
-                any_edge = true;
-                edge_num += t_num;
-                edge_den += t_den;
-                if strong >= 4 { let e = t_num / (t_den + 1e-9); worst_edge = worst_edge.max(e); h_edge.add(e); }
-            }
-            if max_grad < SMOOTH && tw * th >= 16 {
-                any_smooth = true;
-                worst_smooth = worst_smooth.max(rmse);
-                h_smooth.add(rmse);
-                for y in y0..y0 + th {
-                    for x in x0..x0 + tw {
-                        let base = (y * w + x) * c;
-                        for k in 0..c {
-                            if x > 0 {
-                                let e = step_err(base + k, base - c + k);
-                                if x == x0 { blk_b += e; blk_bn += 1; } else { blk_i += e; blk_in += 1; }
-                            }
-                            if y > 0 {
-                                let e = step_err(base + k, base - w * c + k);
-                                if y == y0 { blk_b += e; blk_bn += 1; } else { blk_i += e; blk_in += 1; }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let total: u64 = hist.iter().sum();
-    let p99_rank = (total as f64 * 0.99).ceil() as u64;
-    let mut acc = 0u64;
-    let mut p99 = 0u8;
-    for (v, &cnt) in hist.iter().enumerate() { acc += cnt; if acc >= p99_rank { p99 = v as u8; break; } }
-    let max_error = hist.iter().rposition(|&x| x > 0).unwrap_or(0) as u8;
-    let mse = sq as f64 / total as f64;
-    Ok(Metrics {
-        identical: sq == 0,
-        psnr: if mse == 0.0 { None } else { Some(10.0 * (65025.0 / mse).log10()) },
-        ssim_mean: ssim_sum / ssim_weight,
-        worst_tile_ssim: worst_ssim,
-        p99_error: p99,
-        max_error,
-        worst_tile_rmse: worst_rmse,
-        edge_error: any_edge.then(|| edge_num / (edge_den + 1e-9)),
-        worst_tile_edge_error: any_edge.then_some(worst_edge),
-        smooth_rmse: any_smooth.then_some(worst_smooth),
-        // Percentiles never report better than the exact extremes.
-        tile_ssim_p1: h_ssim.low(0.01).max(worst_ssim),
-        tile_rmse_p99: h_rmse.high(0.99).min(worst_rmse),
-        tile_edge_error_p99: (h_edge.n > 0).then(|| h_edge.high(0.99).min(worst_edge)),
-        smooth_rmse_p99: any_smooth.then(|| h_smooth.high(0.99).min(worst_smooth)),
-        detail_loss, dark_detail_loss,
-        smooth_blocking: (blk_bn >= MIN_BLOCKING_TILES * 16 * c as u64 && blk_in > 0).then(|| {
-            let (bd, inner) = (blk_b as f64 / blk_bn as f64, blk_i as f64 / blk_in as f64);
-            (bd - inner).max(0.0) / (1.0 + inner)
-        }),
-    })
-}
 
 /// High-pass threshold: a pixel is detail when |H| >= max(FLOOR, K * sigma),
 /// sigma the tile's robust high-pass noise (1.4826 * median |H|).
@@ -446,122 +266,466 @@ impl LStar {
     #[inline]
     fn of(&self, y: f64) -> f64 {
         let p = y.clamp(0.0, 1.0) * Self::N as f64;
-        let i = (p as usize).min(Self::N - 1);
+        // p is in [0, N]: truncating through u32 gives the same index as
+        // through usize, with a cheaper conversion.
+        let i = (p as u32 as usize).min(Self::N - 1);
         let f = p - i as f64;
         self.table[i] + (self.table[i + 1] - self.table[i]) * f
     }
 }
 
-/// L* rows y0-2 ..= y0+9 (clamped) for one 8-row band, from index `from`.
-fn lstar_rows(img: &Image, lin: &[f64; 256], ls: &LStar, y0: usize, out: &mut [Vec<f64>], from: usize) {
-    let (w, h, c) = (img.width, img.height, img.channels);
-    for (k, row) in out.iter_mut().enumerate().skip(from) {
-        let y = (y0 as isize - 2 + k as isize).clamp(0, h as isize - 1) as usize;
-        let src = &img.data[y * w * c..(y + 1) * w * c];
-        for x in 0..w {
-            let yl = if c == 1 { lin[usize::from(src[x])] } else {
-                let p = &src[x * c..x * c + 3];
-                0.2126 * lin[usize::from(p[0])] + 0.7152 * lin[usize::from(p[1])] + 0.0722 * lin[usize::from(p[2])]
-            };
-            row[x] = ls.of(yl);
-        }
+/// Per-channel luminance tables: `R[r] + G[g] + B[b]` evaluates
+/// `0.2126 * lin[r] + 0.7152 * lin[g] + 0.0722 * lin[b]` left to right with
+/// the same IEEE products, so it is bit-identical to computing it in place.
+struct LumaLut { lin: [f64; 256], r: [f64; 256], g: [f64; 256], b: [f64; 256] }
+impl LumaLut {
+    fn new() -> LumaLut {
+        let lin = linear_lut();
+        LumaLut { lin, r: lin.map(|v| 0.2126 * v), g: lin.map(|v| 0.7152 * v), b: lin.map(|v| 0.0722 * v) }
     }
 }
 
-/// 3x3 high-pass (value minus the mean of its clamped 3x3 neighbourhood) of
-/// rows y0-1 ..= y0+8 from the L* rows y0-2 ..= y0+9, from index `from`.
-fn highpass(l: &[Vec<f64>], w: usize, out: &mut [Vec<f64>], from: usize) {
-    for (k, row) in out.iter_mut().enumerate().skip(from) {
-        let (r0, r1, r2) = (&l[k], &l[k + 1], &l[k + 2]);
-        for x in 0..w {
-            let (xm, xp) = (x.saturating_sub(1), (x + 1).min(w - 1));
-            let s = r0[xm] + r0[x] + r0[xp] + r1[xm] + r1[x] + r1[xp] + r2[xm] + r2[x] + r2[xp];
-            row[x] = r1[x] - s / 9.0;
-        }
+/// Rows `y0 - 2 ..= y0 + 9` (clamped to the image) of one 8-row band, each
+/// with one replicated pixel on either side (index `x + 1` is pixel `x`), so
+/// neighbourhood reads need no clamping.
+struct Rows { s: usize, v: Vec<f64> }
+impl Rows {
+    fn new(n: usize, w: usize) -> Rows { Rows { s: w + 2, v: vec![0.0; n * (w + 2)] } }
+    #[inline(always)]
+    fn row(&self, k: usize) -> &[f64] { &self.v[k * self.s..(k + 1) * self.s] }
+    #[inline(always)]
+    fn row_mut(&mut self, k: usize) -> &mut [f64] { &mut self.v[k * self.s..(k + 1) * self.s] }
+    /// After moving to the next band: rows `8..` become rows `0..`.
+    fn shift8(&mut self) { let s = self.s; self.v.copy_within(8 * s.., 0); }
+}
+
+fn luma_row(img: &Image, t: &LumaLut, y: usize, out: &mut [f64]) {
+    let (w, c) = (img.width, img.channels);
+    let src = &img.data[y * w * c..(y + 1) * w * c];
+    let o = &mut out[1..w + 1];
+    if c == 1 {
+        for (d, &s) in o.iter_mut().zip(src) { *d = t.lin[usize::from(s)]; }
+    } else {
+        for (d, p) in o.iter_mut().zip(src.chunks_exact(3)) { *d = t.r[usize::from(p[0])] + t.g[usize::from(p[1])] + t.b[usize::from(p[2])]; }
+    }
+    out[0] = out[1];
+    out[w + 1] = out[w];
+}
+
+/// Luminance rows of a band, from row index `from` (rows are `clamp(y0 - 2 + k)`).
+fn luma_rows(img: &Image, t: &LumaLut, y0: usize, rows: &mut Rows, from: usize) {
+    let h = img.height as isize;
+    for k in from..12 {
+        let y = (y0 as isize - 2 + k as isize).clamp(0, h - 1) as usize;
+        luma_row(img, t, y, rows.row_mut(k));
     }
 }
 
-/// Faint-detail loss: (worst region, worst dark region).
+fn lstar_of_rows(l: &Rows, ls: &LStar, out: &mut Rows, from: usize) {
+    for k in from..12 {
+        let (src, dst) = (&l.v[k * l.s..(k + 1) * l.s], &mut out.v[k * out.s..(k + 1) * out.s]);
+        for (d, &v) in dst.iter_mut().zip(src) { *d = ls.of(v); }
+    }
+}
+
+/// 3x3 high-pass of L* row `k + 1` (row `y0 - 1 + k`), at padded index `i`,
+/// summed in the original order.
+#[inline(always)]
+fn highpass_at(r0: &[f64], r1: &[f64], r2: &[f64], i: usize) -> f64 {
+    let s = r0[i - 1] + r0[i] + r0[i + 1] + r1[i - 1] + r1[i] + r1[i + 1] + r2[i - 1] + r2[i] + r2[i + 1];
+    r1[i] - s / 9.0
+}
+
+/// `highpass_at` of the L* of luminance rows `k..=k + 2`, computing only
+/// the nine L* values it reads (same values, same order).
+#[inline]
+fn highpass_lazy(l: &Rows, ls: &LStar, k: usize, i: usize) -> f64 {
+    let (r0, r1, r2) = (l.row(k), l.row(k + 1), l.row(k + 2));
+    let c = ls.of(r1[i]);
+    let s = ls.of(r0[i - 1]) + ls.of(r0[i]) + ls.of(r0[i + 1]) + ls.of(r1[i - 1]) + c + ls.of(r1[i + 1]) + ls.of(r2[i - 1]) + ls.of(r2[i]) + ls.of(r2[i + 1]);
+    c - s / 9.0
+}
+
+/// High-pass rows `y0 - 1 + k` for k in `from..10` from the L* rows.
+fn highpass_rows(l: &Rows, w: usize, out: &mut Rows, from: usize) {
+    for k in from..10 {
+        let (r0, r1, r2) = (l.row(k), l.row(k + 1), l.row(k + 2));
+        let o = &mut out.v[k * out.s..(k + 1) * out.s];
+        for i in 1..=w { o[i] = highpass_at(r0, r1, r2, i); }
+    }
+}
+
+#[inline(always)]
+fn sobel(r0: &[f64], r1: &[f64], r2: &[f64], i: usize) -> (f64, f64) {
+    let gx = (r0[i + 1] + 2.0 * r1[i + 1] + r2[i + 1]) - (r0[i - 1] + 2.0 * r1[i - 1] + r2[i - 1]);
+    let gy = (r2[i - 1] + 2.0 * r2[i] + r2[i + 1]) - (r0[i - 1] + 2.0 * r0[i] + r0[i + 1]);
+    (gx / 8.0, gy / 8.0)
+}
+
+/// Compute every metric. Panics never; mismatched shapes return an error.
 ///
-/// Detail pixels are reference high-pass pixels above the tile's noise
-/// threshold, in tiles with a quiet background, with at least two same-sign
-/// neighbours above the same threshold (lines, strokes, small blobs; isolated
-/// noise rarely qualifies). Per 32x32 region with at least 16 detail pixels,
-/// loss = sum (Ha - Hb)^2 / sum Ha^2 over them: 0 when the candidate keeps
-/// the detail, 1 when it flattens it.
-fn detail_loss(a: &Image, b: &Image, lin: &[f64; 256]) -> (Option<f64>, Option<f64>) {
-    let (w, h) = (a.width, a.height);
+/// One pass over 8-row bands. Every floating-point value is computed with
+/// the same operations in the same order as the straightforward definition
+/// (`quality_reference.rs`, used by the tests), so the metrics are
+/// bit-identical to it; only clamping, bounds checks and repeated work are gone.
+pub(crate) fn evaluate(a: &Image, b: &Image) -> Result<Metrics, String> { evaluate_cached(a, b, &mut Cache::off()) }
+
+/// Reference-only per-tile results, computed by the first evaluation against
+/// a reference and reused, bit for bit, by later ones (the quality search
+/// compares several candidates with the same prepared reference). At most
+/// `cache_bytes(w, h)`; not kept above `CACHE_MAX_PIXELS`.
+pub(crate) struct Cache {
+    enabled: bool, key: (usize, usize, usize), tiles: Vec<RefTile>, quiet_bands: Vec<bool>,
+    /// Faint-detail pixels of the reference, in visiting order: band row
+    /// `k - 1` in the low 3 bits and the column above them, and the
+    /// reference high-pass value. Dropped (`detail_ok` false) when there are
+    /// more than one per 16 pixels; quiet tiles are then recomputed instead.
+    detail_ok: bool, dpos: Vec<u32>, dval: Vec<f64>, band_detail: Vec<u32>,
+    /// Detail-pixel limit override (tests).
+    cap: Option<usize>,
+}
+#[derive(Clone, Copy)]
+struct RefTile {
+    /// SSIM sums of the reference luminance, in pixel order.
+    sa: f64, saa: f64,
+    /// Sum of the tile's reference L*, as added to its detail region.
+    lsum: f64,
+    /// Faint-detail threshold of a quiet tile; NaN when the tile takes no part.
+    thr: f64,
+    /// This tile's entries in `Cache::dpos` / `dval`.
+    dstart: u32, dlen: u32,
+    /// Any strong reference edge; smooth tile (max gradient below SMOOTH).
+    strong: bool, smooth: bool,
+}
+/// Above this the search's peak is already large (a 24 MP 4:4:4 re-encode
+/// peaks near 400 MiB in WASM), so the cache is not added to it; at 12 MP
+/// phone sizes it is at most about 19 MiB.
+const CACHE_MAX_PIXELS: usize = 13_000_000;
+/// Upper bound of what a `Cache` holds for a `w` x `h` reference (any channel
+/// count): one `RefTile` per 8x8 tile, at most one detail entry per 16
+/// pixels, and two small per-band arrays. Zero above `CACHE_MAX_PIXELS`,
+/// where nothing is cached.
+pub(crate) fn cache_bytes(w: u32, h: u32) -> u64 {
+    let (w, h) = (u64::from(w), u64::from(h));
+    if w * h > CACHE_MAX_PIXELS as u64 { return 0; }
+    let tiles = w.div_ceil(8) * h.div_ceil(8) * std::mem::size_of::<RefTile>() as u64;
+    let detail = (w * h / 16).max(64) * (std::mem::size_of::<u32>() + std::mem::size_of::<f64>()) as u64;
+    let bands = h.div_ceil(8) * (std::mem::size_of::<bool>() + std::mem::size_of::<u32>()) as u64;
+    tiles + detail + bands
+}
+impl Cache {
+    /// A cache when `allowed`, else one that never stores anything.
+    pub(crate) fn when(allowed: bool) -> Cache { if allowed { Cache::new() } else { Cache::off() } }
+    pub(crate) fn new() -> Cache { Cache { enabled: true, key: (0, 0, 0), tiles: Vec::new(), quiet_bands: Vec::new(), detail_ok: false, dpos: Vec::new(), dval: Vec::new(), band_detail: Vec::new(), cap: None } }
+    fn off() -> Cache { Cache { enabled: false, ..Cache::new() } }
+}
+
+/// `evaluate`, reusing (or filling) `cache` for the reference `a`. The cache
+/// must only ever be used with one reference image.
+pub(crate) fn evaluate_cached(a: &Image, b: &Image, cache: &mut Cache) -> Result<Metrics, String> {
+    if a.width != b.width || a.height != b.height || a.channels != b.channels || a.width == 0 || a.height == 0 {
+        return Err("quality reference and candidate shapes differ".into());
+    }
+    if !matches!(a.channels, 1 | 3) { return Err("unsupported channel layout for quality metrics".into()); }
+    let need = a.width.checked_mul(a.height).and_then(|v| v.checked_mul(a.channels)).ok_or("size overflow")?;
+    if a.data.len() != need || b.data.len() != need { return Err("buffer length mismatch".into()); }
+    let (w, h, c) = (a.width, a.height, a.channels);
+    let ntiles = w.div_ceil(8) * h.div_ceil(8);
+    let cached = cache.enabled && cache.key == (w, h, c) && cache.tiles.len() == ntiles;
+    let fill = cache.enabled && !cached && w * h <= CACHE_MAX_PIXELS;
+    if fill {
+        cache.tiles.clear(); cache.tiles.reserve_exact(ntiles); cache.quiet_bands = vec![false; h.div_ceil(8)];
+        cache.detail_ok = true; cache.dpos.clear(); cache.dval.clear(); cache.band_detail = vec![0; h.div_ceil(8)];
+    }
+    let detail_cap = cache.cap.unwrap_or((w * h / 16).max(64));
+    let mut ti = 0usize;
+    let lut = LumaLut::new();
     let ls = LStar::new();
-    let mut la = vec![vec![0.0; w]; 12];
-    let mut lb = vec![vec![0.0; w]; 12];
-    let mut ha = vec![vec![0.0; w]; 10];
-    let mut hb = vec![vec![0.0; w]; 10];
+    let mut hist = [0u64; 256];
+    let mut sq: u64 = 0;
+    let (mut ssim_sum, mut ssim_weight, mut worst_ssim) = (0.0f64, 0.0f64, 1.0f64);
+    let mut worst_rmse = 0.0f64;
+    let (mut edge_num, mut edge_den, mut worst_edge, mut any_edge) = (0.0f64, 0.0f64, 0.0f64, false);
+    let (mut worst_smooth, mut any_smooth) = (0.0f64, false);
+    let mut h_ssim = Hist::new(-1.0, 1.0, 0.001);
+    let mut h_rmse = Hist::new(0.0, 128.0, 0.01);
+    let mut h_edge = Hist::new(0.0, 4.0, 0.001);
+    let mut h_smooth = Hist::new(0.0, 64.0, 0.01);
+    let (mut blk_b, mut blk_bn, mut blk_i, mut blk_in) = (0u64, 0u64, 0u64, 0u64);
+    const C1: f64 = 0.0001; // (0.01 * L)^2, L = 1
+    const C2: f64 = 0.0009; // (0.03 * L)^2
+    // Luminance, L* and high-pass rows of both images (see `Rows`).
+    let (mut ya_rows, mut yb_rows) = (Rows::new(12, w), Rows::new(12, w));
+    let (mut la, mut lb) = (Rows::new(12, w), Rows::new(12, w));
+    let mut ha = Rows::new(10, w);
+    // Faint detail, per region column: sum Ha^2, sum (Ha-Hb)^2, detail pixels, sum L*, pixels.
     let nreg = w.div_ceil(DETAIL_REGION);
-    // Per region column: sum Ha^2, sum (Ha-Hb)^2, detail pixels, sum L*, pixels.
     let mut acc = vec![(0.0f64, 0.0f64, 0u32, 0.0f64, 0u32); nreg];
-    let (mut worst, mut worst_dark): (Option<f64>, Option<f64>) = (None, None);
+    let (mut worst_detail, mut worst_dark): (Option<f64>, Option<f64>) = (None, None);
     let mut tile = [0.0f64; 64];
+    // Candidate L* rows are needed only around detail pixels: computed per band on demand.
+    let mut lb_band = usize::MAX;
     for y0 in (0..h).step_by(8) {
-        // Rolling buffers: after the first band, the previous band's last
-        // rows are this band's first ones (clamping included), so only the 8
-        // new rows are computed.
+        // After the first band, the previous band's last four rows are this
+        // band's first four (clamping included): only eight rows are new.
         let from = if y0 == 0 { 0 } else {
-            for v in [&mut la, &mut lb, &mut ha, &mut hb] { v.rotate_left(8); }
-            usize::MAX
+            ya_rows.shift8(); yb_rows.shift8();
+            if !cached { la.shift8(); ha.shift8(); }
+            4
         };
-        lstar_rows(a, lin, &ls, y0, &mut la, from.min(4));
-        lstar_rows(b, lin, &ls, y0, &mut lb, from.min(4));
-        highpass(&la, w, &mut ha, from.min(2));
-        highpass(&lb, w, &mut hb, from.min(2));
+        luma_rows(a, &lut, y0, &mut ya_rows, from);
+        luma_rows(b, &lut, y0, &mut yb_rows, from);
+        if !cached {
+            lstar_of_rows(&ya_rows, &ls, &mut la, from);
+            highpass_rows(&la, w, &mut ha, from / 2);
+        } else if !cache.detail_ok && cache.quiet_bands[y0 / 8] {
+            // Only bands with quiet tiles need the reference high-pass again.
+            lstar_of_rows(&ya_rows, &ls, &mut la, 0);
+            highpass_rows(&la, w, &mut ha, 0);
+        }
         let th = 8.min(h - y0);
-        // ha[k] is row y0 - 1 + k.
         for x0 in (0..w).step_by(8) {
             let tw = 8.min(w - x0);
+            let n = (tw * th) as f64;
+            let mut tile_sq: u64 = 0;
+            for y in y0..y0 + th {
+                let r = (y * w + x0) * c..(y * w + x0 + tw) * c;
+                for (&p, &q) in a.data[r.clone()].iter().zip(&b.data[r]) {
+                    let d = i32::from(p) - i32::from(q);
+                    hist[d.unsigned_abs() as usize] += 1;
+                    tile_sq += (d * d) as u64;
+                }
+            }
+            let (mut sa, mut sb, mut saa, mut sbb, mut sab) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            let (mut t_num, mut t_den, mut strong) = (0.0, 0.0, 0usize);
+            let mut max_grad = 0.0f64;
+            let rt = if cached { Some(cache.tiles[ti]) } else { None };
+            ti += 1;
+            if let Some(t) = rt {
+                // Same sums as below, in the same order; the reference's are cached.
+                sa = t.sa; saa = t.saa;
+                if !t.smooth { max_grad = f64::INFINITY; }
+                for y in y0..y0 + th {
+                    let k = y - y0 + 2;
+                    let (a1, b1) = (&ya_rows.row(k)[x0 + 1..x0 + tw + 1], &yb_rows.row(k)[x0 + 1..x0 + tw + 1]);
+                    for (&ya, &yb) in a1.iter().zip(b1) { sb += yb; sbb += yb * yb; sab += ya * yb; }
+                }
+                if t.strong {
+                    for y in y0..y0 + th {
+                        let k = y - y0 + 2;
+                        let (a0, a1, a2) = (ya_rows.row(k - 1), ya_rows.row(k), ya_rows.row(k + 1));
+                        let (b0, b1, b2) = (yb_rows.row(k - 1), yb_rows.row(k), yb_rows.row(k + 1));
+                        for i in x0 + 1..x0 + tw + 1 {
+                            let (gax, gay) = sobel(a0, a1, a2, i);
+                            let mag = (gax * gax + gay * gay).sqrt();
+                            if mag >= STRONG_EDGE {
+                                let (gbx, gby) = sobel(b0, b1, b2, i);
+                                let e = ((gax - gbx).powi(2) + (gay - gby).powi(2)).sqrt();
+                                t_num += e; t_den += mag; strong += 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+            for y in y0..y0 + th {
+                let k = y - y0 + 2;
+                let (a0, a1, a2) = (ya_rows.row(k - 1), ya_rows.row(k), ya_rows.row(k + 1));
+                let (b0, b1, b2) = (yb_rows.row(k - 1), yb_rows.row(k), yb_rows.row(k + 1));
+                for i in x0 + 1..x0 + tw + 1 {
+                    let (ya, yb) = (a1[i], b1[i]);
+                    sa += ya; sb += yb; saa += ya * ya; sbb += yb * yb; sab += ya * yb;
+                    let (gax, gay) = sobel(a0, a1, a2, i);
+                    let mag = (gax * gax + gay * gay).sqrt();
+                    max_grad = max_grad.max(mag);
+                    if mag >= STRONG_EDGE {
+                        let (gbx, gby) = sobel(b0, b1, b2, i);
+                        let e = ((gax - gbx).powi(2) + (gay - gby).powi(2)).sqrt();
+                        t_num += e; t_den += mag; strong += 1;
+                    }
+                }
+            }
+            }
+            sq += tile_sq;
+            let rmse = (tile_sq as f64 / (n * c as f64)).sqrt();
+            worst_rmse = worst_rmse.max(rmse);
+            h_rmse.add(rmse);
+            let (ma, mb) = (sa / n, sb / n);
+            let va = (saa / n - ma * ma).max(0.0);
+            let vb = (sbb / n - mb * mb).max(0.0);
+            let cov = sab / n - ma * mb;
+            let ssim = ((2.0 * ma * mb + C1) * (2.0 * cov + C2)) / ((ma * ma + mb * mb + C1) * (va + vb + C2));
+            let ssim = ssim.clamp(-1.0, 1.0);
+            ssim_sum += ssim * n;
+            ssim_weight += n;
+            worst_ssim = worst_ssim.min(ssim);
+            h_ssim.add(ssim);
+            if strong > 0 {
+                any_edge = true;
+                edge_num += t_num;
+                edge_den += t_den;
+                if strong >= 4 { let e = t_num / (t_den + 1e-9); worst_edge = worst_edge.max(e); h_edge.add(e); }
+            }
+            if max_grad < SMOOTH && tw * th >= 16 {
+                any_smooth = true;
+                worst_smooth = worst_smooth.max(rmse);
+                h_smooth.add(rmse);
+                // Integer sums: the order of accumulation does not matter.
+                let sad = |pa: &[u8], qa: &[u8], pb: &[u8], qb: &[u8]| -> u64 {
+                    let n = pa.len();
+                    let (qa, pb, qb) = (&qa[..n], &pb[..n], &qb[..n]);
+                    let mut s = 0u32;
+                    for i in 0..n { s += ((i32::from(pb[i]) - i32::from(qb[i])) - (i32::from(pa[i]) - i32::from(qa[i]))).unsigned_abs(); }
+                    u64::from(s)
+                };
+                let (cw, rw) = (tw * c, w * c);
+                for y in y0..y0 + th {
+                    let o = (y * w + x0) * c;
+                    if x0 > 0 {
+                        // Step across the tile's left boundary, then inside the tile.
+                        blk_b += sad(&a.data[o..o + c], &a.data[o - c..o], &b.data[o..o + c], &b.data[o - c..o]);
+                        blk_bn += c as u64;
+                    }
+                    blk_i += sad(&a.data[o + c..o + cw], &a.data[o..o + cw - c], &b.data[o + c..o + cw], &b.data[o..o + cw - c]);
+                    blk_in += (cw - c) as u64;
+                    if y > 0 {
+                        let e = sad(&a.data[o..o + cw], &a.data[o - rw..o - rw + cw], &b.data[o..o + cw], &b.data[o - rw..o - rw + cw]);
+                        if y == y0 { blk_b += e; blk_bn += cw as u64; } else { blk_i += e; blk_in += cw as u64; }
+                    }
+                }
+            }
+            // Faint detail (see `Metrics::detail_loss`). ha row k is image row y0 - 1 + k.
             let r = &mut acc[x0 / DETAIL_REGION];
-            r.3 += la[2..2 + th].iter().map(|row| row[x0..x0 + tw].iter().sum::<f64>()).sum::<f64>();
+            let lsum = match rt { Some(t) => t.lsum, None => (2..2 + th).map(|k| la.row(k)[x0 + 1..x0 + 1 + tw].iter().sum::<f64>()).sum::<f64>() };
+            r.3 += lsum;
             r.4 += (tw * th) as u32;
-            if tw * th < 16 { continue; }
-            let mut n = 0;
-            for row in &ha[1..=th] { for v in &row[x0..x0 + tw] { tile[n] = v.abs(); n += 1; } }
-            let mid = n / 2;
-            let (_, med, _) = tile[..n].select_nth_unstable_by(mid, f64::total_cmp);
-            let sigma = 1.4826 * *med;
-            if sigma > DETAIL_QUIET { continue; }
-            let thr = DETAIL_FLOOR.max(DETAIL_K * sigma);
+            let thr = match rt {
+                Some(t) if cache.detail_ok => {
+                    // Reference detail pixels are cached: only the candidate's
+                    // high-pass is computed, at those pixels.
+                    let lazy = (cache.band_detail[y0 / 8] as usize) * 9 < 12 * (w + 2);
+                    for j in t.dstart as usize..(t.dstart + t.dlen) as usize {
+                        let (p, v) = (cache.dpos[j] as usize, cache.dval[j]);
+                        let (x, k) = (p >> 3, (p & 7) + 1);
+                        let hb = if lazy { highpass_lazy(&yb_rows, &ls, k, x + 1) } else {
+                            if lb_band != y0 { lstar_of_rows(&yb_rows, &ls, &mut lb, 0); lb_band = y0; }
+                            highpass_at(lb.row(k), lb.row(k + 1), lb.row(k + 2), x + 1)
+                        };
+                        let d = v - hb;
+                        r.0 += v * v; r.1 += d * d; r.2 += 1;
+                    }
+                    continue;
+                }
+                Some(t) if t.thr.is_nan() => continue,
+                Some(t) => t.thr,
+                None => {
+                    let thr = 'quiet: {
+                        if tw * th < 16 { break 'quiet f64::NAN; }
+                        let mut m = 0;
+                        // sigma = 1.4826 * median is monotonic in the median: when at least
+                        // m - mid samples alone give sigma > DETAIL_QUIET, so does the
+                        // median, and the tile is skipped without selecting it.
+                        let mut loud = 0;
+                        for k in 1..=th { for v in &ha.row(k)[x0 + 1..x0 + 1 + tw] { let v = v.abs(); loud += usize::from(1.4826 * v > DETAIL_QUIET); tile[m] = v; m += 1; } }
+                        let mid = m / 2;
+                        if loud >= m - mid { break 'quiet f64::NAN; }
+                        let (_, med, _) = tile[..m].select_nth_unstable_by(mid, f64::total_cmp);
+                        let sigma = 1.4826 * *med;
+                        if sigma > DETAIL_QUIET { break 'quiet f64::NAN; }
+                        DETAIL_FLOOR.max(DETAIL_K * sigma)
+                    };
+                    if fill {
+                        cache.tiles.push(RefTile { sa, saa, lsum, thr, dstart: cache.dpos.len() as u32, dlen: 0, strong: strong > 0, smooth: max_grad < SMOOTH });
+                        if !thr.is_nan() { cache.quiet_bands[y0 / 8] = true; }
+                    }
+                    if thr.is_nan() { continue; }
+                    thr
+                }
+            };
+            let first = cache.dpos.len();
             for k in 1..=th {
                 let y = y0 + k - 1;
                 for x in x0..x0 + tw {
-                    let v = ha[k][x];
+                    let v = ha.row(k)[x + 1];
                     if v.abs() < thr { continue; }
                     let mut same = 0;
                     for dy in -1isize..=1 {
                         let yy = y as isize + dy;
                         if yy < 0 || yy >= h as isize { continue; }
+                        let hr = ha.row((k as isize + dy) as usize);
                         for dx in -1isize..=1 {
                             let xx = x as isize + dx;
                             if (dx == 0 && dy == 0) || xx < 0 || xx >= w as isize { continue; }
-                            let u = ha[(k as isize + dy) as usize][xx as usize];
+                            let u = hr[(xx + 1) as usize];
                             if u.abs() >= thr && (u > 0.0) == (v > 0.0) { same += 1; }
                         }
                     }
                     if same < 2 { continue; }
-                    let d = v - hb[k][x];
+                    if lb_band != y0 { lstar_of_rows(&yb_rows, &ls, &mut lb, 0); lb_band = y0; }
+                    let d = v - highpass_at(lb.row(k), lb.row(k + 1), lb.row(k + 2), x + 1);
                     r.0 += v * v; r.1 += d * d; r.2 += 1;
+                    if fill && cache.detail_ok {
+                        if cache.dpos.len() < detail_cap {
+                            // Grow by doubling, but never past the cap, so the
+                            // allocation stays within `cache_bytes`.
+                            if cache.dpos.len() == cache.dpos.capacity() {
+                                let add = cache.dpos.len().max(1024).min(detail_cap - cache.dpos.len());
+                                cache.dpos.reserve_exact(add);
+                                cache.dval.reserve_exact(add);
+                            }
+                            cache.dpos.push(((x << 3) | (k - 1)) as u32);
+                            cache.dval.push(v);
+                            cache.band_detail[y0 / 8] += 1;
+                        } else {
+                            cache.detail_ok = false;
+                            cache.dpos = Vec::new();
+                            cache.dval = Vec::new();
+                        }
+                    }
                 }
             }
+            if fill && cache.detail_ok { cache.tiles.last_mut().expect("pushed").dlen = (cache.dpos.len() - first) as u32; }
         }
         if (y0 + 8) % DETAIL_REGION == 0 || y0 + 8 >= h {
             for r in acc.iter_mut() {
                 if r.2 >= DETAIL_MIN_PX && r.0 > 0.0 {
                     let loss = r.1 / r.0;
-                    worst = Some(worst.map_or(loss, |v: f64| v.max(loss)));
+                    worst_detail = Some(worst_detail.map_or(loss, |v: f64| v.max(loss)));
                     if r.3 / f64::from(r.4) <= DARK_L { worst_dark = Some(worst_dark.map_or(loss, |v: f64| v.max(loss))); }
                 }
                 *r = (0.0, 0.0, 0, 0.0, 0);
             }
         }
     }
-    (worst, worst_dark)
+    if fill { cache.key = (w, h, c); }
+    let total: u64 = hist.iter().sum();
+    let p99_rank = (total as f64 * 0.99).ceil() as u64;
+    let mut cum = 0u64;
+    let mut p99 = 0u8;
+    for (v, &cnt) in hist.iter().enumerate() { cum += cnt; if cum >= p99_rank { p99 = v as u8; break; } }
+    let max_error = hist.iter().rposition(|&x| x > 0).unwrap_or(0) as u8;
+    let mse = sq as f64 / total as f64;
+    Ok(Metrics {
+        identical: sq == 0,
+        psnr: if mse == 0.0 { None } else { Some(10.0 * (65025.0 / mse).log10()) },
+        ssim_mean: ssim_sum / ssim_weight,
+        worst_tile_ssim: worst_ssim,
+        p99_error: p99,
+        max_error,
+        worst_tile_rmse: worst_rmse,
+        edge_error: any_edge.then(|| edge_num / (edge_den + 1e-9)),
+        worst_tile_edge_error: any_edge.then_some(worst_edge),
+        smooth_rmse: any_smooth.then_some(worst_smooth),
+        // Percentiles never report better than the exact extremes.
+        tile_ssim_p1: h_ssim.low(0.01).max(worst_ssim),
+        tile_rmse_p99: h_rmse.high(0.99).min(worst_rmse),
+        tile_edge_error_p99: (h_edge.n > 0).then(|| h_edge.high(0.99).min(worst_edge)),
+        smooth_rmse_p99: any_smooth.then(|| h_smooth.high(0.99).min(worst_smooth)),
+        detail_loss: worst_detail, dark_detail_loss: worst_dark,
+        smooth_blocking: (blk_bn >= MIN_BLOCKING_TILES * 16 * c as u64 && blk_in > 0).then(|| {
+            let (bd, inner) = (blk_b as f64 / blk_bn as f64, blk_i as f64 / blk_in as f64);
+            (bd - inner).max(0.0) / (1.0 + inner)
+        }),
+    })
 }
 
 /// Every active guard must pass. Returns the first failing guard.
@@ -586,6 +750,10 @@ pub(crate) fn check(m: &Metrics, t: &Thresholds) -> Result<(), String> {
     if let Some(e) = m.dark_detail_loss { if e > t.max_dark_detail_loss { return Err(format!("dark-region faint-detail loss {e:.3} above {:.2}", t.max_dark_detail_loss)); } }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "quality_reference.rs"]
+mod reference;
 
 #[cfg(test)]
 mod tests {
@@ -752,6 +920,57 @@ mod tests {
         let t: Vec<u8> = (0..w * h).flat_map(|i| { let v = (128.0 + noise(i, 3, 40.0)) as u8; [v, v, v] }).collect();
         let m = evaluate(&img(w, h, 3, &t), &img(w, h, 3, &vec![128; w * h * 3])).unwrap();
         assert!(m.detail_loss.is_none(), "{m:?}");
+    }
+
+    /// The optimized evaluator is bit-identical to the straightforward
+    /// definition on every metric (Debug prints f64 round-trip exactly).
+    #[test]
+    fn optimized_metrics_are_bit_identical_to_the_reference() {
+        let mut cases: Vec<(usize, usize, usize, Vec<u8>, Vec<u8>)> = Vec::new();
+        for &(w, h) in &[(1usize, 1usize), (2, 3), (7, 5), (8, 8), (9, 17), (33, 31), (64, 40), (97, 71), (130, 66)] {
+            for c in [1usize, 3] {
+                let a: Vec<u8> = (0..w * h * c).map(|i| { let (x, y) = ((i / c) % w, (i / c) / w); (128.0 + 50.0 * ((x as f64) / 7.0).sin() * ((y as f64) / 5.0).cos() + noise(i, 1, 3.0)) as u8 }).collect();
+                let b: Vec<u8> = a.iter().enumerate().map(|(i, &v)| (f64::from(v) + noise(i, 9, 6.0)).round().clamp(0.0, 255.0) as u8).collect();
+                cases.push((w, h, c, a.clone(), b));
+                let blocky: Vec<u8> = (0..w * h * c).map(|i| a[((i / c) / w * w + (i / c) % w / 8 * 8) * c + i % c]).collect();
+                cases.push((w, h, c, a.clone(), blocky));
+                cases.push((w, h, c, a.clone(), a.clone()));
+            }
+        }
+        for (level, delta) in [(150.0, 10.0), (22.0, 6.0)] {
+            let (w, h) = (192, 128);
+            cases.push((w, h, 3, faint(w, h, level, delta, true), faint(w, h, level, 0.0, true)));
+            cases.push((w, h, 3, faint(w, h, level, delta, true), faint(w, h, level, delta * 0.5, true)));
+        }
+        let (w, h) = (256, 128);
+        let r = ramp(w, h);
+        let noisy: Vec<u8> = r.iter().enumerate().map(|(i, &v)| v.saturating_add(((i * 7919) % 3) as u8)).collect();
+        cases.push((w, h, 3, r, noisy));
+        for (w, h, c, a, b) in &cases {
+            let (x, y) = (img(*w, *h, *c, a), img(*w, *h, *c, b));
+            let fast = format!("{:?}", evaluate(&x, &y).unwrap());
+            let slow = format!("{:?}", reference::evaluate(&x, &y).unwrap());
+            assert_eq!(fast, slow, "{w}x{h}x{c}");
+        }
+        // With a per-reference cache: the filling and the reusing evaluations
+        // are identical too, whatever the candidate.
+        for pair in cases.chunk_by(|p, q| p.3 == q.3) {
+            let (w, h, c, a, _) = &pair[0];
+            let x = img(*w, *h, *c, a);
+            for cap in [None, Some(3)] {
+            let mut cache = Cache { cap, ..Cache::new() };
+            for _ in 0..2 {
+                for (_, _, _, _, b) in pair {
+                    let y = img(*w, *h, *c, b);
+                    assert_eq!(format!("{:?}", evaluate_cached(&x, &y, &mut cache).unwrap()), format!("{:?}", reference::evaluate(&x, &y).unwrap()), "{w}x{h}x{c} cap {cap:?}");
+                }
+            }
+            // What the cache holds stays within the bound the budget counts.
+            let held = cache.tiles.capacity() * std::mem::size_of::<RefTile>() + cache.dpos.capacity() * 4 + cache.dval.capacity() * 8
+                + cache.quiet_bands.capacity() + cache.band_detail.capacity() * 4;
+            assert!(held as u64 <= cache_bytes(*w as u32, *h as u32), "{w}x{h}x{c}: {held} > {}", cache_bytes(*w as u32, *h as u32));
+            }
+        }
     }
     #[test]
     fn lstar_table_matches_the_closed_form() {
