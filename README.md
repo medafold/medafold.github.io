@@ -147,7 +147,7 @@ docs/                  engineering notes and acceptance checklist
 - image 0.25.8 — JPEG decoding, PNG, WebP, TIFF, resizing (Rust); guarded JPEG candidates use the in-house encoder
 - heic-rs 0.1.5 — HEIF/HEIC decoding and metadata (Rust)
 - rust_h264 0.6.1 and rust_h265 0.4.1 — source video decoding (Rust)
-- rusty_h264-encoder/common 0.16.1 — AVC encoding (Rust)
+- rusty_h264-encoder/common 0.16.1 — AVC encoding (Rust); the encoder is vendored in `vendor/rusty_h264-encoder` with Medafold's SATD/SAD kernels (see its `MEDAFOLD.md`)
 - wasm-bindgen / serde / serde-wasm-bindgen — browser boundary
 
 Dependency licenses and codec patent rights are independent of the source code. Review licenses, patent obligations and redistribution conditions before commercial rollout. FFmpeg appears in independent CI validation only and is not shipped to browsers.

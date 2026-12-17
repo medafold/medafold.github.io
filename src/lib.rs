@@ -327,6 +327,12 @@ fn media_type_in(bytes:&[u8],total:usize,name:&str)->Media{
         _ => Media::Unsupported("Unrecognized file content: not a supported photo (JPEG, PNG, WebP, HEIC/HEIF, TIFF, GIF, BMP) or video (H.264/HEVC MP4/MOV). The file may be damaged or in another format.".into()),
     }
 }
+/// The encoder kernels Medafold maintains in its vendored encoder, compiled
+/// here too so `cargo test --lib` checks them against the upstream reference.
+#[cfg(test)]
+#[path = "../vendor/rusty_h264-encoder/src/medafold_kernels.rs"]
+#[allow(dead_code)]
+mod vendored_kernels;
 #[cfg(test)]
 mod routing_tests {
     use super::*;

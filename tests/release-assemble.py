@@ -51,7 +51,8 @@ if missing:
     fail('deployable files are not precached: %s' % missing)
 
 for required in ('./index.html', './guide.html', f'./{rel}/app.js', f'./{rel}/worker.js',
-                 f'./{rel}/style.css', f'./{rel}/pkg/medafold.js', f'./{rel}/pkg/medafold_bg.wasm'):
+                 f'./{rel}/style.css', f'./{rel}/pkg/medafold.js', f'./{rel}/pkg/medafold_bg.wasm',
+                 f'./{rel}/pkg/medafold_simd_bg.wasm'):
     if required not in assets:
         fail('required asset not precached: ' + required)
 

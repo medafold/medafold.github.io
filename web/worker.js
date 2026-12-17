@@ -5,7 +5,10 @@ const {convert_with_progress,convert_with_reference,preview_photo,media_kind,cla
 let wasm=null;
 const ready=(async()=>{
  if(!self.crypto?.subtle)throw Error('Secure context required: open Medafold over HTTPS or localhost.');
- wasm=await engine.default();
+ // The SIMD128 engine is the same code and gives the same bytes, about twice as
+ // fast on video; browsers without WebAssembly SIMD get the scalar engine.
+ const simd=WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,10,1,8,0,65,0,253,15,253,98,11]));
+ wasm=await engine.default({module_or_path:new URL(simd?'./pkg/medafold_simd_bg.wasm':'./pkg/medafold_bg.wasm',import.meta.url)});
  if(typeof engine.engine_revision!=='function'||engine.engine_revision()!==ENGINE_BUILD)
   throw Error('WASM engine release mismatch. Open Medafold online and reload.');
  return ENGINE_BUILD;

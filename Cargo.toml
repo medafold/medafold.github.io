@@ -15,8 +15,15 @@ rust_h264 = { version = "=0.6.1", default-features = false }
 rust_h265 = { version = "=0.4.1", default-features = false }
 rusty_h264-encoder = { version = "=0.16.1", default-features = false, features = ["libm"] }
 rusty_h264-common = { version = "=0.16.1", default-features = false, features = ["libm"] }
+[dev-dependencies]
+# Compiles the vendored encoder kernels into Medafold's own tests (src/lib.rs).
+wide = { version = "0.7", default-features = false }
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+[patch.crates-io]
+# Medafold-owned fork of the pinned encoder: see vendor/rusty_h264-encoder/MEDAFOLD.md.
+rusty_h264-encoder = { path = "vendor/rusty_h264-encoder" }
