@@ -82,7 +82,7 @@ function openChannel(){
  w.onmessage=({data:m})=>{
   if(channel!==c)return;
   if(m.type==='ready'&&m.revision!==ENGINE_BUILD){closeChannel('Engine release mismatch. Open Medafold online and reload to install the current release.');engineStatus('failed','Update required');return;}
-  if(m.type==='ready'){clearTimeout(c.startTimer);ready=true;c.started=true;engineStatus('ready','Engine ready');$('engine').title='Rust/WASM release '+ENGINE_BUILD;resolveReady();render();return;}
+  if(m.type==='ready'){clearTimeout(c.startTimer);ready=true;c.started=true;engineStatus('ready','Engine ready');$('engine').title='Rust/WASM release '+ENGINE_BUILD+(m.engine?' · '+m.engine+' engine':'');resolveReady();render();return;}
   if(m.type==='fatal'){closeChannel(String(m.error));engineStatus('failed','Engine unavailable');return;}
   if(!c.task||m.id!==c.task.id)return;
   const t=c.task;

@@ -1,5 +1,5 @@
 """Browser integration test against the actually compiled Rust/WASM distribution."""
-import functools, json, hashlib, http.server, pathlib, subprocess, tempfile, threading, struct, zlib
+import functools, json, re, hashlib, http.server, pathlib, subprocess, tempfile, threading, struct, zlib
 from playwright.sync_api import expect, sync_playwright
 root = pathlib.Path(__file__).resolve().parents[1] / 'dist'
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -19,6 +19,8 @@ with sync_playwright() as p:
     page.goto(url)
     page.locator('#engine.ready').wait_for(timeout=60000)
     page.get_by_text('Offline assets installed', exact=True).wait_for(timeout=60000)
+    # Chromium has WebAssembly SIMD: the worker must pick the SIMD128 engine.
+    expect(page.locator('#engine')).to_have_attribute('title', re.compile(r'· SIMD128 engine$'))
     def ensure_preview():
         page.locator('#result-media img').wait_for(timeout=60000)
         expect(page.locator('#result-media img')).to_have_js_property('naturalWidth', 48, timeout=60000)
@@ -237,6 +239,29 @@ with sync_playwright() as p:
     expect(kp.locator('#selected-subtitle')).to_contain_text('Error')
     kinds.close()
     assert not errors, errors
+    # Without WebAssembly SIMD the worker falls back to the scalar engine, which
+    # must load and convert. The detection is forced false by rewriting the
+    # served worker (no service worker here, so no precache hash to defeat).
+    scalar = browser.new_context(service_workers='block')
+    def no_simd(route):
+        body = route.fetch().text()
+        forced = body.replace('const simd=WebAssembly.validate(', 'const simd=false&&WebAssembly.validate(')
+        assert forced != body, 'SIMD detection not found in worker.js'
+        route.fulfill(body=forced, content_type='text/javascript')
+    scalar.route(re.compile(r'/worker\.js$'), no_simd)
+    wasm_requests = []
+    scalar.on('request', lambda r: r.url.endswith('.wasm') and wasm_requests.append(r.url.rsplit('/', 1)[1]))
+    sp = scalar.new_page()
+    sp.on('pageerror', lambda e: errors.append(str(e)))
+    sp.goto(url)
+    sp.locator('#engine.ready').wait_for(timeout=60000)
+    expect(sp.locator('#engine')).to_have_attribute('title', re.compile(r'· scalar engine$'))
+    assert wasm_requests == ['medafold_bg.wasm'], wasm_requests
+    sp.locator('#files').set_input_files({'name':'scalar.png','mimeType':'image/png','buffer':png})
+    sp.locator('#result-media img').wait_for(timeout=60000)
+    expect(sp.locator('#result-media img')).to_have_js_property('naturalWidth', 48, timeout=60000)
+    scalar.close()
+    assert not errors, errors
     # A deliberately stalled worker must time out without relaxing CSP or
     # blocking the UI. Virtual clock keeps this test fast.
     stalled = browser.new_context(service_workers='block')
@@ -284,4 +309,4 @@ with sync_playwright() as p:
     expect(insecure.locator('#engine')).to_contain_text('Secure context required')
     insecure_browser.close()
 server.shutdown()
-print('Content classification, kind-aware preview cache, no auto-save on lost audio, strict Auto exact output, retained originals, preset values, actual WASM preview, matching download, metadata inspector, offline reload, mobile controls and failure reporting passed')
+print('SIMD128 engine selection and scalar fallback, content classification, kind-aware preview cache, no auto-save on lost audio, strict Auto exact output, retained originals, preset values, actual WASM preview, matching download, metadata inspector, offline reload, mobile controls and failure reporting passed')

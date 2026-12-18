@@ -7,17 +7,20 @@ trap 'rm -rf "$tmp"' EXIT
 src=(-f lavfi -i testsrc2=size=96x64:rate=12 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 1)
 tags=(-pix_fmt yuv420p -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709)
 
-# Converts $1 and checks: clean decode, same frame count, bit-identical audio,
+# Converts $1 and checks: clean decode, same frame count (both engines), bit-identical audio,
 # moov before mdat (fast start). Extra checks may follow per case.
 check() {
   local in="$1" out="$tmp/out.mp4"
-  node tests/video-smoke.mjs "$in" "$out" > "$tmp/info.txt"
+  node tests/video-smoke.mjs "$in" "$out" "$tmp/simd.mp4" > "$tmp/info.txt"
+  # $out: scalar engine, Fast preset. simd.mp4: SIMD128 engine, Balanced preset
+  # (mb-tree lookahead and every SIMD kernel), byte-equal to the scalar engine's.
   ffmpeg -nostdin -y -v error -xerror -i "$out" -f null -
+  ffmpeg -nostdin -y -v error -xerror -i "$tmp/simd.mp4" -f null -
   local frames=()
-  for f in "$in" "$out"; do
+  for f in "$in" "$out" "$tmp/simd.mp4"; do
     frames+=("$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$f")")
   done
-  [[ -n "${frames[0]}" && "${frames[0]}" == "${frames[1]}" ]] || { echo "frame count differs for $in: ${frames[*]}" >&2; exit 1; }
+  [[ -n "${frames[0]}" && "${frames[0]}" == "${frames[1]}" && "${frames[0]}" == "${frames[2]}" ]] || { echo "frame count differs for $in: ${frames[*]}" >&2; exit 1; }
   if ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$in" | grep -q .; then
     ffmpeg -nostdin -y -v error -i "$in" -map 0:a:0 -c copy -f adts "$tmp/in.aac"
     ffmpeg -nostdin -y -v error -i "$out" -map 0:a:0 -c copy -f adts "$tmp/out.aac"
