@@ -3,6 +3,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # Use the lock file after the first successful resolution. CI archives it.
 if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
+# A lock file resolved before a dependency change (for example the vendored
+# encoder patch in Cargo.toml) fails every --locked step: say how to fix it.
+if ! cargo metadata --locked --format-version 1 >/dev/null 2>&1; then
+    echo "Cargo.lock no longer matches Cargo.toml (a dependency or [patch] changed)." >&2
+    echo "Run 'cargo update -p rusty_h264-encoder' (or delete Cargo.lock) and rerun scripts/build.sh." >&2
+    exit 1
+fi
 # Include source, dependency lock and CI run identity in the compiled revision.
 export MEDAFOLD_BUILD_ID="$(python3 scripts/release.py revision)"
 # Preflight: check both compilation targets

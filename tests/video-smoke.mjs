@@ -20,3 +20,6 @@ await simd.default({module_or_path:fs.readFileSync(new URL('medafold_simd_bg.was
 assert.equal(simd.engine_revision(),release.id);
 const both=[convert,simd.convert].map(run=>{const r=run(input,name,{skipLarger:false,videoPreset:'balanced',preserveMetadata:true});const b=r.take_bytes();r.free();return Buffer.from(b);});
 assert.ok(both[0].equals(both[1]),'SIMD128 and scalar engines wrote different video bytes');
+// Optional third path: keep the SIMD128 Balanced output so FFmpeg can decode it
+// independently (scripts/verify-media.sh).
+if(process.argv[4])fs.writeFileSync(process.argv[4],both[1]);

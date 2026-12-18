@@ -21,7 +21,8 @@ def replace_once(text, old, new, where):
 def revision():
     h = hashlib.sha256()
     paths = [ROOT/'Cargo.toml', ROOT/'Cargo.lock']
-    for directory in ('src','web','scripts'):
+    # Every input of the engine build: vendor/ holds the patched H.264 encoder.
+    for directory in ('src','web','scripts','vendor'):
         paths.extend(p for p in (ROOT/directory).rglob('*') if p.is_file() and '__pycache__' not in p.parts)
     for p in sorted(paths):
         h.update(str(p.relative_to(ROOT)).encode() + b'\0')

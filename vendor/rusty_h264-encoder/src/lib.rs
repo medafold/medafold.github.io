@@ -1115,6 +1115,14 @@ impl Encoder {
             .expect("buffered frames matched the config when accepted")
     }
 
+    /// Drops any frames still held by the lookahead queue without coding them
+    /// (Medafold addition). For a caller abandoning the stream after an error:
+    /// the frames are lost on purpose, so dropping the encoder afterwards is not
+    /// the forgotten-flush bug that `Drop` checks for.
+    pub fn discard_pending(&mut self) {
+        self.la_queue.clear();
+    }
+
     /// Fallible [`flush`](Self::flush).
     pub fn try_flush(&mut self) -> Result<Vec<u8>, EncodeError> {
         if self.la_queue.is_empty() {

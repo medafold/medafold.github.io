@@ -70,4 +70,24 @@ for name, refs in (('index.html', (f'src="./{rel}/app.js"', f'href="./{rel}/styl
 if (DIST / 'app.js').exists() or (DIST / 'worker.js').exists() or (DIST / 'pkg').exists():
     fail('mutable top-level app.js/worker.js/pkg must not be deployed')
 
+# The release identity must cover every build input, including the vendored
+# encoder: change one byte of a file in each input directory and the id must change.
+import importlib.util
+spec = importlib.util.spec_from_file_location('release', ROOT / 'scripts' / 'release.py')
+release_py = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release_py)
+base_id = release_py.revision()
+read_bytes = pathlib.Path.read_bytes
+for probe in ('vendor/rusty_h264-encoder/src/medafold_kernels.rs', 'vendor/rusty_h264-encoder/Cargo.toml',
+              'src/video.rs', 'web/worker.js', 'scripts/build.sh', 'Cargo.toml'):
+    target = ROOT / probe
+    if not target.is_file():
+        fail('release identity probe is missing: ' + probe)
+    pathlib.Path.read_bytes = lambda self, t=target: read_bytes(self) + (b'\0' if self == t else b'')
+    try:
+        if release_py.revision() == base_id:
+            fail('release identity ignores changes to ' + probe)
+    finally:
+        pathlib.Path.read_bytes = read_bytes
+
 print('Release assembly: %d precached assets verified for %s' % (len(assets), rid))

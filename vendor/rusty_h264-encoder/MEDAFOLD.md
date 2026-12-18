@@ -9,7 +9,7 @@ Medafold's to fix. Everything here is the published crate
 |---|---|
 | `src/medafold_kernels.rs` | New. SATD and SAD cost kernels, SIMD (SSE2 / NEON / wasm SIMD128) and scalar. |
 | `src/mb16.rs` | `satd_px` and `sad_strided` call those kernels on the no-`asm` path (every Medafold build). The now-unused `satd_4x4_sum` import is removed. |
-| `src/lib.rs` | `mod medafold_kernels;` |
+| `src/lib.rs` | `mod medafold_kernels;`, and `Encoder::discard_pending()`, which empties the mb-tree lookahead queue so an encode abandoned after an error can drop the encoder without tripping its forgotten-flush `debug_assert!`. |
 | `Cargo.toml` | Examples, tests and benches of the published crate are not vendored (their targets are removed); `wide` (already a dependency of `rusty_h264-common`) is a direct dependency; `dead_code` is allowed for one unread upstream field. |
 
 The kernels return exactly the values of the code they replace, so the encoder

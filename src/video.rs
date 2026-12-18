@@ -319,6 +319,10 @@ impl Encoded {
         Ok(())
     }
 }
+/// An encode abandoned early (a later frame failed to decode or scale, or the
+/// output budget ran out) leaves frames in the mb-tree lookahead; they are thrown
+/// away on purpose. After `finish` the queue is empty and this does nothing.
+impl Drop for Encoded {fn drop(&mut self){self.enc.discard_pending();}}
 fn annex(n:&[u8],out:&mut Vec<u8>){out.extend_from_slice(&[0,0,0,1]);out.extend_from_slice(n);}
 fn hvcc(b:&[u8])->Result<(u8,Vec<u8>)>{
     let len=(b.get(21).ok_or("Truncated hvcC")?&3)+1;let arrays=*b.get(22).ok_or("Truncated hvcC")?;let mut p=23;let mut out=Vec::new();
@@ -426,19 +430,30 @@ fn peak_fps(dur:&[u32],scale:u32)->f64{
         e.min(d[i]+1.0)
     }).filter(|&e|e>0.0).map(|e|f64::from(scale)/e).fold(0.0,f64::max)
 }
-/// Memory the mb-tree lookahead may hold in source frames.
-const LOOKAHEAD_BUDGET:usize=128<<20;
+/// Memory the mb-tree lookahead may hold (its whole working set, see
+/// `lookahead_frame_bytes`). 64 MiB keeps a 40-frame window up to about 640×360,
+/// 25 frames at 720p and 11 at 1080p; above that mb-tree is off.
+const LOOKAHEAD_BUDGET:usize=64<<20;
+/// Shortest lookahead window worth running mb-tree with (x264 veryfast uses 10).
+const LOOKAHEAD_MIN:usize=10;
+/// Bytes the encoder holds per lookahead frame: its own copy of the 4:2:0
+/// frame, mb-tree's full-resolution luma (macroblock-aligned) and half-resolution
+/// luma, and per-macroblock cost and propagation arrays (rounded up).
+fn lookahead_frame_bytes(w:u32,h:u32)->usize{
+    let (w,h)=(w as usize,h as usize);let (mw,mh)=(w.div_ceil(16),h.div_ceil(16));
+    let luma=mw*16*mh*16;
+    w*h*3/2+luma+luma/4+mw*mh*64
+}
 /// How the encoder looks for motion (see docs/engineering.md, "Video motion").
 /// Full-pel candidates are compared by SAD and only the sub-pel refinement and
 /// mode decision pay for SATD, as in x264; the encoder's default runs every
 /// full-pel step through SATD, which costs time and, measured, also bits.
 /// mb-tree (temporal adaptive QP) spends bits where later frames reference
-/// them; its lookahead window is bounded to `LOOKAHEAD_BUDGET` of source frames
-/// (40 frames up to 1080p, 10 at 4K) and it is off below 8 frames.
+/// them, with its window bounded by `LOOKAHEAD_BUDGET`.
 fn motion_settings(cfg:&mut EncoderConfig,ow:u32,oh:u32){
     rusty_h264_encoder::set_me_sadfp_mode(2);
-    let window=(LOOKAHEAD_BUDGET/(ow as usize*oh as usize*3/2)).min(40);
-    cfg.mbtree=window>=8;
+    let window=(LOOKAHEAD_BUDGET/lookahead_frame_bytes(ow,oh)).min(40);
+    cfg.mbtree=window>=LOOKAHEAD_MIN;
     if cfg.mbtree{cfg.lookahead=window as u32;}
 }
 fn encode(t:&Track,s:&Settings)->Result<(Encoded,Vec<u32>,i64,Vec<u8>,Option<String>)>{
@@ -654,6 +669,26 @@ pub fn convert(bytes:&[u8],ext:&str,s:&Settings)->Result<Output>{
     Ok(Output{bytes:if skipped{vec![]}else{result},info:Info{extension:"mp4".into(),width:e.ow,height:e.oh,notes,psnr:None,skipped,metadata: Some(MetadataSummary { movie_created_unix, ..Default::default() }),photo_audit:None,losses}})
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn invalid_boxes(){assert!(boxes(b"\0\0\0\x40abcd").is_err());}
+#[test]fn failing_after_buffered_frames_drops_cleanly(){
+    // mb-tree holds valid frames in the lookahead; a bad frame then ends the
+    // encode with an error before `finish`. Dropping must not trip the encoder's
+    // forgotten-flush debug assertion (this test runs in debug).
+    let (w,h)=(64u32,48u32);let mut cfg=EncoderConfig::new(w as usize,h as usize);cfg.bframes=0;cfg.gop_size=50;motion_settings(&mut cfg,w,h);
+    assert!(cfg.mbtree&&cfg.lookahead>=LOOKAHEAD_MIN as u32);
+    let mut out=Encoded{samples:vec![],bytes:0,frames:0,keys:vec![],sps:vec![],pps:vec![],enc:Encoder::new(cfg).unwrap(),w,h,ow:w,oh:h};
+    let (y,c)=(vec![100u8;(w*h) as usize],vec![128u8;(w*h/4) as usize]);
+    for _ in 0..5{out.frame(w,h,&y,&c,&c).unwrap();}
+    assert!(out.samples.is_empty(),"frames should still be buffered");
+    assert!(out.frame(w,h,&y[1..],&c,&c).is_err());
+    drop(out);
+}
+#[test]fn lookahead_window_fits_the_memory_budget(){
+    for (w,h,want) in [(640,360,40),(1280,720,24),(1920,1080,10),(3840,2160,0)]{
+        let mut cfg=EncoderConfig::new(w as usize,h as usize);motion_settings(&mut cfg,w,h);
+        let got=if cfg.mbtree{cfg.lookahead}else{0};assert_eq!(got,want,"{w}x{h}");
+        assert!(got as usize*lookahead_frame_bytes(w,h)<=LOOKAHEAD_BUDGET);
+    }
+}
 #[test]fn zero_final_durations_follow_the_track_header(){
     // The header leaves room: the zero samples share it, headers stay (Ok(None)).
     let mut d=vec![20,20,0];assert_eq!(settle_final_durations(&mut d,60).unwrap(),None);assert_eq!(d,vec![20,20,20]);

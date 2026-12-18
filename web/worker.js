@@ -11,9 +11,9 @@ const ready=(async()=>{
  wasm=await engine.default({module_or_path:new URL(simd?'./pkg/medafold_simd_bg.wasm':'./pkg/medafold_bg.wasm',import.meta.url)});
  if(typeof engine.engine_revision!=='function'||engine.engine_revision()!==ENGINE_BUILD)
   throw Error('WASM engine release mismatch. Open Medafold online and reload.');
- return ENGINE_BUILD;
+ return {revision:ENGINE_BUILD,engine:simd?'SIMD128':'scalar'};
 })();
-ready.then(revision=>postMessage({type:'ready',revision})).catch(e=>postMessage({type:'fatal',error:String(e)}));
+ready.then(({revision,engine})=>postMessage({type:'ready',revision,engine})).catch(e=>postMessage({type:'fatal',error:String(e)}));
 const sha256=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),x=>x.toString(16).padStart(2,'0')).join('');
 // Failures arrive as different kinds of error; each keeps its original text.
 // - A Rust panic: the panic hook reported its message just before the trap.

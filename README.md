@@ -17,7 +17,7 @@ Automated tests use synthetic fixtures. Before relying on Medafold for important
 4. Push to `deployment` (or run **Compile and publish Medafold** manually). CI builds, tests, deploys the static site to Pages, and attaches the `medafold-static` artifact (site plus the `Cargo.lock` the build resolved).
 5. Open the Pages URL. Wait for “Engine ready” and “Offline assets installed”; the app then also works offline in that browser while its cache remains.
 
-`Cargo.lock` is not tracked: `scripts/build.sh` generates it on the first build and later steps use `--locked`; CI archives the lock file it resolved with each build. The Rust toolchain is pinned in `rust-toolchain.toml`. Do not edit the generated `web` branch; it is rebuilt from scratch on every deploy.
+`Cargo.lock` is not tracked: `scripts/build.sh` generates it on the first build and later steps use `--locked`; CI archives the lock file it resolved with each build. A lock file resolved before a dependency change no longer matches `Cargo.toml`, and `--locked` then refuses to build; `scripts/build.sh` stops with a message. That includes the vendored encoder's `[patch.crates-io]` entry: run `cargo update -p rusty_h264-encoder` (or delete `Cargo.lock`) once, then rebuild. The Rust toolchain is pinned in `rust-toolchain.toml`. Do not edit the generated `web` branch; it is rebuilt from scratch on every deploy.
 
 ## Local build for developers
 
@@ -103,9 +103,9 @@ Detailed format restrictions, refusal policy, and verification steps are in [doc
 | `tests/wasm-smoke.mjs` | The compiled WASM engine: conversion, progress bridge, reference rendering, ISO gain-map fixtures | `scripts/build.sh` |
 | `tests/timeout-unit.mjs` | Real `app.js` watchdog: deadlines, late results, cancellation, release handshake | `scripts/build.sh` |
 | `tests/release-unit.mjs` | Real `sw.js`: atomic verified install, retention, offline navigation, eviction recovery | `scripts/build.sh` |
-| `tests/release-assemble.py` | The assembled `dist/`: precache manifest hashes, coverage, no leftover build tokens | `scripts/build.sh` |
-| `scripts/verify-media.sh` + `tests/video-smoke.mjs` | H.264/HEVC MP4, an iPhone-style 10-bit HLG MOV with a timecode track, and a VFR B-frame clip through the WASM engine, checked with FFmpeg: clean decode (`-xerror`), frame count, bit-identical audio, fast-start box order, audio/video interleaving | CI |
-| `tests/browser-ci.py` | Chromium end to end: real preview equals the download, metadata inspector, offline reload, mobile drawer, insecure origin, stalled-worker timeout | CI |
+| `tests/release-assemble.py` | The assembled `dist/`: precache manifest hashes, coverage, no leftover build tokens; the release identity changes with every build input, the vendored encoder included | `scripts/build.sh` |
+| `scripts/verify-media.sh` + `tests/video-smoke.mjs` | H.264/HEVC MP4, an iPhone-style 10-bit HLG MOV with a timecode track, and a VFR B-frame clip through the WASM engines (scalar Fast; SIMD128 Balanced, which must also equal the scalar bytes), checked with FFmpeg: clean decode (`-xerror`), frame count, bit-identical audio, fast-start box order, audio/video interleaving | CI |
+| `tests/browser-ci.py` | Chromium end to end: real preview equals the download, metadata inspector, offline reload, mobile drawer, insecure origin, stalled-worker timeout, SIMD128 engine selection and scalar fallback | CI |
 
 Run everything locally after `bash scripts/build.sh`:
 
